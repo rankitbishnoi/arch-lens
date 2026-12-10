@@ -1,5 +1,9 @@
 # Governance and Approvals
 
+> Principle P1 (owner): ArchLens helps people understand and manage a project. It is not a
+> gatekeeper; gating, reviews and permissions stay in Jira, GitHub PRs and similar tools.
+> Everything on this page is opt-in.
+
 ## Model
 
 - Approval gates per node, flow or ticket plan: `arch`, `security`, `product` (extensible).
@@ -8,18 +12,19 @@
 
 ## Enforcement setting
 
-`.arch/config.json` → `governance.enforceApprovers` (default **true**).
+`.arch/config.json` → `governance.enforceApprovers` (default **false**: ArchLens is not a gatekeeper, so enforcement is opt-in).
 
 | Setting | Behaviour |
 |---|---|
-| On | MCP refuses to write approval fields. Approvals come from the UI (written to the working tree, committed by the user) or a direct commit. The PR check flags any approval change whose commit author is not listed for that role in `approvers.json`. Changing the setting itself is treated as an approval change. |
+| On | MCP refuses to write approval fields. Approvals come from the UI (written to the working tree, committed by the user) or a direct commit. The PR check flags any approval change whose commit author is not listed for that role in `approvers.json`. Once on, turning it off again is treated as an approval change. |
 | Off | Approvals are plain fields. Agents can write them. Honour system. Suited to solo use. |
 
 ## Identity
 
-The git commit author email. Proposed limitation (documented): git author identity can be faked
-locally; for stronger guarantees teams can require signed commits, which a later version could
-verify.
+The git commit author email. Git author identity can be faked locally; this is a documented
+limitation (owner decision O7). Signed-commit verification is not built: branch protection and
+required reviews on the Git host cover the risk, in line with P1 (ArchLens is not a gatekeeper). The canvas does not check who may approve (O6);
+the PR check is the only judge.
 
 ## Governance of the ArchLens project itself
 

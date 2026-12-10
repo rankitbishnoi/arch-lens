@@ -6,8 +6,11 @@
   the target project needed.
 - Source files are read straight from git objects for any ref (`gix`), or from disk for
   `WORKTREE`. No checkout.
-- Each parsed file's result is cached by **blob content hash**, so an unchanged file is never
-  parsed twice, across refs and runs.
+- Each parsed file's result is stored in the **on-disk index** keyed by blob content hash, so an
+  unchanged file is never parsed twice, across refs and runs. The index also holds the symbol
+  table used to resolve call edges, and a full-text table for search.
+- The first index of a repository parses files in parallel across CPU cores (once); after that,
+  only changed files are parsed. Diffs between refs compare only the files git reports as changed.
 - Extraction sits behind a trait so a more precise source (e.g. SCIP) could be added later
   without rewriting the engine. Not planned.
 
@@ -31,7 +34,7 @@ Designed so contributors can add a language without touching the core.
 | Java | v0.1 | Overloads (param types in ID), inner and anonymous classes, Lombok-generated methods (invisible), records, enums, interfaces vs implementations |
 | Rust | later | `impl` blocks and traits, methods split across several `impl`s, macro-generated code (invisible), `mod.rs` vs `foo.rs` |
 | TypeScript + TSX | later | Arrow functions assigned to `const`, React components, decorators (NestJS), overloads, default exports, two grammars |
-| Swift | deferred | Extensions, protocols |
+| Swift | on demand (no plan until a real codebase needs it) | Extensions, protocols |
 
 Effort estimate: ~3–5 days per language for good quality; ~1 day for classes and methods only.
 Binary grows ~0.5–3 MB per grammar.

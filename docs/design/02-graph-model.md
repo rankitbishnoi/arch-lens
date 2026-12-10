@@ -6,10 +6,12 @@ The graph is the union of two layers that share node IDs.
 
 | Layer | Written by | Contains | Stored | Can go stale? |
 |---|---|---|---|---|
-| **Skeleton** (generated) | ArchLens, with tree-sitter | Every source module, class, method, its file and line range, signature, body hash; imports; best-effort call edges | Not committed. Computed per git ref, cached by blob content hash | No. Recomputed from code |
+| **Skeleton** (generated) | ArchLens, with tree-sitter | Every source module, class, method, its file and line range, signature, body hash; imports; best-effort call edges | Not committed. Parsed once per file version into an on-disk index (SQLite, user cache directory); a ref is its list of files pointing into the index | No. Recomputed from code |
 | **Meaning** (agent-written) | AI agents via MCP; approvals by humans | Levels 0–1 (system, actors, containers, infrastructure, external systems), flows, descriptions, tags, lifecycle, links (tickets, PRs, docs), infra bindings, approvals, ticket records with planned nodes | Committed JSON under `.arch/` and module `.arch.json` files | Yes. Guarded by the plan-vs-PR check and `validate` |
 
-The canvas, MCP and diff always operate on the merged graph.
+The canvas, MCP and diff query the merged graph through the index: a view asks for a slice or a
+summary (Level 0–1 summaries, one container's classes, one ticket's nodes) and nothing ever loads
+the whole graph. This is what lets ArchLens handle repositories of 50k+ source files.
 
 ## Levels (C4 + arc42 semantic zoom)
 

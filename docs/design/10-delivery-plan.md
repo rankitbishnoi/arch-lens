@@ -12,11 +12,12 @@
 In scope:
 
 - Foundation: repo, Cargo workspace, CI, licence, dependency versions pinned.
-- Core engine: meaning-layer schema, `gix` reader for any ref and `WORKTREE`, extraction trait and
-  blob cache, merger, diff (incl. renames), referential validation.
+- Core engine: meaning-layer schema, `gix` reader for any ref and `WORKTREE`, extraction trait,
+  on-disk index (SQLite), query layer, diff (incl. renames), referential validation.
 - Java language pack: classes, methods, constructors, IDs, package grouping, best-effort calls,
   test-reference detection data, fixture project.
 - Ticket records and the plan-vs-PR check (single tickets).
+- Benchmarks: the owner's ~2.4k-file backend, a ~10k and a 20k–40k-file public Java repo.
 - MCP server: context, search, system/annotation/flow upserts, ticket plan/finalize, diff, validate.
 - CLI: `init`, `validate`, `diff`, `schema`, `ui`, `mcp`.
 - Web server: refs, graph, diff, ticket endpoints, SSE, embedded UI, watcher.
@@ -28,10 +29,10 @@ In scope:
 
 | Area | Contents |
 |---|---|
-| Epics and combined views | Epic records, nesting, ad-hoc ticket sets, latest-wins union, unmerged branch scan, solid/hatched fill |
+| Epics and combined views | Epic records, nesting, ad-hoc ticket sets, latest-wins union (net change), unmerged branch scan, solid/hatched fill |
 | More shades | Testing (+ coverage), Infra, Discovery and Governance |
-| Governance | Approvals model, enforcement setting, approvers, UI approve/request-changes, PR check for unauthorised approvals |
-| More languages | Rust pack, TypeScript + TSX pack, language-pack authoring guide |
+| Governance | Approvals model, opt-in enforcement setting, approvers, UI approve/request-changes, PR check for unauthorised approvals |
+| More languages | Rust pack, TypeScript + TSX pack, language-pack authoring guide (Swift on demand) |
 | Search and polish | Cmd+K palette, tag filters, guessed-edge toggle |
 | CI and integrations | `arch-lens export` static HTML diff for PRs, CI action, optional Jira/Plane/GitHub status pills |
-| Open-source readiness | Licence, contribution guide, release binaries, Homebrew, docs site |
+| Open-source readiness | Contribution guide, release binaries, Homebrew, docs site |
