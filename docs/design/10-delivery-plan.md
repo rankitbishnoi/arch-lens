@@ -1,0 +1,37 @@
+# Delivery Plan
+
+## Working method
+
+- Tracked in Plane: epics, tasks and spikes. Each item is delivered on its own:
+  plan → implement → verify → review → PR → merge.
+- This design is mirrored in the Plane knowledge base (project pages).
+- Every epic has one release ticket.
+
+## v0.1: prove the core loop on one real Java ticket
+
+In scope:
+
+- Foundation: repo, Cargo workspace, CI, licence, dependency versions pinned.
+- Core engine: meaning-layer schema, `gix` reader for any ref and `WORKTREE`, extraction trait and
+  blob cache, merger, diff (incl. renames), referential validation.
+- Java language pack: classes, methods, constructors, IDs, package grouping, best-effort calls,
+  test-reference detection data, fixture project.
+- Ticket records and the plan-vs-PR check (single tickets).
+- MCP server: context, search, system/annotation/flow upserts, ticket plan/finalize, diff, validate.
+- CLI: `init`, `validate`, `diff`, `schema`, `ui`, `mcp`.
+- Web server: refs, graph, diff, ticket endpoints, SSE, embedded UI, watcher.
+- Canvas: drill-down levels 0–3, flow viewer, diff/ticket shade (colour only; merged/unmerged fill
+  comes with epics), inspector with editor links, ref pickers.
+- Agent kit: agent skill (`SKILL.md`), `AGENTS.md` section, onboarding and gate playbooks.
+
+## Later (after v0.1)
+
+| Area | Contents |
+|---|---|
+| Epics and combined views | Epic records, nesting, ad-hoc ticket sets, latest-wins union, unmerged branch scan, solid/hatched fill |
+| More shades | Testing (+ coverage), Infra, Discovery and Governance |
+| Governance | Approvals model, enforcement setting, approvers, UI approve/request-changes, PR check for unauthorised approvals |
+| More languages | Rust pack, TypeScript + TSX pack, language-pack authoring guide |
+| Search and polish | Cmd+K palette, tag filters, guessed-edge toggle |
+| CI and integrations | `arch-lens export` static HTML diff for PRs, CI action, optional Jira/Plane/GitHub status pills |
+| Open-source readiness | Licence, contribution guide, release binaries, Homebrew, docs site |

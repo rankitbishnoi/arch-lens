@@ -1,0 +1,42 @@
+# Decision Log
+
+Every question raised during the design discussion on 2026-12-10, with the answer agreed.
+"Owner" marks a decision the owner made; "Proposed" marks a call made during design that the
+owner did not object to and can still overturn.
+
+| # | Question | Decision | By |
+|---|---|---|---|
+| 1 | Who is ArchLens for? | Owner first, then the owner's team, then open source for any project. Owner decides on ArchLens itself; team feedback when needed. | Owner |
+| 2 | How does an existing repo get a graph? | ArchLens ships the agent kit (docs, MCP, skills, instruction files) so a developer's own agent builds the agent-written layer. Structure itself is generated (see 4). | Owner |
+| 3 | How detailed is Level 3? | **Every class and method is a node.** Anything less misses the original problem (e.g. a fix to a private `sort` method). Size stays manageable because the full structure is generated, not committed. | Owner |
+| 3a | How do we catch changes nobody recorded? | Plan-vs-PR check: compare the ticket's plan with what the code change actually touched, and let a reviewer agent verify it. Helps developers review code. | Owner |
+| 4 | Generate structure from code, or have agents write it? | **Generate it** (skeleton layer). Agents write only the meaning layer. | Owner |
+| 5 | Use compiler tooling (LSP, SCIP)? | **No.** tree-sitter only. Extraction behind an interface so a precise source can be added later. | Owner |
+| 6 | Languages? | **Java, Rust, TypeScript (incl. TSX).** Swift deferred. Languages are pluggable packs so the community can add more. Owner likes the open-source direction. | Owner |
+| 6a | Per-language effort | ~3–5 days per language for good quality, ~1 day for classes/methods only. | Proposed |
+| 7 | Where does a ticket's plan live? | **Kept permanently as a ticket record** (`.arch/tickets/<KEY>.json`): plan plus final plan-vs-actual result, frozen at merge. | Owner |
+| 8 | Group several tickets? | Yes. Schema supports an **epic ticket record** that holds other tickets instead of its own changes, with any depth of nesting. Users can also combine any tickets ad hoc. | Owner |
+| 8a | Overlapping changes inside an epic | **The latest status of a node wins** (e.g. added, then modified, then removed = removed). | Owner |
+| 8a-i | Node added then removed within the same epic, never on the default branch | **Net change:** shown as no net change. The union is measured against the default branch before the epic's first ticket; the inspector still lists every ticket that touched the node. | Owner |
+| 8b | Unmerged child tickets | **Included.** An open epic shows existing nodes, merged changes and not-yet-merged changes with distinct shading. | Owner |
+| 8c | Is a ticket view a different view? | **No.** Tickets are labels on structure and flows. The view always shows structure or flows; labels, shades and filters change what is highlighted, switchable by the user. | Owner |
+| 8d | Parent link direction | Children point to their parent (`parent: "XAP-10"`); the epic file never lists children, to avoid merge conflicts between parallel PRs. | Proposed |
+| 8e | Order for "latest wins" | Merged children in first-parent merge order on the default branch, then unmerged children. | Proposed |
+| 8f | Finding unmerged children | Scan all local and remote-tracking refs for `.arch/tickets/*.json`. Unfetched branches are not visible (documented). | Proposed |
+| 9 | Where do Levels 0–1 come from? | **Written by AI agents** through MCP, guided by the agent kit. | Owner |
+| 9a | Joining agent-written containers to generated code | Containers claim code paths (`paths: ["services/articles/**"]`). The PR check reports unclaimed code. | Proposed |
+| 10 | Who may approve? | **Configurable.** `enforceApprovers` on: MCP refuses to write approvals; approvals come from the UI or commits by listed approvers, and the PR check flags others. Off: approvals are plain fields (honour system). | Owner |
+| 10a | Default for enforcement | On by default. Turning it off counts as an approval change, so it is itself protected. | Proposed |
+| 11 | Testing shade | **Test-exists detection always** (references from test code), **plus real coverage when a report exists** (lcov, JaCoCo XML). No pass/fail. | Owner |
+| 11a | Renames | The diff pairs "removed + added with identical body" as renamed/moved. Orphaned agent-written meaning is reported by the PR check for an agent to re-attach. | Proposed |
+| 11b | Diff layout | Laid out from base and compare combined, so nothing moves when shades change. | Proposed |
+| 11c | Editor links | Configurable: VS Code, IntelliJ, Cursor or a custom URL pattern. | Proposed |
+| 11d | Library versions | Verify and pin real current versions before building (the spec's `@xyflow/react` v13 needs checking). | Proposed |
+| 12 | Can you edit from the canvas? | **Viewer plus approvals.** Approve or request changes on nodes, flows and ticket plans; ArchLens writes to the working tree for the user to commit. All other authoring by agents. | Owner |
+| 13 | Resource budget | **Tens of MB RAM is fine; idle CPU must stay at 0%.** RAM measured and reported, not a hard limit. | Owner |
+| 14 | First version | v0.1 slice accepted (see 10-delivery-plan). Taking a few days is fine. | Owner |
+| 14a | First language | **Java.** | Owner |
+| 14b | Where the code lives | This repository (`github.com/rankitbishnoi/arch-lens`), spec layout (`crates/arch-core`, `crates/arch-cli`, `ui/`), binary `arch-lens`. | Proposed |
+| 14c | First test bed | A sample Spring-style Java fixture (controller → service → repository, constructor injection), then a real Java repo of the owner's. | Proposed |
+| O1 | Licence | **MIT OR Apache-2.0** (dual). | Owner |
+| 15 | Tracking and delivery | **Plane project with epics, tasks and spikes,** delivered one item at a time (plan → implement → verify → review → PR). Plane knowledge base holds this design. | Owner |

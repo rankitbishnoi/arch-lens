@@ -1,0 +1,77 @@
+# Graph Model
+
+## Two layers
+
+The graph is the union of two layers that share node IDs.
+
+| Layer | Written by | Contains | Stored | Can go stale? |
+|---|---|---|---|---|
+| **Skeleton** (generated) | ArchLens, with tree-sitter | Every source module, class, method, its file and line range, signature, body hash; imports; best-effort call edges | Not committed. Computed per git ref, cached by blob content hash | No. Recomputed from code |
+| **Meaning** (agent-written) | AI agents via MCP; approvals by humans | Levels 0–1 (system, actors, containers, infrastructure, external systems), flows, descriptions, tags, lifecycle, links (tickets, PRs, docs), infra bindings, approvals, ticket records with planned nodes | Committed JSON under `.arch/` and module `.arch.json` files | Yes. Guarded by the plan-vs-PR check and `validate` |
+
+The canvas, MCP and diff always operate on the merged graph.
+
+## Levels (C4 + arc42 semantic zoom)
+
+| Level | Meaning | Source |
+|---|---|---|
+| 0 System and context | Actors, external systems and SaaS, top-level deployables | Meaning layer (`.arch/system.json`) |
+| 1 Containers and modules | Apps, services, workers, databases, caches, queues, internal domain modules | Meaning layer. Containers claim code paths |
+| 2 Components | Classes and their grouping (e.g. Java packages); IaC resources declared by agents | Skeleton (classes), meaning (annotations) |
+| 3 Code and contracts | Methods, functions, constructors, endpoints, schemas, test suites | Skeleton, plus planned nodes from ticket records |
+
+**Proposed:** for Java, Level 2 is a class grouped visually by package; Level 3 is a method or
+constructor. Fields are not nodes in v0.1.
+
+## Joining the layers
+
+- A Level 1 container in `system.json` lists `paths` globs. Generated classes under those paths
+  sit under that container. Code no container claims is shown in an "Unassigned" group and
+  reported by the PR check.
+- Meaning entries (descriptions, tags, links, lifecycle) attach to generated IDs.
+- A ticket's planned node uses the ID the code **will** have once built, so plan and reality can
+  be matched mechanically.
+
+## Node IDs
+
+**Proposed scheme** (deterministic, derived from code):
+
+- Java class: `java:com.acme.articles.ArticleService`
+- Java method: `java:com.acme.articles.ArticleService#fetchArticle(String)` (parameter types in
+  the ID so overloads differ)
+- Java constructor: `java:com.acme.articles.ArticleService#<init>(ArticleRepo)`
+- Inner class: `java:com.acme.articles.ArticleService$Cache`
+- Agent-written nodes (containers, infra, external systems) use their own namespace, e.g.
+  `sys:articles-api`, `infra:redis.cache`, `ext:stripe`.
+
+Rust and TypeScript schemes are defined with their language packs.
+
+## Edges
+
+| Kind | Source | Confidence |
+|---|---|---|
+| contains (container → class → method) | Skeleton + `paths` | Exact |
+| imports | Skeleton | Exact |
+| calls | Skeleton | `resolved` or `guessed` (see 03) |
+| uses / reads / writes / publishes / subscribes | Meaning layer | As written by the agent |
+
+`guessed` edges are drawn dashed and can be hidden.
+
+## Flows (six universal types)
+
+`user_journey`, `api`, `event`, `cron`, `state_machine`, `infra_crosscutting`, as in the original
+spec. Flows are meaning-layer data: ordered steps `from → to` with labels, ticket links and tags.
+They are what records links tree-sitter cannot see (events, DI by string token, callbacks).
+
+**Proposed:** a flow step pointing at a node that does not exist is an error in `validate` and is
+drawn as a red dashed placeholder on the canvas.
+
+## Diff semantics
+
+- Added / modified / removed for nodes, edges and flow steps between any two refs.
+- **Modified (proposed):** for generated nodes, a change in body hash or signature. For meaning
+  data, a change in any field except bookkeeping (approval dates and the like are shown in the
+  inspector but do not turn a node amber).
+- **Renames (proposed):** removed + added with an identical body hash are paired as
+  renamed/moved.
+- A changed child marks its parent "contains changes" so changes are visible from higher levels.
