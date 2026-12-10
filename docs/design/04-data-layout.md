@@ -1,11 +1,11 @@
 # Data Layout in a Target Repository
 
-Only the meaning layer is committed. The generated skeleton lives in a local cache.
+Only the meaning layer is committed. The generated skeleton lives in a local on-disk index.
 
 ```text
 <target-repo>/
 ├── .arch/
-│   ├── config.json          # repo settings (governance, coverage paths, editor, languages)
+│   ├── config.json          # repo settings (governance, coverage paths, editor, languages, tickets)
 │   ├── approvers.json       # who may approve what (used when enforcement is on)
 │   ├── schema.json          # generated JSON Schema for editor autocomplete
 │   ├── system.json          # Level 0–1: actors, external systems, containers (+ paths), infra
@@ -19,8 +19,8 @@ Only the meaning layer is committed. The generated skeleton lives in a local cac
         └── .arch.json       # meaning for this module: annotations on generated nodes, local flows
 ```
 
-**Proposed:** the skeleton cache lives outside the repo in the user cache directory
-(`~/.cache/arch-lens/<repo-id>/`), keyed by blob hash.
+The skeleton index lives outside the repo in the user cache directory
+(`~/.cache/arch-lens/<repo-id>/`): one SQLite file, keyed by blob hash (see 03 and 09).
 
 ## `config.json` (proposed shape)
 
@@ -28,10 +28,15 @@ Only the meaning layer is committed. The generated skeleton lives in a local cac
 {
   "languages": ["java"],
   "defaultBranch": "main",
-  "governance": { "enforceApprovers": true },
+  "strictness": "onboarding",
+  "governance": { "enforceApprovers": false },
   "testing": {
     "testPaths": ["src/test/**"],
     "coverage": [{ "format": "jacoco", "path": "target/site/jacoco/jacoco.xml" }]
+  },
+  "tickets": {
+    "keyPattern": "[A-Z][A-Z0-9]+-\\d+",
+    "urlTemplate": "https://yourco.atlassian.net/browse/{key}"
   },
   "editor": "vscode",
   "ignore": ["**/generated/**"]

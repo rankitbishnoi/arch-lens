@@ -49,7 +49,7 @@ Report sections:
 | Finding | Meaning |
 |---|---|
 | Planned, not built | In the plan, absent from the actual change |
-| Built, not planned | Changed in code, not in the plan (e.g. the private `sortResults` fix) |
+| Built, not planned | Changed in code, not in the plan (e.g. the private `sortResults` fix). Always a warning (owner decision O5) |
 | Broken flow step | A flow step references a node that no longer exists |
 | Orphaned meaning | Annotations on IDs that no longer exist (often a rename) |
 | Unassigned code | New code under paths no container claims |
@@ -60,5 +60,7 @@ The reviewer agent reads the report through MCP and explains it to the developer
 architecture change rather than the raw diff. A "test suite" view of the same data: the plan is
 the expectation, the PR is the actual, every finding is a failed assertion.
 
-**Proposed:** exit code non-zero on any finding except "built, not planned" in warning mode;
-strictness configurable in `config.json`.
+**Strictness (owner decision):** `config.json` `strictness` is `onboarding` (only schema errors
+block) for a new repo, and `strict` once the onboarding playbook has emptied Unassigned. In
+`strict`, every finding blocks except unassigned code and built-not-planned, which warn.
+Per-finding overrides are allowed. A blocking finding gives a non-zero exit code.

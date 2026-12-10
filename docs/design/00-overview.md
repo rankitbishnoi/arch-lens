@@ -42,10 +42,14 @@ first-class, not afterthoughts.
   highlights on the same canvas, merged or not.
 - **Agent-first:** agents create and maintain everything that cannot be generated, through MCP
   and a shipped agent kit (skills, docs, instructions).
-- **Lightweight:** 0% idle CPU, tens of MB of RAM, one binary.
+- **Built for large repos:** 50k+ source files, through an on-disk index queried per view.
+- **Lightweight:** 0% idle CPU, tens of MB of RAM at any repo size, one binary.
 
 ## Non-goals
 
+- **Not a gatekeeper.** ArchLens helps people understand and manage a project. Gating, reviews
+  and permissions stay in Jira, GitHub PRs and similar tools; ArchLens shows, explains and warns,
+  and any blocking it can do is opt-in.
 - Not a Jira or Plane replacement: status, sprints and assignees stay there.
 - Not a Confluence replacement: long-form specs stay there.
 - No compiler tooling (language servers, SCIP indexers). tree-sitter only; the extraction sits
@@ -64,12 +68,12 @@ first-class, not afterthoughts.
 |---|---|
 | 01-decision-log | Every question raised in design and the answer agreed |
 | 02-graph-model | Two layers (generated skeleton + agent-written meaning), levels, flows, IDs |
-| 03-extraction-and-accuracy | tree-sitter extraction, language packs, accuracy by part |
+| 03-extraction-and-accuracy | tree-sitter extraction, the on-disk index, language packs, accuracy by part |
 | 04-data-layout | Files in a target repo: `.arch/`, module manifests, tickets, config, approvers |
 | 05-tickets-epics-and-checks | Ticket records, epics, combined views, plan-vs-PR check |
 | 06-shades-and-ui | Shades, diff visuals, canvas behaviour, approvals in the UI |
 | 07-governance | Approvals, enforcement setting, approvers |
 | 08-mcp-and-agent-kit | MCP tools, four-gate lifecycle, the agent kit |
-| 09-tech-stack-and-budget | Rust and React stack, resource budget, caching |
+| 09-tech-stack-and-budget | Rust and React stack, index, resource budget |
 | 10-delivery-plan | v0.1 scope, later phases, how work is tracked |
 | 11-open-questions | What is still undecided |
