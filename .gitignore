@@ -1,0 +1,17 @@
+# Rust
+/target/
+
+# UI
+/ui/node_modules/
+/ui/dist/
+
+# Local notes and tooling
+*.local.md
+.claude/
+.superpowers/
+docs/superpowers/
+
+# OS and editors
+.DS_Store
+.idea/
+.vscode/
