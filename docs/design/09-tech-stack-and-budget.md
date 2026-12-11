@@ -143,7 +143,8 @@ tables below say which run each figure comes from. Tail latencies are noisy in b
 
 ### Method
 
-- **Corpus:** a throwaway Rust harness built the same synthetic Java-shaped index in both stores.
+- **Corpus:** a Rust harness ([`tools/index-store-bench`](../../tools/index-store-bench/README.md))
+  built the same synthetic Java-shaped index in both stores.
   It has 50,000 files in 2,000 packages, each with 1 class and 19 methods, so 1,000,000
   definitions. Definitions are keyed by blob, and a ref is a path → blob list. Ref B and ref C
   each change 1% of ref A's files.

@@ -1,0 +1,4 @@
+target/
+data/
+results*.txt
+results*.err

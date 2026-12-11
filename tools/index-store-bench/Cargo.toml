@@ -1,0 +1,24 @@
+# Benchmark harness behind docs/design/09-tech-stack-and-budget.md, "Index store".
+# Its own workspace, so it never joins the main Cargo workspace.
+[workspace]
+
+[package]
+name = "index-store-bench"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[features]
+sqlite = ["dep:rusqlite"]
+redb = ["dep:redb"]
+
+[dependencies]
+rusqlite = { version = "=0.44.0", features = ["bundled"], optional = true }
+redb = { version = "=5.0.1", optional = true }
+fastrand = "=2.5.0"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true
+codegen-units = 1
