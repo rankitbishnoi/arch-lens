@@ -31,7 +31,7 @@ owner did not object to and can still overturn.
 | 11a | Renames | The diff pairs "removed + added with identical body" as renamed/moved. Orphaned agent-written meaning is reported by the PR check for an agent to re-attach. | Proposed |
 | 11b | Diff layout | Laid out from base and compare combined, so nothing moves when shades change. | Proposed |
 | 11c | Editor links | Configurable: VS Code, IntelliJ, Cursor or a custom URL pattern. | Proposed |
-| 11d | Library versions | Verify and pin real current versions before building (the spec's `@xyflow/react` v13 needs checking). | Proposed |
+| 11d | Library versions | Verified and pinned on 2026-12-11: see 09-tech-stack-and-budget, "Pinned versions", including findings against the blueprint (`gix` features; `notify-debouncer-full` over `-mini` proposed). `@xyflow/react` v13 exists. | Proposed |
 | 12 | Can you edit from the canvas? | **Viewer plus approvals.** Approve or request changes on nodes, flows and ticket plans; ArchLens writes to the working tree for the user to commit. All other authoring by agents. | Owner |
 | 13 | Resource budget | **Tens of MB RAM is fine; idle CPU must stay at 0%.** RAM measured and reported, not a hard limit. | Owner |
 | 14 | First version | v0.1 slice accepted (see 10-delivery-plan). Taking a few days is fine. | Owner |
