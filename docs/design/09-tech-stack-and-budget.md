@@ -12,7 +12,7 @@
 | Watching | `notify` + debouncer (150 ms). Where OS watch limits are too low for a large tree (Linux inotify), fall back to watching git's index file and `.arch/`. **Changed:** watches `.arch/`, `**/.arch.json` **and** source files of enabled languages, ignoring `.gitignore`d and build directories, because the skeleton regenerates for `WORKTREE` |
 | Schema | `serde` + `schemars` → `.arch/schema.json` → TS types for the UI |
 | Strings | `Arc<str>` interning across graphs |
-| Index | **New:** on-disk SQLite index (bundled) in the user cache directory: definitions per blob, ref → file lists, symbol table, full-text search. Replaces the in-memory merged graph. Store confirmed by the index-store spike |
+| Index | **New:** on-disk SQLite index (bundled, `rusqlite`) in the user cache directory: definitions per blob, ref → file lists, symbol table, full-text search (FTS5). Replaces the in-memory merged graph. Store measured against `redb` and confirmed: see "Index store" below |
 | Parallel parsing | **New:** a thread pool for the first index of a repo only; the server itself stays on a single-thread runtime |
 
 Crate layout from the spec, with additions (proposed):
@@ -73,6 +73,7 @@ different `notify` backend (inotify), so the watcher needs a Linux run before Li
 | `serde` | 1.0.230 | 2026-12-08 | `derive` | crates.io, serde-rs/serde |
 | `schemars` | 1.2.3 | 2026-10-12 | default; the same copy `rmcp` uses | crates.io, GREsau/schemars |
 | `clap` | 4.6.10 | 2026-11-24 | `derive` | crates.io, clap-rs/clap |
+| `rusqlite` | 0.44.0 | 2026-12-10 | `bundled` (SQLite 3.55.0, FTS5 compiled in) | crates.io, rusqlite/rusqlite |
 
 The highest declared `rust-version` among these is 1.95 (`gix`), so the workspace's minimum
 supported Rust is at least 1.95. The dependency tree has one `notify`, one `schemars` and one
@@ -124,6 +125,281 @@ themselves.
     `elk.bundled.js` inside our own module worker.
   - `@xyflow/react` 13 keeps `onlyRenderVisibleElements`.
 
+## Index store (measured 2026-12-11)
+
+**Outcome: bundled SQLite (`rusqlite`, FTS5) is confirmed as the index store.** This was the
+owner's approved proposal (decision log, O9a), and it is now measured against `redb` 5.0.1, a
+pure-Rust key-value store. The premises behind the comparison are owner decisions O9c–O9f.
+
+**Not proven:**
+- power loss;
+- Linux;
+- a real repository (the large-repo benchmark spike covers it);
+- an index on a network file system (local disk only, O9f).
+
+The machine was busy with other work during the main run: the load average was 18–38 during its
+query rounds and was not recorded for its other phases. A focused re-run was made at load 4–8; the
+tables below say which run each figure comes from. Tail latencies are noisy in both.
+
+### Method
+
+- **Corpus:** a throwaway Rust harness built the same synthetic Java-shaped index in both stores.
+  It has 50,000 files in 2,000 packages, each with 1 class and 19 methods, so 1,000,000
+  definitions. Definitions are keyed by blob, and a ref is a path → blob list. Ref B and ref C
+  each change 1% of ref A's files.
+- **Queries:** every query goes through a ref.
+  - Container summary: class and method counts under a path prefix, for one package and for one
+    top-level container of 2,500 files.
+  - Children of a class.
+  - Symbol lookup by simple name.
+  - Text search: one exact token, and one 3-letter prefix. Both stores split identifiers into
+    camelCase, digit and punctuation parts and return the first 50 matches in id order, with no
+    ranking (O9e). SQLite keeps only the best 50 while sorting; redb collects every matching key
+    (8 bytes each), then keeps the best 50 ids. Some prefixes match almost every
+    definition (for example `pub`, through `public`), so the maximum is reported as well as p99.
+- **Correctness first:** before any timing, both stores answered 360 queries on refs A, B and C
+  exactly as the generator's ground truth did. 5 of the 20 class keys and 5 of the 20 symbol keys
+  come from the files that refs B and C change. A negative control passed: ref B's answers differ
+  from ref A's ground truth.
+- **Settings:**
+  - 64 MiB page cache in both stores (8 MiB in three extra runs per store), and SQLite `mmap_size=0`.
+  - "Relaxed" is SQLite WAL with `synchronous=NORMAL` and no full flushes, against redb
+    `Durability::None`. These are not equivalent:
+    - SQLite still issues a plain `fsync` at each checkpoint;
+    - redb's relaxed commits never reach the file until a durable commit.
+  - "Synced" is `synchronous=FULL` with `fullfsync` and `checkpoint_fullfsync`, against redb
+    `Durability::Immediate`. Rust's `sync_data` issues `F_FULLFSYNC` on macOS, so both stores
+    flush the same way.
+  - Every index and the search table are written inline, in the same transaction as the
+    definitions, in both stores.
+- **Repeats:**
+  - cold load: 3 times per store;
+  - single-process queries: 6 rounds in the focused re-run, with both stores opened in shared
+    mode and the order swapped every round;
+  - cold index beside readers: 3 times per store, on a fresh file each time.
+- **Platform:** macOS 27.2.1 on Apple M3 Pro (arm64, APFS), rustc 1.100.1.
+
+### Results
+
+**Bulk insert and disk** (1M definitions, 1,000-file commits; "len" is file length, "alloc" is
+space allocated on disk):
+
+| | SQLite | redb |
+|---|---|---|
+| Cold index of ref A (median of 3) | 8.1 s (124k defs/s) | 13.6 s (73k defs/s) |
+| Peak RSS while indexing | 98 MB | 76 MB |
+| On disk after ref A | 314 MB len, 319 MB alloc | 319 MB len, 319 MB alloc |
+| Index ref B (1% new blobs, single process) | 0.6 s; 323 MB len, 336 MB alloc | 0.6 s; 637 MB len, 323 MB alloc (redb doubles the file length as it grows) |
+
+**Queries, one process, ref A, 1,000 random keys per type.** These come from the focused re-run:
+6 rounds, both stores opened in shared mode (redb `MultiWriter`), order swapped every round, load
+4–8. Values are in µs: the median p50, then the median p99 with its range across rounds, then the
+worst single query.
+
+| Query | SQLite p50 | SQLite p99 (range) | SQLite max | redb p50 | redb p99 (range) | redb max |
+|---|---|---|---|---|---|---|
+| Container summary, one package | 24 | 46 (36–64) | 490 | 29 | 68 (38–237) | 2,503 |
+| Container summary, 2,500 files | 474 | 795 (571–990) | 6,803 | 477 | 872 (529–2,106) | 12,988 |
+| Children of a class | 24 | 750 (239–766) | 2,029 | 26 | 152 (38–763) | 985 |
+| Symbol lookup (~250 hits) | 591 | 1,337 (1,159–1,528) | 83,765 | 534 | 1,138 (960–1,438) | 85,592 |
+| Text search, token | 16,568 | 57,742 (32,338–60,899) | 479,646 | 18,354 | 54,130 (36,397–72,369) | 1,000,979 |
+| Text search, prefix | 9,060 | 76,776 (72,964–82,180) | 359,118 | 10,895 | 89,651 (86,479–96,924) | 518,305 |
+
+- **Earlier runs:**
+  - In the main run's first pass (3 sequential repeats per store, redb in its default mode), redb's
+    median p99 was 2.4x better on the package summary and 2.5x better on children. It was 1.1–1.9x
+    better on the other four queries.
+  - In 5 interleaved rounds under load 18–38, with SQLite first in every round, it was worse on
+    most.
+  - No store is more than 2x better on p99 across all query types in any run.
+- **p50:** within about 1.2x either way in every run.
+- **Open plus first query, fresh process:** SQLite 0.7–4.7 ms, redb 3.1–14.2 ms. Neither store writes
+  on open.
+- **Peak RSS of a reader process:**
+  - 64 MiB cache: SQLite 97–98 MB; redb 120–158 MB in shared mode, and 103–120 MB in its default
+    mode.
+  - 8 MiB cache (same keys, same file, compared with 64 MiB in alternating runs): SQLite 24 MB,
+    redb 51–67 MB.
+  - The cost of 8 MiB: symbol lookup p50 rose from 0.56 to 0.75 ms in SQLite and from 0.48 to
+    0.73 ms in redb, and prefix search p50 roughly doubled (8.8 to 17.4 ms; 10.1 to 18.0 ms). The
+    other p50s did not move beyond noise.
+  - Part of redb's figure may be its search, which collects every matching key before keeping the
+    best 50.
+
+**Several processes on one file.** 4 reader processes queried ref A in a loop while a writer
+process indexed another ref, and a second writer process committed once. Reader samples count only
+while the writer was running.
+
+- **Readers alongside a writer:**
+  - SQLite: works.
+  - redb: works in `ConcurrencyMode::MultiWriter`. In the default mode a second process is
+    refused, even read-only ("Database already open. Cannot acquire lock."). `SingleWriter` (one
+    writing process, read-only others) exists but was not measured; it does not allow both `mcp`
+    and `ui` to index (O9c).
+- **Second writer process:**
+  - SQLite: commits after waiting 0.2–0.4 s, using `BEGIN IMMEDIATE`. In a separate run, a
+    deferred read-then-write transaction failed with "database is locked" after 0.2 s despite a
+    10 s `busy_timeout`. An immediate one waited for the other process and committed after
+    1.5 s.
+  - redb: commits after waiting 0.5–1.8 s.
+- **Durability:**
+  - SQLite: relaxed commits allowed.
+  - redb: refuses `Durability::None` when the file is shared (`NonDurableCommitUnsupported`,
+    run), so every commit syncs.
+- **Writer, index ref C (1% new blobs):** SQLite 0.7 s; redb 3.8 s.
+- **Writer, cold index of a 1M-definition ref:** SQLite 9.4–10.7 s (median 10.6); redb 23.1–25.9 s
+  (median 25.4). That is 3 runs each on a fresh file in the focused re-run, 2.4–2.5x apart in
+  every run. The main run gave 12.0 s against 29.3 s.
+- **Readers during that cold writer** (main run). Each SQLite reader kept 491–541 samples, about
+  80–90 per query type, so its p99 is close to the maximum; each redb reader kept 1,812–2,005.
+  Values are p50 / p99, as a range over the 4 readers:
+
+  | Query | SQLite | redb |
+  |---|---|---|
+  | Package summary | 33–37 µs / 3.0–3.4 ms | 46–49 µs / 2.7–4.1 ms |
+  | Children | 44–46 µs / 0.14–0.38 ms | 41–43 µs / 0.13–0.26 ms |
+  | Symbol | 1.7–2.0 ms / 4.3–8.5 ms | 1.1 ms / 3.1–3.7 ms |
+  | Token search | 50–54 ms / 106–161 ms | 35–37 ms / 79–150 ms |
+  | Prefix search | 64–67 ms / 203–450 ms | 22–23 ms / 200–500 ms |
+
+  While the cold writer runs, SQLite readers slow down more than redb's, which fits the WAL they
+  have to search growing.
+- **Reader errors:** none in either store.
+- **Disk at the end of the cold writer:**
+  - SQLite: 2,460–2,489 MB, of which the WAL was 1,842–1,846 MB in all four runs. The WAL went
+    only once every process had closed the file. Long-lived `ui` and `mcp` processes would keep it
+    at that size until a `TRUNCATE` checkpoint.
+  - redb: 637–1,275 MB len, 636–681 MB alloc across the four runs.
+
+**Incremental commits.** Worktree-style: each commit adds 1, 10 or 100 changed files and updates
+their paths in a ref. Values are p50 / p99 in ms; for 100 files there were 30 commits, so p99 is
+the maximum.
+
+| Files per commit | SQLite relaxed | SQLite synced | SQLite, reader process attached | redb relaxed (single process only) | redb synced | redb, reader process attached (always synced) |
+|---|---|---|---|---|---|---|
+| 1 | 0.43 / 20 | 4.0 / 28 | 0.55 / 10 | 0.61 / 0.78 | 9.9 / 11 | 13.0 / 16.7 |
+| 10 | 5.3 / 48 | 10.0 / 35 | 4.0 / 20 | 4.3 / 5.4 | 31.3 / 44 | 34.9 / 57 |
+| 100 | 75 / 86 (max) | 86 / 106 (max) | 41 / 53 (max) | 61 / 145 (max) | 125 / 165 (max) | 167 / 207 (max) |
+
+SQLite's p99 spikes are probably WAL checkpoints, but no run isolates them. The SQLite runs with a
+reader attached came after the relaxed runs on a warmer file, so treat the difference between
+those two columns as noise. The synced column is a real cost.
+
+**Crash safety.** A writer committed 100-file batches and printed each commit. It was killed with
+SIGKILL at a random point, 20 times per store and durability setting, and checked in a fresh
+process each time.
+
+- **What was checked after each kill:**
+  - the integrity check;
+  - children and a symbol for every committed file;
+  - 60 ground-truth queries (search, summaries, children and symbol) over the committed files;
+  - that nothing from an uncommitted batch was visible.
+- **Pass condition:** the batches present must be the acknowledged count or one more.
+- **SQLite, relaxed and synced:** 40 of 40 runs passed and no acknowledged commit was lost. In 24
+  runs the kill landed between a commit and its acknowledgement.
+- **redb, synced:** 20 of 20 passed in the default mode. Another 20 of 20 passed in shared mode
+  (`MultiWriter`, focused re-run), with no acknowledged commit lost.
+- **redb, relaxed:** 0 of 20 passed. The file was always intact and consistent, but every
+  acknowledged commit (18–245 batches) was lost, because `Durability::None` commits stay in memory
+  until a durable commit.
+
+This proves atomicity when the process dies. It does not prove durability through a power loss.
+
+**Corruption** (7 trials per store, on a 314–319 MB file):
+
+- **Truncated by a third:** both fail before any query returns. redb fails at open ("truncated below
+  stored layout"). SQLite opens, then the first statement returns `SQLITE_CORRUPT`, so the rebuild
+  path has to catch corruption from any statement, not only from open.
+- **16 corrupted 64-byte runs, 5 seeds:**
+  - both integrity checks reported all 5;
+  - the check took 1.3–1.4 s in SQLite and 0.4–1.5 s in redb;
+  - querying without the check, SQLite returned `SQLITE_CORRUPT` in 3 of 5 and ran in 2, while
+    the harness crashed in all 5 on bytes redb returned without an error (once inside redb
+    itself).
+- **One letter of a stored definition id changed:**
+  - SQLite's `integrity_check` passed, because row content is not checksummed;
+  - redb's checksums caught it (0.1 s);
+  - in both stores an ordinary query returned the damaged id as if it were good.
+- **Intact file:** the integrity check takes 1.6 s in SQLite and 0.2 s in redb.
+
+**Delete and reclaim:**
+
+| | SQLite | redb |
+|---|---|---|
+| Drop a ref with 50k unique blobs (1M definitions) | 5.0–6.1 s | 10.2–10.4 s |
+| Reclaim afterwards | 1.9 s, to 309 MB (FTS `optimize`, `VACUUM` and `wal_checkpoint(TRUNCATE)`) | 4.3 s, to 272 MB (`compact`) |
+| Reclaim after a small delete | 4.2–5.5 s (~620 MB file) | 6.0–6.5 s (546–681 MB allocated) |
+| Size once empty | 1.3 MB | under 0.1 MB |
+
+While a large delete runs, SQLite's WAL holds up to 358 MB more.
+
+**Binary and build:**
+
+- **Baseline harness:** 496 KB, stripped, `lto="thin"`.
+- **SQLite:** adds 1.81 MiB, 9 linked crates and 5 build-only crates, including `cc`. It compiles
+  vendored C, which the tree-sitter grammars already require. SQLite fixes arrive through
+  `rusqlite` / `libsqlite3-sys` version bumps. `rusqlite` 0.44.0 declares Rust 1.89, below the
+  1.95 floor set by `gix`.
+- **redb:** adds 1.19 MiB and 2 crates, all pure Rust.
+- **Advisories:** `cargo audit` on 2026-12-11, against the freshly fetched RustSec database
+  (1,641 advisories), reported none for either store. Its output is saved with the results.
+
+### Recommendation
+
+The rule was fixed before the run. A store was disqualified if it could not share the file with a
+writing process, failed the crash check, or could not answer the text search. `redb` would win
+only by being more than 2x better on interactive query p99 or on incremental commits, while no
+worse than 2x on cold insert. Otherwise SQLite stands.
+
+- **Disqualifiers:**
+  - redb's default mode cannot share the file.
+  - redb's relaxed mode fails the crash check.
+  - redb's shared mode (`MultiWriter`, always synced) passed the crash check and answered the
+    search, so that is the mode compared.
+- **Queries:** the owner's reading is that "more than 2x better" applies across all query types.
+  No run shows that for either store:
+  - redb's p99 was 2.4–2.5x better on two query types in one run;
+  - in shared mode it is better on three types and worse on three. The largest gap is children p99,
+    152 µs against 750 µs (4.9x). It is unexplained and looks like an effect of the run: SQLite's
+    children p99 was 68–191 µs in the main run's first pass and 33–37 µs in the two focused
+    8 MiB runs, and redb reached 763 µs in one
+    round;
+  - p50 is within about 1.2x.
+- **Incremental commits** with a second process attached: SQLite 0.55 ms against redb 13 ms for a
+  one-file change, and 41–75 ms against 167 ms for 100 files.
+- **Cold insert:** beside readers, the mode `ui` and `mcp` use, redb is 2.4–2.5x slower in all
+  three runs, past the 2x limit. Alone, in relaxed mode, it is 1.7x slower.
+
+**Use bundled SQLite.** Where redb did better, so it is known what is given up:
+
+- readers during a cold index slow down less;
+- the file is smaller once emptied;
+- the integrity check is faster and catches content damage.
+
+What the index implementation needs (run here unless marked untested):
+
+- **Write transactions:** `BEGIN IMMEDIATE` for every write, plus a `busy_timeout`.
+- **Durability:** WAL with `synchronous=NORMAL`. It lost nothing on process death. After a power
+  loss, the files whose commits were lost are re-indexed, and a full rebuild happens only if the
+  file is damaged (O9d).
+- **WAL growth:** the WAL reached 1.8 GB during a cold index beside 4 readers, in all four runs.
+  It has to be bounded by a checkpoint policy. Untested:
+  - With readers always active, a passive checkpoint cannot restart the WAL. It takes a `RESTART`
+    or `TRUNCATE` checkpoint that waits for them, for example between indexing batches.
+  - `journal_size_limit` only applies after the WAL restarts.
+- **Corruption:**
+  - run `PRAGMA integrity_check` after an unclean shutdown (1.6 s at this size);
+  - treat `SQLITE_CORRUPT` from any statement as a rebuild;
+  - accept that content damage is not detected. Untested: a per-blob checksum checked on read
+    would close that gap.
+- **Memory:** an 8 MiB page cache keeps a reader at 24 MB, inside the "tens of MB" budget, at the
+  query cost above. Untested: sizes between 8 and 64 MiB, and indexing at 8 MiB. Every write figure
+  here is at 64 MiB.
+- **Text search:** sorting every match by id before `LIMIT 50` puts SQLite's worst query at
+  0.48–0.65 s across runs. That is too slow for a keystroke-driven palette. Untested: returning matches in FTS
+  order or by `bm25`, and an FTS5 `prefix` index.
+- **Disk budget:** count the `-wal` file in every reported size.
+
 ## Resource budget (revised)
 
 | Item | Target |
@@ -134,7 +410,7 @@ themselves.
 | First open of a repo | Parse every file in parallel, once (rough guess: seconds for ~2k files, 1–3 minutes for 50k), with progress shown |
 | Disk | Index size grows with the repo (rough guess: hundreds of MB at 50k files); reported, and cleanable with a command |
 | Re-open / switch ref | Only changed blobs parsed |
-| Binary | Spec size + ~0.5–3 MB per grammar + ~1.5 MB for SQLite |
+| Binary | Spec size + ~0.5–3 MB per grammar + ~1.8 MiB for SQLite (measured, see "Index store") |
 | Browser tab | ~45–75 MB while open, 0% CPU when hidden (spec) |
 
 Compared with the original spec: the < 15 MB RAM target and "tree-sitter only on validate" are
