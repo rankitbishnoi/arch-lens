@@ -1,0 +1,24 @@
+[workspace]
+members = ["crates/arch-core", "crates/arch-lang-java", "crates/arch-cli"]
+# The benchmark harness has its own workspace; keep it out of this one.
+exclude = ["tools/index-store-bench"]
+resolver = "3"
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/rankitbishnoi/arch-lens"
+publish = false
+
+[workspace.dependencies]
+clap = { version = "4.6.10", features = ["derive"] }
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+
+[profile.release]
+opt-level = "z"
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
