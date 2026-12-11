@@ -39,6 +39,228 @@ Designed so contributors can add a language without touching the core.
 Effort estimate: ~3–5 days per language for good quality; ~1 day for classes and methods only.
 Binary grows ~0.5–3 MB per grammar.
 
+## Java: grammar coverage (measured 2026-12-11)
+
+**Outcome:**
+- **What tree-sitter-java's own `tags.scm` finds:** classes, interfaces and methods only.
+- **What it misses:** enums, records, annotation types, constructors, anonymous classes and
+  lambdas need patterns of their own.
+- **The draft query below** captures every construct on the list.
+- **Not possible:** nothing on the list is out of reach as a capture. Anonymous classes and
+  lambdas have no name in source, so any name for them would have to be computed in code.
+  Members the compiler generates have nothing to capture: a record's accessors and canonical
+  constructor are like Lombok's methods in this.
+- **IDs:** of the parameter-type rules tried, one is both overload-safe and stable under
+  rewrites that keep the signature on this sample (rule D below). Which rule IDs use is an
+  open decision for 02 · Graph Model.
+
+### Method
+
+- **Versions:** tree-sitter 0.27.2 and tree-sitter-java 0.23.5, the pinned versions in
+  09 · Tech Stack, run on rustc 1.100.1, macOS arm64.
+- **Sample:** a hand-written Java sample of 12 files, with 65 marker comments. Each marker names
+  the kind and name expected on the next line.
+- **Coverage probe:**
+  - it parsed every file and required no `ERROR` or `MISSING` nodes;
+  - it ran a query and checked that each marked line had a definition capture with the
+    expected name;
+  - for the draft query only, it also checked the capture had the expected kind, and that every
+    pattern matched at least once.
+- **Oracle:** `javac` 25 (Temurin) compiled the whole sample, so the sample is valid Java. Its
+  54 class files are the reference for binary names. `javap` on those class files confirmed which
+  class got which number for every numbering case quoted below.
+- **Not proven:**
+  - real repositories, since this is one hand-written sample;
+  - error recovery on files that do not parse. One valid case the grammar gets wrong:
+    `String @A ... a`, an annotation before the varargs dots, parses with an `ERROR` node;
+  - anonymous classes inside lambdas, static initialisers or instance initialisers;
+  - which class each computed binary name belongs to, beyond the cases checked with `javap`
+    (the probe compares names as a set);
+  - type variables declared on the class rather than the method;
+  - wildcard imports;
+  - a type written both qualified and unqualified in the same package.
+
+### Constructs
+
+- **tags.scm** is the grammar's own query, unmodified.
+- **Verdict:**
+  - *found* means `tags.scm` already captures every marked node;
+  - *custom* means only the draft query does;
+  - *not possible* would mean neither can.
+- "Found" means the node is captured. It does not mean the kind is told apart: an inner class
+  and a top-level class are both just `class` to `tags.scm`.
+- The last column says what the capture does not give, so code has to read it from elsewhere in
+  the tree. Only the names of anonymous classes and lambdas are absent from the tree altogether.
+  Where javac's name is given, it is for reference only; how these get IDs is open (see the end
+  of this section).
+
+| Construct | Kind in draft | tags.scm | Draft | Verdict | Not given by the capture (javac's name for reference) |
+|---|---|---|---|---|---|
+| Classes | `class` | captured | captured | found | Package and enclosing chain |
+| Interfaces | `interface` | captured | captured | found | Package and enclosing chain |
+| Enums | `enum` | missed | captured | custom | Package and enclosing chain |
+| Enum constants with a body | `enum_constant_body` | missed | captured | custom | A name; javac: `Enum$<n>`, sharing the anonymous-class counter |
+| Records | `record` | missed | captured | custom | Package and enclosing chain; accessors and canonical constructor are generated when not declared |
+| Compact record constructors | `compact_constructor` | missed | captured | custom | Parameter list, which comes from the record header |
+| Annotation types | `annotation_type` | missed | captured | custom | Package and enclosing chain |
+| Annotation type elements | `annotation_element` | missed | captured | custom | Nothing; elements take no parameters |
+| Inner and nested classes | `member_class` | captured | captured | found | Whether it is static: from `modifiers`, the parent (classes in interfaces and annotation types are implicitly static) and the declaration kind; javac: `Outer$Inner` |
+| Local classes | `local_class` | captured | captured | found | javac: `Enclosing$<k>Name`, k counting repeats of the name in one enclosing class |
+| Anonymous classes | `anonymous_class` | missed | captured | custom | A name; javac: `Enclosing$<n>` (rule below); `@name` captures the supertype |
+| Lambdas | `lambda` | missed | captured | custom | A name; javac emits synthetic methods such as `lambda$area$0` (stability not checked) |
+| Methods | `method` | captured | captured | found | Parameter types, see below |
+| Constructors | `constructor` | missed | captured | custom | Parameter types; javac: `<init>` |
+| Default interface methods | `default_method` | captured | captured | found | Nothing; the draft tells them apart from other methods |
+| Static interface methods | `static_interface_method` | captured | captured | found | Nothing; the draft tells them apart from other methods |
+| Generic methods | `generic_method` | captured | captured | found | Type variables and their bounds, for rule D |
+
+Only classes get the `member_class` and `local_class` kinds. Nested or local interfaces, enums and
+records are captured by their own kind only.
+
+**javac's numbering of anonymous classes, as observed:**
+- The counter belongs to the immediately enclosing class, anonymous classes included. An
+  anonymous class inside the anonymous class `A$1` is `A$1$1`.
+- An anonymous class passed as a constructor argument is numbered before the anonymous class
+  being created. In `new Thread(new Runnable() {...}) {}`, Runnable is `A$2` and Thread is `A$3`.
+- Enum constant bodies share the counter: in `Ops`, the bodies of `ADD` and `SUB` are `Ops$1` and
+  `Ops$2`, and an anonymous class in a later field is `Ops$3`.
+- A local class name used twice in one class gets `$1L` in the first method and `$2L` in the
+  second.
+- Otherwise, numbering followed source order in the sample.
+
+Computed this way, the binary names of every member, local and anonymous class and enum
+constant body matched the 54 class files javac produced, compared as a set.
+
+### Draft definitions query
+
+Several patterns can capture one node, and their kinds combine. A default generic method is
+captured as `method`, `generic_method` and `default_method`. Which of these become node kinds is
+decided with the ID scheme.
+
+```scheme
+; Java definitions for ArchLens (draft). Every @definition.* capture is a node candidate;
+; @name is its simple name. Several patterns can capture one node, and their kinds combine
+; (a default generic method is method, generic_method and default_method); which of them
+; become node kinds is decided with the ID scheme. The enclosing chain, the package and any
+; name for an anonymous class or lambda are computed in code, not by this query.
+
+; Types, wherever they are declared.
+(class_declaration name: (identifier) @name) @definition.class
+(interface_declaration name: (identifier) @name) @definition.interface
+(enum_declaration name: (identifier) @name) @definition.enum
+(record_declaration name: (identifier) @name) @definition.record
+(annotation_type_declaration name: (identifier) @name) @definition.annotation_type
+
+; Where a class sits: a member of another type, or local to a block.
+; Only classes get these kinds; nested or local interfaces, enums and records do not.
+[
+  (class_body (class_declaration name: (identifier) @name) @definition.member_class)
+  (interface_body (class_declaration name: (identifier) @name) @definition.member_class)
+  (enum_body_declarations (class_declaration name: (identifier) @name) @definition.member_class)
+  (annotation_type_body (class_declaration name: (identifier) @name) @definition.member_class)
+]
+[
+  (block (class_declaration name: (identifier) @name) @definition.local_class)
+  (constructor_body (class_declaration name: (identifier) @name) @definition.local_class)
+  (switch_block_statement_group (class_declaration name: (identifier) @name) @definition.local_class)
+]
+
+; Classes without a name: anonymous class bodies and enum constants with a body.
+(object_creation_expression
+  type: (_) @name
+  (class_body)) @definition.anonymous_class
+(enum_constant
+  name: (identifier) @name
+  body: (class_body)) @definition.enum_constant_body
+
+; Methods and constructors.
+(method_declaration name: (identifier) @name) @definition.method
+(method_declaration (type_parameters) name: (identifier) @name) @definition.generic_method
+(interface_body
+  (method_declaration (modifiers "default") name: (identifier) @name) @definition.default_method)
+(interface_body
+  (method_declaration (modifiers "static") name: (identifier) @name) @definition.static_interface_method)
+(constructor_declaration name: (identifier) @name) @definition.constructor
+(compact_constructor_declaration name: (identifier) @name) @definition.compact_constructor
+(annotation_type_element_declaration name: (identifier) @name) @definition.annotation_element
+
+; Lambdas have no name in source.
+(lambda_expression) @definition.lambda
+```
+
+### Parameter types for overload-safe IDs
+
+The parameter list comes from `formal_parameters`. What the tree holds, as observed:
+
+- **`formal_parameter`:** has `type` and `name` fields. Brackets written after the name
+  (`String a[]`) sit in a separate `dimensions` field on the parameter, not in the type.
+- **`spread_parameter` (varargs):** has no `type` field. The type is its first named child that
+  is not `modifiers`.
+- **`receiver_parameter` (`Foo this`):** appears as a named child of `formal_parameters`. It is
+  not a real parameter.
+- **Annotations and `final`:** before the type, they sit in `modifiers` on the parameter. A type
+  annotation on array brackets (`String @A [] a`) sits inside the type, under `dimensions`.
+- **Comments:** they can appear as children inside a parameter.
+
+Without type resolution, a rule can only rewrite the text that is there. Five rules were tried:
+
+- **A:** type text as written, whitespace removed, `...` kept.
+- **B:** simple names, generics erased. Array dimensions come from the type, the name and the
+  varargs `...` (each one becomes `[]`). Receiver parameters, modifiers and comments are dropped.
+- **C:** B, but names are qualified through single-type imports. Names written qualified are
+  kept as written, with an imported first segment expanded.
+- **D:** C, plus method type variables erased to their first bound (`Object` if none), applied
+  again when that bound is itself a type variable. This is closest to javac's erasure.
+- **E:** B, plus the type-variable erasure of D. These are simple-name IDs like the examples in
+  02 · Graph Model.
+
+**Constraint 1, overload-safe.** 16 legal overloads of `m` must get 16 different IDs. Among
+them: `int` and `Integer`, `int[]` and `int[][]`, `List<String>` and `Set<String>`,
+`com.acme.other.Foo` and `com.acme.probe.Foo`, `<T extends Number> m(T)` and `m(Object)`, and
+`(int, String)` and `(String, int)`.
+
+**Constraint 2, stable.** The same signature written differently must keep its ID. Eight groups
+were tried:
+
+- `String[] a`, `String a[]`, `String... a` and `String [ ] a`;
+- an imported `List` and `java.util.List`;
+- with and without `final` and an annotation;
+- `<T> m(T)` and `<U> m(U)`;
+- `<T, U extends T> m(U)` and `<A, B extends A> m(B)`;
+- `Map.Entry` and an imported `Entry`;
+- with and without a receiver parameter;
+- extra whitespace and a comment.
+
+| Rule | Overload collisions (of 16) | Stable groups (of 8) | Example ID |
+|---|---|---|---|
+| A | 0 | 2 | `m(Map.Entry<String,String>)` |
+| B | 1 | 6 | `m(Entry)` |
+| C | 0 | 6 | `m(java.util.Map.Entry)` |
+| D | 0 | 8 | `m(java.util.Map.Entry)` |
+| E | 1 | 8 | `m(Entry)` |
+
+- **A:** text as written fails stability almost everywhere: imports, varargs, name-side
+  brackets, the receiver and type-variable renames.
+- **B and E:** simple names collide when two types share a simple name (`a.Foo` and `b.Foo` in
+  one overload set).
+- **C:** it is not stable when method type variables are renamed.
+- **D:** it passes both constraints on this sample. Its known limits, not covered by the sample:
+  - a type from the same package, from `java.lang` or from a wildcard import stays a simple
+    name, so writing it fully qualified in one version and simply in another changes the ID;
+  - type variables declared on the class were not tried.
+- **Changing only type arguments** (`List<String>` to `List<Integer>`) keeps the ID under B to
+  E, as erasure does. Java cannot overload on that difference anyway, and the signature and body
+  hash still record the change.
+
+Proposed, for the owner to decide in 02 · Graph Model:
+- **D:** on this sample, it gives overload-safe, stable IDs at the cost of longer, qualified
+  names.
+- **E:** it keeps the short form of the current examples and accepts a collision when an
+  overload set mixes two types with the same simple name. It would need a fallback, such as
+  qualifying only the clashing types.
+
+How anonymous classes and lambdas get IDs, and whether they are nodes at all, is also open.
+
 ## Accuracy by part
 
 | Part | Accuracy | What is missed |
