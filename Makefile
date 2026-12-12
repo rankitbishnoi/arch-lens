@@ -3,9 +3,12 @@
 #
 # Needs the pinned Rust toolchain and Node 24 (ui/.nvmrc). The first run downloads the UI's
 # packages with `npm ci`.
+#
+# The checks CI runs are targets here too (fmt-check, clippy, build, test, msrv, check-docs, and
+# the UI ones below), so a local run and CI run the same commands.
 
 .NOTPARALLEL:
-.PHONY: all schema types ui ui-lint ui-typecheck check-types smoke
+.PHONY: all schema types ui ui-lint ui-typecheck check-types smoke fmt-check clippy build test msrv check-docs
 
 TARGET_DIR ?= $(or $(CARGO_TARGET_DIR),target)
 SCHEMA := $(abspath $(TARGET_DIR))/arch-schema.json
@@ -52,3 +55,25 @@ check-types: schema $(DEPS)
 # built any way.
 smoke:
 	TARGET_DIR="$(TARGET_DIR)" scripts/ui-smoke.sh "$(TARGET_DIR)/release/arch-lens"
+
+fmt-check:
+	cargo fmt --all --check
+
+clippy:
+	cargo clippy --workspace --all-targets --locked -- -D warnings
+
+build:
+	cargo build --workspace --all-targets --locked
+
+test:
+	cargo test --workspace --locked
+
+# The oldest Rust the workspace supports (`rust-version` in Cargo.toml). Needs that toolchain:
+# `rustup toolchain install 1.95 --profile minimal`.
+msrv:
+	RUSTUP_TOOLCHAIN=1.95 cargo check --workspace --all-targets --locked
+
+# The documents name no tracker keys, and their relative links resolve.
+check-docs:
+	! grep -rnE '\bARCH-[0-9]+\b' docs README.md
+	python3 scripts/check-doc-links.py

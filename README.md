@@ -23,6 +23,10 @@ This exports the schema, generates the UI's TypeScript types from it, builds the
 `target/release/arch-lens` with the UI inside it. The first run downloads the UI's npm packages.
 `arch-lens ui` then serves the UI on 127.0.0.1 and prints its URL.
 
+CI runs these make targets on Linux and macOS: `make fmt-check clippy build test ui-lint
+ui-typecheck check-types`, then `make` and `make smoke`. `make msrv` and `make check-docs` run
+once, on Linux.
+
 ## Design
 
 - [Overview and vision](docs/design/00-overview.md)
