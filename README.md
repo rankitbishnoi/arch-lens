@@ -10,6 +10,19 @@ down to a single method, and a plan-vs-PR check catches changes nobody planned.
 
 **Status:** design agreed, no code yet. First release targets Java.
 
+## Build
+
+You need the Rust toolchain pinned in `rust-toolchain.toml` and Node 24 (`ui/.nvmrc`). From the
+repository root:
+
+```sh
+make
+```
+
+This exports the schema, generates the UI's TypeScript types from it, builds the UI and builds
+`target/release/arch-lens` with the UI inside it. The first run downloads the UI's npm packages.
+`arch-lens ui` then serves the UI on 127.0.0.1 and prints its URL.
+
 ## Design
 
 - [Overview and vision](docs/design/00-overview.md)

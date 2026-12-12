@@ -13,4 +13,7 @@ path = "src/main.rs"
 
 [dependencies]
 arch-core = { path = "../arch-core" }
+axum.workspace = true
 clap.workspace = true
+rust-embed.workspace = true
+tokio.workspace = true

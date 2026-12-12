@@ -7,6 +7,8 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 
+mod web_server;
+
 /// Where `arch-lens schema` writes unless told otherwise.
 const DEFAULT_SCHEMA_PATH: &str = ".arch/schema.json";
 
@@ -28,6 +30,10 @@ enum Command {
         #[arg(long)]
         out: Option<PathBuf>,
     },
+    /// Serve the web UI on 127.0.0.1, on a free port, until stopped.
+    ///
+    /// Prints the URL as its first line of output.
+    Ui,
 }
 
 fn main() -> ExitCode {
@@ -49,6 +55,13 @@ fn main() -> ExitCode {
                 }
             }
         }
+        Some(Command::Ui) => match web_server::serve() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("error: cannot start the UI server: {error}");
+                ExitCode::FAILURE
+            }
+        },
     }
 }
 

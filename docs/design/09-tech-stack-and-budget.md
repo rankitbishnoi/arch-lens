@@ -75,7 +75,7 @@ different `notify` backend (inotify), so the watcher needs a Linux run before Li
 | `tokio` | 1.54.1 | 2026-10-21 | `default-features = false`, `rt`, `macros`, `net` | crates.io, tokio-rs/tokio |
 | `notify` | 9.0.0 | 2026-11-21 | default | crates.io, notify-rs/notify |
 | `notify-debouncer-full` | 0.8.0 | 2026-11-21 | default (**proposed** over `-mini`, see below) | crates.io, notify-rs/notify |
-| `rust-embed` | 8.14.0 | 2026-11-11 | default | crates.io, pyrossh.dev/repos/rust-embed |
+| `rust-embed` | 8.14.0 | 2026-11-11 | `mime-guess` (content types; see findings) | crates.io, pyrossh.dev/repos/rust-embed |
 | `serde` | 1.0.230 | 2026-12-08 | `derive` | crates.io, serde-rs/serde |
 | `schemars` | 1.2.3 | 2026-10-12 | default; the same copy `rmcp` uses | crates.io, GREsau/schemars |
 | `serde_json` | 1.0.157 | 2026-12-07 | default; already in the tree through `schemars` | crates.io, serde-rs/json |
@@ -102,6 +102,8 @@ themselves.
 | `elkjs` | 0.12.2 | 2026-11-25 | npm, kieler/elkjs |
 | `cmdk` | 1.1.1 | 2025-03-14 | npm, pacocoursey/cmdk (peer: React 18 or 19) |
 | `json-schema-to-typescript` | 16.0.0 | 2026-08-28 | npm, bcherny/json-schema-to-typescript |
+| `oxlint` | 1.97.0 | 2026-12-07 | npm, oxc-project/oxc (the UI's linter; see findings) |
+| `@types/react`, `@types/react-dom` | 19.3.3, 19.3.0 | 2026-11-25, 2026-09-09 | npm, DefinitelyTyped |
 
 ### Findings against the original blueprint
 
@@ -134,8 +136,28 @@ themselves.
   Vite React template also sets.
 - **Made exact: loose versions.** "React 19" → 19.3.1, "Zustand 5" → 5.1.0,
   "`@xyflow/react` v13+" → 13.1.0. v13 does exist, so that part of the blueprint was right.
-  `@xyflow/react` 13 brings in `react-compiler-runtime` 1.0.0. How the pins are written
-  (`=x.y.z` or ranges plus a committed lockfile) is decided with the workspace setup.
+  `@xyflow/react` 13 brings in `react-compiler-runtime` 1.0.0. The pins are written as caret
+  ranges plus a committed lockfile, as for Cargo: `ui/package-lock.json`, installed with
+  `npm ci`.
+- **Linter: oxlint, not typescript-eslint.** typescript-eslint 8.75.0 requires TypeScript below
+  6.1, so it cannot be installed beside TypeScript 7.0.2 with strict peer dependencies. oxlint
+  has no TypeScript dependency and carries the TypeScript, React and React hooks rules itself.
+- **`rust-embed` needs `mime-guess` and a build script.**
+  - Without the `mime-guess` feature an embedded file has no content type, and browsers refuse
+    a module script served without one. `mime_guess` is already a dependency of
+    `rust-embed-impl`, so the feature adds no crate.
+  - `ui/dist` is not committed, so the embed uses `allow_missing`. A plain Rust build then still
+    compiles, and the binary answers 503 until the UI is built.
+  - With `allow_missing` alone, cargo never re-embeds once `ui/dist` appears: nothing tells it
+    the folder is an input. `crates/arch-cli/build.rs` declares the folder for release builds.
+    Debug builds read the folder at run time and need nothing.
+  - `cargo install` from a checkout without a UI build gives a binary without the UI.
+- **Schema to TypeScript: the root `anyOf` works.** `json2ts` turns it into
+  `ArchLensMeaningLayer`, a union of the six file types. Two rough edges remain for the canvas
+  to deal with: the string enums `ApprovalStatus`, `CoverageFormat`, `FlowType`, `Relation`,
+  `Strictness` and `TicketKind` are inlined instead of exported, and `ChangeSet` is emitted
+  twice (`ChangeSet1`). The `-i`/`-o` form prints a spurious error, so the build uses the
+  positional form.
 - **Confirmed as written:**
   - The `rmcp` features `server`, `macros` and `transport-io` are the minimum: drop any one and it
     doesn't compile.
