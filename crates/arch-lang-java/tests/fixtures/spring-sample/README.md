@@ -1,0 +1,70 @@
+# Spring sample
+
+A small Java project in the controller → service → repository shape of a Spring service, used to
+check the Java pack's extraction and to dogfood ArchLens end to end. It has no framework
+dependencies: the wiring that a container would do is written by hand in `Application`, and the
+unit tests use JUnit 5's names but are only compiled (against `../junit-stub`), never run.
+
+## Layout
+
+- `base/` is the whole project at the base commit: `pom.xml`, `src/main/java`, `src/test/java`.
+- `ticket/` holds full copies of the files the "ticket" branch changes, at the same paths.
+- `build-history.sh <dest>` builds a git repository in `<dest>`: `main` with `base/`, and
+  `ticket` one commit later with `ticket/` copied over it. It runs git with no global or system
+  config and fixed names and dates, so the commit ids are the same on every machine.
+- `golden/base.nodes` and `golden/ticket.nodes` are the expected nodes at `main` and `ticket`.
+
+To get a repository to point ArchLens at:
+
+```sh
+sh crates/arch-lang-java/tests/fixtures/spring-sample/build-history.sh /tmp/spring-sample
+```
+
+## What it covers
+
+- Constructor injection at each layer: `ArticleController` → `ArticleService` →
+  `ArticleRepository`.
+- An interface with two implementations: `InMemoryArticleRepository` and
+  `CachingArticleRepository`, which has a non-static inner class, `Entry`.
+- Overloads, including varargs, a generic parameter and a method type variable:
+  `find(long)` / `find(String)`, `tagged(String...)` / `tagged(List<String>)`, and
+  `<T extends Article> T newer(T, T)`.
+- A record (`Article`) and an enum (`ArticleStatus`), each with one declared method.
+- A lambda and an anonymous class, which are not nodes.
+- Unit tests under `src/test/java` that call production methods.
+
+The ticket branch changes only `ArticleService`: it adds the private method `normalise(String)`,
+changes the body of the public `find(String)` to call it (same signature, so the same ID), and
+removes the public `count()`, which nothing called.
+
+## Golden node lists
+
+One node per line, `<id>` TAB `<path>`, sorted by ID in byte order, with `#` comment lines at
+the top only. The path is relative to the project root. The lists are written by hand. The
+header of each file states the ID rule and which declarations are nodes.
+
+The fixture avoids cases the ID rule has not been tried on yet: wildcard imports, type
+variables declared on a class, a type written both qualified and by simple name, nested types
+used as parameter types, compact record constructors, enum constants with bodies, local classes
+and annotation types.
+
+## What the tests here check, and what they don't
+
+The tests in `crates/arch-lang-java/tests/spring_sample_*.rs` check that:
+
+- `javac` compiles both versions (set `ARCH_LENS_REQUIRE_JAVAC=1` to fail instead of skipping
+  when there is no JDK);
+- the script builds the expected branches and diff, with pinned commit ids, whatever the
+  caller's environment and with stray files (such as `.DS_Store`) left out of the commits;
+- the golden lists are well formed and follow the ID syntax;
+- every golden node is declared in its own file, by name and parameter count;
+- the lambdas and the anonymous class stay in the source and out of the lists;
+- the two lists differ by exactly the ticket change.
+
+When a fixture file changes on purpose, the pinned commit ids in `spring_sample_history.rs`
+change with it; update them in the same commit.
+
+They do not show that a list is complete, or that each parameter type was qualified and erased
+correctly. That takes extracted output to compare with, and those tests live with Java
+definition extraction. Expected call edges come with call-edge extraction, and the expected diff
+comes with the diff engine.
