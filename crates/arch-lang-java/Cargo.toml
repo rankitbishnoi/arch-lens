@@ -6,3 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
+
+[dev-dependencies]
+# The fixture tests read the history they build through the git reader.
+arch-core = { path = "../arch-core" }

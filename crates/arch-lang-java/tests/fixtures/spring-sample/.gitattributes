@@ -1,0 +1,3 @@
+# Keep the fixture's bytes identical on every checkout, so the history it builds has the same
+# commit ids everywhere.
+* text eol=lf

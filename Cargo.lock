@@ -94,6 +94,9 @@ dependencies = [
 [[package]]
 name = "arch-lang-java"
 version = "0.0.0"
+dependencies = [
+ "arch-core",
+]
 
 [[package]]
 name = "atomic-waker"
