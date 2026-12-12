@@ -38,7 +38,13 @@ Each version was exercised in throwaway probes outside the repo, not just looked
 - **`gix`:** a reader opened a repository, resolved two refs, found their merge-base, listed the
   files at a ref, read a blob and diffed the two trees. On two diverged branches the merge-base
   and the change count matched `git merge-base` and `git diff-tree -t -r`. A logging `git` placed
-  first on `PATH` recorded no calls, so no `git` process was started.
+  first on `PATH` recorded no calls, so no `git` process was started. A second probe, for the git
+  reader, added the `dirwalk` and `blob-diff` features: the working-tree walk honoured
+  `.gitignore` (an untracked ignored file left out, a force-added one kept), a real `--depth 1`
+  clone returned no merge-base, and the line hunks matched `git diff -U0` (Myers) on Java-like
+  edits, including two where only the slider heuristic agrees with git. The reader's own test now
+  checks that no process starts, with `git`, filter, textconv and fsmonitor commands armed as
+  loggers. macOS only; unproven on Windows.
 - **`rmcp`:** a stdio server answered `initialize`, `tools/list` and `tools/call` for a
   macro-defined tool.
 - **`tree-sitter-java`:** a Java class (annotations, generics, a constructor, a record) parsed with
@@ -61,7 +67,7 @@ different `notify` backend (inotify), so the watcher needs a Linux run before Li
 
 | Crate | Version | Released | Features used | Source |
 |---|---|---|---|---|
-| `gix` | 0.91.0 | 2026-11-22 | `default-features = false`, `sha1`, `revision` | crates.io, GitoxideLabs/gitoxide |
+| `gix` | 0.91.0 | 2026-11-22 | `default-features = false`, `sha1`, `revision`, `dirwalk`, `blob-diff`, `parallel` | crates.io, GitoxideLabs/gitoxide |
 | `tree-sitter` | 0.27.2 | 2026-11-07 | default; runtime accepts grammar ABI 13–15 | crates.io, tree-sitter/tree-sitter |
 | `tree-sitter-java` | 0.23.5 | 2024-12-21 | default; grammar ABI 14 (latest release) | crates.io, tree-sitter/tree-sitter-java |
 | `rmcp` | 3.13.0 | 2026-12-09 | `default-features = false`, `server`, `macros`, `transport-io` | crates.io, modelcontextprotocol/rust-sdk |
@@ -102,10 +108,22 @@ themselves.
 - **Corrected: `gix` with only `default-features = false` does not compile.** It fails with
   "Please set either the `sha1` or the `sha256` feature flag". Use `sha1` and `revision`. Without
   `revision` there is no `rev_parse_single` or `merge_base`. Tree diffs use `gix::diff::tree` with
-  a `Recorder`, which needs no extra feature. `blob-diff` (needed for `diff_tree_to_tree`) is left
-  out: it adds ten crates (attributes, filters, worktree, submodules) for git-level rename
-  tracking and line diffs, and the design matches moved code by body hash instead. The 512 KB
-  object cache is set with `object_cache_size_if_unset`.
+  a `Recorder`, which needs no extra feature. The 512 KB object cache is set with
+  `object_cache_size_if_unset`.
+- **Changed: the git reader adds `dirwalk`, `blob-diff` and `parallel`.** `.gitignore` for
+  `WORKTREE` needs `dirwalk` (git's own ignore walk), and changed line ranges need a line diff
+  (`blob-diff`). Counted with `cargo tree -e normal`: 92 packages with `sha1` and `revision`, 103
+  with `dirwalk`, 104 with `blob-diff` as well. Most of the crates once blamed on `blob-diff` come
+  from the `attributes` feature, which `dirwalk` turns on anyway, so `blob-diff` adds one crate,
+  `gix-imara-diff`. The reader calls the line diff on raw bytes and never uses gix's filter
+  pipeline or textconv; `gix-command` was already linked before. `parallel` (3 more crates) makes
+  the repository handle `Send` so the indexer's threads can share one reader. Renames are still
+  not tracked: moved code is matched by body hash. `rustix` (`fs`), already in the dependency tree
+  through gix, is now a direct dependency on Unix: working-tree files are opened one directory
+  at a time from the working tree's descriptor with `O_NOFOLLOW`, and the file itself with
+  `O_NONBLOCK`, so a symbolic link swapped in below the working-tree root during a read
+  cannot lead outside it (the root itself is resolved once, at open) and a FIFO cannot block it. Hard links are not detected, and gix's own walk opens
+  `.gitignore` files with a blocking open.
 - **Added: `tokio` features.** The blueprint names none. With default features off our code needs
   `rt`, `macros` and `net`.
 - **Proposed: `notify-debouncer-full` instead of `-mini`.** Both build against `notify` 9; only
@@ -413,7 +431,7 @@ What the index implementation needs (run here unless marked untested):
 | First open of a repo | Parse every file in parallel, once (rough guess: seconds for ~2k files, 1–3 minutes for 50k), with progress shown |
 | Disk | Index size grows with the repo (rough guess: hundreds of MB at 50k files); reported, and cleanable with a command |
 | Re-open / switch ref | Only changed blobs parsed |
-| Binary | Spec size + ~0.5–3 MB per grammar + ~1.8 MiB for SQLite (measured, see "Index store") |
+| Binary | Spec size + ~0.5–3 MB per grammar + ~1.8 MiB for SQLite (measured, see "Index store") + ~2.4 MiB for the git reader (measured with the main reader operations called, release profile) |
 | Browser tab | ~45–75 MB while open, 0% CPU when hidden (spec) |
 
 Compared with the original spec: the < 15 MB RAM target and "tree-sitter only on validate" are

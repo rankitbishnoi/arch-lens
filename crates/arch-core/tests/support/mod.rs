@@ -1,0 +1,157 @@
+//! Fixture repositories for the git reader tests, built with the `git` command line.
+//!
+//! Only the tests run `git`; the reader itself never does. Every call is hermetic: no global or
+//! system config, fixed names and dates, and a ceiling so git never walks up into the
+//! repository the tests live in.
+
+#![allow(
+    dead_code,
+    reason = "each test binary uses a different part of the fixtures"
+)]
+#![allow(
+    clippy::disallowed_methods,
+    reason = "the fixtures, unlike the reader, are built with the git command line"
+)]
+
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+/// The root every fixture lives under.
+pub fn root() -> PathBuf {
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("git-reader-fixtures");
+    std::fs::create_dir_all(&root).expect("create the fixture root");
+    root
+}
+
+/// An empty directory for one test, wiped first.
+pub fn fresh(name: &str) -> PathBuf {
+    let dir = root().join(name);
+    if dir.exists() {
+        std::fs::remove_dir_all(&dir).expect("wipe the old fixture");
+    }
+    std::fs::create_dir_all(&dir).expect("create the fixture");
+    dir
+}
+
+/// A `git` command with the hermetic environment, run in `dir`.
+pub fn git_command(dir: &Path) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.arg("-C")
+        .arg(dir)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", root())
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CEILING_DIRECTORIES", root())
+        .env("GIT_AUTHOR_NAME", "Fixture")
+        .env("GIT_AUTHOR_EMAIL", "fixture@example.com")
+        .env("GIT_AUTHOR_DATE", "2026-01-01T00:00:00Z")
+        .env("GIT_COMMITTER_NAME", "Fixture")
+        .env("GIT_COMMITTER_EMAIL", "fixture@example.com")
+        .env("GIT_COMMITTER_DATE", "2026-01-01T00:00:00Z");
+    cmd
+}
+
+/// Runs `git` in `dir` and returns its trimmed standard output; panics on failure.
+pub fn git<S: AsRef<OsStr>>(dir: &Path, args: &[S]) -> String {
+    let out = git_command(dir)
+        .args(args)
+        .output()
+        .expect("run git for a fixture");
+    assert!(
+        out.status.success(),
+        "git {:?} in {} failed: {}",
+        args.iter()
+            .map(|a| a.as_ref().to_owned())
+            .collect::<Vec<_>>(),
+        dir.display(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+/// A new repository on `main` in a fresh directory.
+pub fn init(name: &str) -> PathBuf {
+    let dir = fresh(name);
+    git(&dir, &["init", "-q", "-b", "main"]);
+    dir
+}
+
+/// Writes `content` to `path` under `dir`, creating parent directories.
+pub fn write(dir: &Path, path: &str, content: impl AsRef<[u8]>) {
+    let full = dir.join(path);
+    std::fs::create_dir_all(full.parent().expect("a parent")).expect("create parents");
+    std::fs::write(full, content).expect("write a fixture file");
+}
+
+/// Stages everything and commits; returns the commit id.
+pub fn commit_all(dir: &Path, message: &str) -> String {
+    git(dir, &["add", "-A"]);
+    git(dir, &["commit", "-q", "--allow-empty", "-m", message]);
+    git(dir, &["rev-parse", "HEAD"])
+}
+
+/// A symbolic link at `link` (under `dir`) pointing at `target`.
+#[cfg(unix)]
+pub fn symlink(dir: &Path, target: &str, link: &str) {
+    std::os::unix::fs::symlink(target, dir.join(link)).expect("create a symlink");
+}
+
+/// Sets the executable bits on `path` under `dir`, so `git add` records mode 100755.
+#[cfg(unix)]
+pub fn make_executable(dir: &Path, path: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let full = dir.join(path);
+    let mut perms = std::fs::metadata(&full).expect("stat").permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(full, perms).expect("chmod");
+}
+
+/// Hunks as `git diff -U0 --diff-algorithm=myers` reports them, as 0-based half-open
+/// `(before, after)` ranges.
+pub fn git_diff_hunks(old: &[u8], new: &[u8], name: &str) -> Vec<(u32, u32, u32, u32)> {
+    let dir = fresh(name);
+    write(&dir, "old", old);
+    write(&dir, "new", new);
+    let out = git_command(&dir)
+        .args([
+            "diff",
+            "--no-index",
+            "-U0",
+            "--diff-algorithm=myers",
+            "--no-ext-diff",
+            "--no-textconv",
+            "old",
+            "new",
+        ])
+        .output()
+        .expect("run git diff");
+    // `git diff --no-index` exits 1 when the files differ.
+    assert!(out.status.code().is_some_and(|c| c <= 1), "git diff failed");
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|l| l.starts_with("@@ "))
+        .map(|l| {
+            let mut parts = l.split(' ').skip(1);
+            let (a, b) = range(parts.next().expect("old range").trim_start_matches('-'));
+            let (c, d) = range(parts.next().expect("new range").trim_start_matches('+'));
+            (a, b, c, d)
+        })
+        .collect()
+}
+
+/// `start,count` (1-based, count 1 if absent; for count 0 the start is the line before) to a
+/// 0-based half-open range.
+fn range(text: &str) -> (u32, u32) {
+    let (start, count) = match text.split_once(',') {
+        Some((s, c)) => (s.parse::<u32>().unwrap(), c.parse::<u32>().unwrap()),
+        None => (text.parse::<u32>().unwrap(), 1),
+    };
+    if count == 0 {
+        (start, start)
+    } else {
+        (start - 1, start - 1 + count)
+    }
+}

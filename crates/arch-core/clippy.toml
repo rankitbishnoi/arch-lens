@@ -1,0 +1,5 @@
+# The git reader must never start a process (no `git` subprocesses): ban the entry point in this
+# crate. A file here, not at the repository root, so it does not reach tools/index-store-bench.
+disallowed-methods = [
+    { path = "std::process::Command::new", reason = "arch-core runs no external programs" },
+]

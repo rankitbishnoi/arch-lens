@@ -6,6 +6,11 @@
   the target project needed.
 - Source files are read straight from git objects for any ref (`gix`), or from disk for
   `WORKTREE`. No checkout.
+- `WORKTREE` is what git would show: tracked files plus untracked files that are not ignored
+  (`.gitignore`, `.git/info/exclude`, `core.excludesFile`); nested repositories, symbolic links
+  and submodules are left out. Content is the raw bytes on disk with no git filters, and a file's
+  blob hash is computed from them, so an unchanged file keeps the hash it has at the ref and is
+  not parsed again. A file deleted from disk counts as deleted. Decided 2026-12-11.
 - Each parsed file's result is stored in the **on-disk index** keyed by blob content hash, so an
   unchanged file is never parsed twice, across refs and runs. The index also holds the symbol
   table used to resolve call edges, and a full-text table for search.
@@ -266,12 +271,17 @@ How anonymous classes and lambdas get IDs, and whether they are nodes at all, is
 | Part | Accuracy | What is missed |
 |---|---|---|
 | Nodes (classes, methods, functions) | Near exact for hand-written code; tolerant of syntax errors | Generated code: Lombok, macros, codegen, runtime-built JS |
-| Which symbols a change touched (diff hunk → definition line ranges) | Exact | Nothing within supported syntax |
+| Which symbols a change touched (diff hunk → definition line ranges) | Exact¹ | Nothing within supported syntax |
 | Call edges, same file / imported function | Very reliable | |
 | Call edges via typed field or constructor injection | Good | |
 | Call edges via interface | Resolves to the interface method, not the implementation | Which implementation runs |
 | Chained calls, inferred types | Weak | |
 | Callbacks, events, DI by string token, reflection | Mostly missed | Recorded by agents in flows instead |
+
+¹ For `WORKTREE`, exact for the bytes on disk. With `core.autocrlf`, or attributes that change
+content on checkout (`text`, `eol`, `filter` such as LFS, `ident`, `working-tree-encoding`), the
+affected files differ from the ref (the reader reports this so it can be shown), and under
+sparse checkout the files left out of the checkout read as deleted.
 
 **Consequences for the design**
 

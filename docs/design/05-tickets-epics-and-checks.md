@@ -44,6 +44,12 @@ Inputs:
 - the actual change: generated diff (base → HEAD) of nodes whose line ranges intersect the git
   diff, plus meaning-layer changes
 
+The git diff's line ranges come from the same Myers diff, with the same slider heuristic, that
+`git diff` uses. Each hunk has a base-side and a head-side range, 0-based and half-open; a pure
+insertion has an empty base range and a pure deletion an empty head range. Head-side ranges are
+intersected with nodes at HEAD, base-side ranges with nodes at the base. A binary file counts as
+wholly changed. Decided 2026-12-11.
+
 Report sections:
 
 | Finding | Meaning |

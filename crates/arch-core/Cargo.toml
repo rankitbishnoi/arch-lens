@@ -8,8 +8,13 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+gix.workspace = true
 rusqlite.workspace = true
 schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_path_to_error.workspace = true
+
+# Opening working-tree files one directory at a time without following symbolic links.
+[target.'cfg(unix)'.dependencies]
+rustix.workspace = true
