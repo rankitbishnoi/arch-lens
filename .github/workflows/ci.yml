@@ -1,0 +1,130 @@
+# Every check here is a make target, the same one the local checks run, so the two agree.
+#
+# `ci-ok` is the one check a merge waits on.
+#
+# Pull requests from forks run with a read-only token and no secrets. Keep it that way: no
+# `pull_request_target`, no secrets in this workflow, actions pinned by commit SHA.
+
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A newer push to a pull request cancels its older run. Every other run gets its own group, so
+# no run on main is dropped from the queue.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: check (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install the Rust toolchain from rust-toolchain.toml
+        run: |
+          rustup toolchain install
+          rustup show active-toolchain
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: ui/.nvmrc
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+
+      # For the Java fixture test, which must not skip in CI.
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "25"
+
+      - run: make fmt-check
+      - run: make clippy
+      - run: make build
+      - run: make test
+        env:
+          ARCH_LENS_REQUIRE_JAVAC: "1"
+      - run: make ui-lint
+      - run: make ui-typecheck
+      - run: make check-types
+
+      - name: Build the release binary with the UI embedded
+        run: make
+      - name: Check the binary serves the embedded UI
+        run: make smoke
+
+      # Not for pull requests from forks: a binary built from someone else's branch should not
+      # sit on the Actions page under the project's artifact name.
+      - if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: arch-lens-${{ runner.os }}-${{ runner.arch }}
+          path: target/release/arch-lens
+          if-no-files-found: error
+          retention-days: 14
+
+  msrv:
+    name: msrv (1.95)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    # Overrides rust-toolchain.toml for every step, the cache key included.
+    env:
+      RUSTUP_TOOLCHAIN: "1.95"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.95 --profile minimal
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: msrv
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: make msrv
+
+  docs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: make check-docs
+
+  ci-ok:
+    if: always()
+    needs: [check, msrv, docs]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    permissions: {}
+    steps:
+      - name: Every job passed
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "needs: $RESULTS"
+          [ -n "$RESULTS" ] || exit 1
+          for r in $RESULTS; do
+            [ "$r" = success ] || exit 1
+          done
