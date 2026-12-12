@@ -72,6 +72,8 @@ different `notify` backend (inotify), so the watcher needs a Linux run before Li
 | `rust-embed` | 8.14.0 | 2026-11-11 | default | crates.io, pyrossh.dev/repos/rust-embed |
 | `serde` | 1.0.230 | 2026-12-08 | `derive` | crates.io, serde-rs/serde |
 | `schemars` | 1.2.3 | 2026-10-12 | default; the same copy `rmcp` uses | crates.io, GREsau/schemars |
+| `serde_json` | 1.0.157 | 2026-12-07 | default; already in the tree through `schemars` | crates.io, serde-rs/json |
+| `serde_path_to_error` | 0.1.20 | 2025-09-15 | default; field paths in `.arch` file errors | crates.io, dtolnay/path-to-error |
 | `clap` | 4.6.10 | 2026-11-24 | `derive` | crates.io, clap-rs/clap |
 | `rusqlite` | 0.44.0 | 2026-12-10 | `bundled` (SQLite 3.55.0, FTS5 compiled in) | crates.io, rusqlite/rusqlite |
 

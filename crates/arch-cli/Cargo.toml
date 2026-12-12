@@ -12,4 +12,5 @@ name = "arch-lens"
 path = "src/main.rs"
 
 [dependencies]
+arch-core = { path = "../arch-core" }
 clap.workspace = true

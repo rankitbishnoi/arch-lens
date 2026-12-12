@@ -102,6 +102,30 @@ Differences from the original spec:
 - `shades.prod` / `shades.test` paths are derived from extraction, not written.
 - New files: `config.json`, `approvers.json`, `tickets/`.
 
+## Flow file `.arch/flows/*.arch.json` (proposed shape)
+
+Cross-module flows and state machines. Same `flows` array as a module file, with no `module` and
+no `annotations`:
+
+```json
+{
+  "flows": [
+    {
+      "id": "journey:checkout",
+      "type": "user_journey",
+      "label": "Checkout",
+      "tags": ["revenue"],
+      "steps": [
+        { "from": "sys:reader", "to": "sys:articles-api", "label": "place order" },
+        { "from": "sys:articles-api", "to": "ext:stripe", "label": "charge card" }
+      ]
+    }
+  ]
+}
+```
+
+Steps run in array order; there is no `order` field.
+
 ## Ticket record (see 05 for semantics)
 
 ```json
@@ -130,3 +154,27 @@ Differences from the original spec:
 plan-vs-actual report, merge information.
 
 An epic record has `"kind": "epic"`, a title, an optional parent, and no `plan`.
+
+## Rules for every file
+
+- **Schema:** `arch-lens schema` writes `.arch/schema.json` from the same Rust types that read
+  these files. Any file may name it in an optional `"$schema"` key for editor completion.
+- **Required fields (proposed):** `approvers.json` `roles`; module `module`; flow file `flows`;
+  flow `id` and `type`; step `from` and `to`; approval `status`, `by` and `date`; ticket `id`,
+  `kind` and `title`; system entries `id` and `label`; edge `from`, `to` and `relation`; coverage
+  `format` and `path`. Everything else is optional.
+- **Unknown fields are errors,** so a typo fails instead of being dropped, and a module file can
+  never redeclare `nodes` or `edges`. Duplicate keys in `annotations`, `approvals` and `roles`
+  are errors too.
+- **Absent, not null:** writers leave out empty and default values. Readers treat `null` as
+  absent for optional values that have no default (a string such as `parent` or `editor`, an
+  optional enum such as `lifecycle`, `plan`, `result`). A list, a map, a nested object (a
+  settings object such as `governance`, or `links`, `plan.nodes`, `plan.flows`), or a setting
+  with a default (`strictness`, `governance.enforceApprovers`, `tickets.keyPattern`) must be
+  absent or of its type, never `null`. A ticket's `result` is the exception for
+  writers and is written as `null` until the record is finalized.
+- **Compatibility (proposed rule):** once the first `.arch` file is committed, schema changes are
+  additive only and new fields are optional. No field or value is renamed, removed or narrowed,
+  no default changes (writers leave defaults out, so a file's meaning rests on them), and frozen
+  ticket records always parse. Files are read at any ref, so an older `arch-lens` can
+  still reject a file written for a newer schema; the fix is to upgrade.

@@ -3,3 +3,5 @@
 // The index is built on SQLite. Keep the dependency linked, without an unused-dependency
 // warning, until the index module uses it.
 use rusqlite as _;
+
+pub mod schema;
