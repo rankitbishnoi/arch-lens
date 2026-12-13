@@ -189,6 +189,58 @@ fn null_is_not_an_empty_nested_object() {
 }
 
 #[test]
+fn null_is_not_an_empty_map() {
+    let cases = [
+        (
+            FileKind::Module,
+            "a/.arch.json",
+            r#"{ "module": "a", "annotations": null }"#,
+            "/annotations",
+        ),
+        (
+            FileKind::Module,
+            "a/.arch.json",
+            r#"{ "module": "a", "annotations": { "k": { "approvals": null } } }"#,
+            "/annotations/k/approvals",
+        ),
+        (
+            FileKind::Module,
+            "a/.arch.json",
+            r#"{ "module": "a", "flows": [ { "id": "f", "type": "api", "approvals": null } ] }"#,
+            "/flows/0/approvals",
+        ),
+        (
+            FileKind::Ticket,
+            ".arch/tickets/X-1.json",
+            r#"{ "id": "X-1", "kind": "ticket", "title": "t", "plan": { "approvals": null } }"#,
+            "/plan/approvals",
+        ),
+        (
+            FileKind::Approvers,
+            ".arch/approvers.json",
+            r#"{ "roles": null }"#,
+            "/roles",
+        ),
+    ];
+    // Every case is checked before failing, so one broken map reader shows every place it is used.
+    let wrong: Vec<String> = cases
+        .iter()
+        .filter_map(|(kind, file, text, location)| {
+            let field = location.rsplit('/').next();
+            match parse_file(*kind, Path::new(file), text) {
+                Ok(_) => Some(format!("{location}: accepted")),
+                Err(e) if e.location != *location || e.field.as_deref() != field => Some(format!(
+                    "{location}: reported at {:?}, field {:?}",
+                    e.location, e.field
+                )),
+                Err(_) => None,
+            }
+        })
+        .collect();
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
 fn non_default_config_values_are_written() {
     let text = r#"{ "strictness": "strict", "governance": { "enforceApprovers": true },
                     "tickets": { "keyPattern": "[A-Z]+-[0-9]+" } }"#;
@@ -211,9 +263,16 @@ fn null_is_not_a_default() {
             r#"{ "governance": { "enforceApprovers": null } }"#,
             "/governance/enforceApprovers",
         ),
+        (r#"{ "governance": null }"#, "/governance"),
     ] {
-        let error = parse_file(FileKind::Config, Path::new(".arch/config.json"), text).unwrap_err();
-        assert_eq!(error.location, location);
+        let error =
+            parse_file(FileKind::Config, Path::new(".arch/config.json"), text).expect_err(text);
+        assert_eq!(error.location, location, "{text}");
+        assert_eq!(
+            error.field.as_deref(),
+            location.rsplit('/').next(),
+            "{text}"
+        );
     }
     let parsed = parse_file(
         FileKind::Config,
