@@ -474,7 +474,7 @@ fn worktree_fixture(name: &str) -> std::path::PathBuf {
     write(&dir, "secret.txt", "info/exclude\n");
     write(&dir, "old.bak", "core.excludesFile\n");
     write(&dir, "nested/inner.txt", "inside a nested repo\n");
-    git(&dir.join("nested"), &["init", "-q"]);
+    git(&dir.join("nested"), &["init", "-q", "--object-format=sha1"]);
     support::symlink(&dir, "a.txt", "link");
     support::symlink(&dir, "sub", "linkdir");
     dir
@@ -1327,7 +1327,7 @@ fn worktree_read_detects_file_replaced_by_a_socket() {
     let dir = std::env::temp_dir().join(format!("al-sock-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    git(&dir, &["init", "-q", "-b", "main"]);
+    git(&dir, &["init", "-q", "--object-format=sha1", "-b", "main"]);
     write(&dir, "a.txt", "a\n");
     commit_all(&dir, "first");
     let handle = open(&dir);
