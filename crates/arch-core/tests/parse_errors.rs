@@ -212,12 +212,50 @@ fn second_mistake_gets_its_own_pointer() {
     assert_eq!(error.location, "/governance");
     assert_eq!(error.field.as_deref(), Some("governance"));
 
+    // Same again with `editor` written as an object. Its key `a` has no schema, so it must not
+    // go on the path at all: the pop meant for `editor` would remove `a` instead, and the
+    // pointer would read `/editor/governance`.
+    let error = reject(
+        FileKind::Config,
+        ".arch/config.json",
+        r#"{ "editor": { "a": 1 }, "governance": [] }"#,
+    );
+    assert_eq!(error.location, "/governance");
+    assert_eq!(error.field.as_deref(), Some("governance"));
+
     let error = reject(
         FileKind::Module,
         MODULE,
         r#"{ "module": "a", "description": ["line"], "flows": [ { "id": "x", "type": "api", "steps": [ ["a", "b"] ] } ] }"#,
     );
     assert_eq!(error.location, "/flows/0/steps/0");
+}
+
+#[test]
+fn clean_list_item_leaves_no_index_behind() {
+    // Flow 0 and step 0 of flow 1 are clean; step 1 of flow 1 is a list where a step object
+    // belongs, which the schema check (not the typed read) catches.
+    let flows = r#""flows": [
+        { "id": "ok", "type": "api", "steps": [ { "from": "a", "to": "b" } ] },
+        { "id": "x", "type": "api", "steps": [ { "from": "a", "to": "b" }, ["a", "b"] ] }
+    ]"#;
+    for (kind, file, text) in [
+        (
+            FileKind::Module,
+            MODULE,
+            format!(r#"{{ "module": "a", {flows} }}"#),
+        ),
+        (
+            FileKind::Flow,
+            ".arch/flows/journeys.arch.json",
+            format!("{{ {flows} }}"),
+        ),
+    ] {
+        let error = reject(kind, file, &text);
+        assert_eq!(error.location, "/flows/1/steps/1", "{kind:?}");
+        assert_eq!(error.field.as_deref(), Some("steps"), "{kind:?}");
+        assert_eq!(error.position, None, "{kind:?}: found by the schema check");
+    }
 }
 
 #[test]
