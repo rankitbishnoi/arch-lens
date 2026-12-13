@@ -46,6 +46,10 @@ The original blueprint is kept in
 [archlens_initial_project_specification.md](archlens_initial_project_specification.md); the
 design documents above win where they differ.
 
+## Security
+
+To report a vulnerability, follow [SECURITY.md](SECURITY.md). Please don't open a public issue.
+
 ## Licence
 
 Licensed under either of
