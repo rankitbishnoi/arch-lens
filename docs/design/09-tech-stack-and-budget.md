@@ -196,10 +196,12 @@ tables below say which run each figure comes from. Tail latencies are noisy in b
   - Children of a class.
   - Symbol lookup by simple name.
   - Text search: one exact token, and one 3-letter prefix. Both stores split identifiers into
-    camelCase, digit and punctuation parts and return the first 50 matches in id order, with no
-    ranking (O9e). SQLite keeps only the best 50 while sorting; redb collects every matching key
-    (8 bytes each), then keeps the best 50 ids. Some prefixes match almost every
-    definition (for example `pub`, through `public`), so the maximum is reported as well as p99.
+    camelCase, digit and punctuation parts. The store comparison returned the first 50 matches in
+    id order, with no ranking (O9e). The chosen query (the text-search spike, "Text search"
+    below) returns the first 50 matches in index order instead. In the comparison, SQLite kept
+    only the best 50 while sorting; redb collected every matching key (8 bytes each), then kept
+    the best 50 ids. Some prefixes match almost every definition (for example `pub`, through
+    `public`), so the maximum is reported as well as p99.
 - **Correctness first:** before any timing, both stores answered 360 queries on refs A, B and C
   exactly as the generator's ground truth did. 5 of the 20 class keys and 5 of the 20 symbol keys
   come from the files that refs B and C change. A negative control passed: ref B's answers differ
@@ -311,7 +313,9 @@ while the writer was running.
 - **Disk at the end of the cold writer:**
   - SQLite: 2,460–2,489 MB, of which the WAL was 1,842–1,846 MB in all four runs. The WAL went
     only once every process had closed the file. Long-lived `ui` and `mcp` processes would keep it
-    at that size until a `TRUNCATE` checkpoint.
+    at that size until a `TRUNCATE` checkpoint. With the WAL policy (the WAL spike, below), the
+    peak was 801 MB (631 MB database + 170 MB WAL), and the WAL was 0 MB at the end, readers
+    still attached.
   - redb: 637–1,275 MB len, 636–681 MB alloc across the four runs.
 
 **Incremental commits.** Worktree-style: each commit adds 1, 10 or 100 changed files and updates
@@ -425,23 +429,116 @@ What the index implementation needs (run here unless marked untested):
 - **Durability:** WAL with `synchronous=NORMAL`. It lost nothing on process death. After a power
   loss, the files whose commits were lost are re-indexed, and a full rebuild happens only if the
   file is damaged (O9d).
-- **WAL growth:** the WAL reached 1.8 GB during a cold index beside 4 readers, in all four runs.
-  It has to be bounded by a checkpoint policy. Untested:
-  - With readers always active, a passive checkpoint cannot restart the WAL. It takes a `RESTART`
-    or `TRUNCATE` checkpoint that waits for them, for example between indexing batches.
-  - `journal_size_limit` only applies after the WAL restarts.
-- **Corruption:**
-  - run `PRAGMA integrity_check` after an unclean shutdown (1.6 s at this size);
-  - treat `SQLITE_CORRUPT` from any statement as a rebuild;
-  - accept that content damage is not detected. Untested: a per-blob checksum checked on read
-    would close that gap.
+- **WAL growth (measured 2026-12-13, the WAL spike):** the WAL is bounded at **256 MB** during
+  indexing while other processes read the file. Without a policy it reached 1.8 GB during a cold
+  index beside 4 readers.
+  - **Policy:** after each indexing commit, if the `-wal` file is 128 MB or larger, run
+    `PRAGMA wal_checkpoint(TRUNCATE)` with a 2 s busy timeout. The delete of unused blobs at the
+    end of each indexing run is written in batched commits under the same policy, so the bound
+    covers it too. Run one more `TRUNCATE` when the indexing run ends, after the delete of unused
+    blobs. Leave `wal_autocheckpoint` at its default.
+  - **A soft bound:** if the checkpoint returns busy, carry on and retry after the next commit,
+    so the WAL may briefly pass 256 MB. `ui` and `mcp` must not hold a read transaction across a
+    request or tool call. If the final `TRUNCATE` returns busy, the WAL left behind is accepted:
+    the next indexing run truncates it, or it goes when the last connection to close the file is
+    a read-write one.
+  - **Size of one commit:** keep the WAL a single commit writes well under 128 MB. The peak is
+    the trigger plus one commit: about 42 MB per 1,000-file batch here, so 170 MB was
+    measured.
+  - **Measured:** on a cold index of 1M definitions beside 4 reader processes, the WAL peaked
+    at 170 MB against 1,842 MB, and 0 MB was left once indexing finished, against 1,842 MB.
+    Indexing took 14.3 s against 10.0 s (+43%), or +18% with FTS-order search (without the
+    prefix index).
+  - **Reader latency:** unchanged within noise.
+  - **The cost:** about 0.36 s per checkpoint here, the same at 43 MB and 170 MB, and about
+    0.15 s when the readers' queries are short. It appears to be waiting for in-flight reader
+    queries, so the policy uses as few checkpoints as the bound allows.
+  - **Rejected:**
+    - a `PASSIVE` checkpoint, which cannot reset the WAL while readers are active (1.6 GB);
+    - a checkpoint after every commit (+165–185%, and it kept a second writer waiting up to
+      26 s);
+    - `RESTART` with `journal_size_limit`, which costs the same as `TRUNCATE` but leaves the
+      file between the limit and its high-water mark (84 MB against a 67 MB limit).
+  - **Not proven:**
+    - a reader holding one read transaction longer than the busy timeout, which lets the WAL pass
+      the bound until it ends;
+    - the batch size for deletes. A large delete in one transaction held up to 358 MB of WAL in
+      the store comparison, which is why the delete of unused blobs is batched under the policy.
+- **Corruption (measured 2026-12-13, the damaged-rows spike):**
+  - each blob row stores a checksum over its definition rows, seeded from the blob hash, and a check
+    over the blob row itself. The checksum is xxh3-64; the crate is chosen when the index is built
+    (the spike measured its own in-tree hash, not xxh3). A connection checks a blob the first time
+    it reads that blob's rows: key range, row count and checksum. Summaries check the blob row.
+    Search re-checks that each result contains the searched token;
+  - at every process start, after opening the index, the process runs `PRAGMA integrity_check`
+    and the FTS5 integrity-check on a background connection, without holding up queries (2.0 s
+    at 1M definitions);
+  - any SQLite error other than busy, from any statement, a checksum failure or a failed check
+    deletes the file and indexes again. A file with no rows for a ref is indexed as usual;
+  - measured on 1M definitions, with the spike's own hash, not xxh3: +1.0 MB on disk and +1.8%
+    cold-index time. On a connection's first read of a blob: symbol lookup p50 0.56 → 2.9 ms and
+    p99 0.96 → 5.5 ms; search p99 up to 0.64 ms. Less once blobs are checked;
+  - in 432 single-byte, truncation and one-letter trials, nothing crashed. With both checks, no
+    wrong answer was served. Either check alone let some through:
+    - without the checksum, damaged definition text was served (`integrity_check` does not read
+      row content);
+    - without `integrity_check`, index damage dropped definitions from results (no row checksum
+      can see a row the index has lost).
+  - accepted by the owner: index damage before the background check finishes (2.0–3.2 s at 1M
+    definitions) can give an incomplete or misattributed result. SQLite page checksums
+    (`cksumvfs`), which could close that window but were not run, are a later spike, not planned;
+  - untested: torn pages, WAL damage, and the background check beside an indexing writer. Its
+    read transaction (2.0–3.2 s) may hold back the `TRUNCATE` checkpoint, which has a 2 s busy
+    timeout ("WAL growth").
 - **Memory:** an 8 MiB page cache keeps a reader at 24 MB, inside the "tens of MB" budget, at the
   query cost above. Untested: sizes between 8 and 64 MiB, and indexing at 8 MiB. Every write figure
   here is at 64 MiB.
 - **Text search:** sorting every match by id before `LIMIT 50` puts SQLite's worst query at
   0.48–0.65 s across runs. That is too slow for a keystroke-driven palette. Untested: returning matches in FTS
   order or by `bm25`, and an FTS5 `prefix` index.
-- **Disk budget:** count the `-wal` file in every reported size.
+- **Disk budget:** count the `-wal` file in every reported size. The peak during indexing is
+  the database plus up to 256 MB of WAL.
+
+### Text search (measured 2026-12-13)
+
+**Outcome:** search returns the first 50 matches in FTS order (`ORDER BY fts.rowid LIMIT 50`, after
+the ref filter), and the FTS5 table has a prefix index (`prefix='2 3'`). Sorting every match by id,
+as the store comparison did, was the slow path. The text-search spike measured the options below.
+`arch_search` and the palette both show the 50 sorted by id. Which 50 come back depends on indexing
+order and can change after a rebuild; the owner accepts that under O9e.
+
+**Target:** p99 under 50 ms and worst under 100 ms per token or 3-letter-prefix search on 1M
+definitions, including a prefix that matches every definition, with a correct result capped
+at 50.
+
+**Measured** (1M definitions, one warm process, 3 rounds of 1,000 keys, M3 Pro, load 2–6):
+
+| Approach | Token p99 / worst | Prefix p99 / worst | `pub*` (all 1M match) worst |
+|---|---|---|---|
+| Sort all matches by id (store comparison) | 30 / 57 ms | 68 / 258 ms | 314 ms |
+| bm25 + LIMIT 50 | 14 / 29 ms | 40 / 428 ms | 428 ms |
+| FTS order + LIMIT 50 | 0.18 / 0.20 ms | 2.5 / 18 ms | 18 ms |
+| **FTS order + LIMIT 50 + `prefix='2 3'`** | **0.18 / 0.21 ms** | **0.19 / 1.5 ms** | **0.15 ms** |
+
+Every variant matched the generator's ground truth: 50 rows, each a match in the ref.
+
+**Cost of the prefix index:** +33.6 MB on disk (313.8 → 347.4 MB, +10.7%) and +0.76 s on a cold
+index of 1M definitions (7.3 → 8.1 s, +10%). `prefix='3'` alone costs half that.
+
+**Not met:** when the index holds many matching definitions outside the searched ref, the query
+skips them first. With a second ref of 1M wholly different definitions, prefix p99 was 61 ms and the
+worst 196 ms (about 0.2–1.3 µs per skipped row, depending on how dense the skipped rows are). The
+index deletes blobs that no ref uses at the end of each indexing run, not only on a cache clean,
+which keeps this rare, and the owner accepts the case for v0.1. A per-query time budget that returns
+partial results is a later idea, not planned.
+
+The prefix index serves 2- and 3-character prefixes. A longer prefix merges term lists as
+without it: 19–20 ms worst for `publ*`. A 1-character prefix took 36–37 ms worst for `p*` with
+the index, against 48 ms without. Both prefixes match all 1M definitions, and both figures come
+from a shorter extra run (2 alternating runs, 10 repetitions per query).
+
+**Not proven:** the corpus has only 238 distinct terms, so the large-repo benchmark re-measures
+the prefix-index gain and size.
 
 ## Resource budget (revised)
 
@@ -451,7 +548,7 @@ What the index implementation needs (run here unless marked untested):
 | Target repo size | **50k+ source files** (owner decision). Benchmarked on ~2.4k, ~10k and 20k–40k-file Java repos |
 | RAM (`ui`, `mcp`) | Tens of MB at any repo size: the graph lives in the index, memory holds only the current view. Measured and reported |
 | First open of a repo | Parse every file in parallel, once (rough guess: seconds for ~2k files, 1–3 minutes for 50k), with progress shown |
-| Disk | Index size grows with the repo (rough guess: hundreds of MB at 50k files); reported, and cleanable with a command |
+| Disk | Index size grows with the repo (rough guess: hundreds of MB at 50k files), plus up to 256 MB of WAL while indexing; reported, and cleanable with a command |
 | Re-open / switch ref | Only changed blobs parsed |
 | Binary | Spec size + ~0.5–3 MB per grammar + ~1.8 MiB for SQLite (measured, see "Index store") + ~2.4 MiB for the git reader (measured with the main reader operations called, release profile) |
 | Browser tab | ~45–75 MB while open, 0% CPU when hidden (spec) |
