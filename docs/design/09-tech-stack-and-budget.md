@@ -153,10 +153,12 @@ themselves.
     Debug builds read the folder at run time and need nothing.
   - `cargo install` from a checkout without a UI build gives a binary without the UI.
 - **Schema to TypeScript: the root `anyOf` works.** `json2ts` turns it into
-  `ArchLensMeaningLayer`, a union of the six file types. Two rough edges remain for the canvas
-  to deal with: the string enums `ApprovalStatus`, `CoverageFormat`, `FlowType`, `Relation`,
-  `Strictness` and `TicketKind` are inlined instead of exported, and `ChangeSet` is emitted
-  twice (`ChangeSet1`). The `-i`/`-o` form prints a spurious error, so the build uses the
+  `ArchLensMeaningLayer`, a union of the six file types. `json2ts` folds a `$ref` that has a
+  sibling `description` (a field's doc comment) into a new unnamed type, which inlined the
+  string enums and emitted `ChangeSet` twice. `make types` therefore feeds it a copy of the
+  schema with each such `$ref` moved into a one-item `allOf`
+  (`ui/scripts/schema-for-types.mjs`), and every enum and `ChangeSet` is exported once under
+  its schema name. The `-i`/`-o` form prints a spurious error, so the build uses the
   positional form.
 - **Confirmed as written:**
   - The `rmcp` features `server`, `macros` and `transport-io` are the minimum: drop any one and it
