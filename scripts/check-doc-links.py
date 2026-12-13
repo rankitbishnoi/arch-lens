@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fails when a relative Markdown link in README.md or docs/ points at a file that is missing.
+"""Fails when a relative Markdown link in a root *.md file or docs/ points at a missing file.
 
 Run from the repository root (`make check-docs` does).
 """
@@ -10,7 +10,12 @@ import sys
 
 LINK = re.compile(r"\]\(([^)#:]+\.md)(?:#[^)]*)?\)")
 
-pages = [pathlib.Path("README.md"), *sorted(pathlib.Path("docs").rglob("*.md"))]
+# The same files the key search in `make check-docs` reads: no dotfiles, no git-ignored notes.
+pages = [
+    page
+    for page in [*sorted(pathlib.Path(".").glob("[!.]*.md")), *sorted(pathlib.Path("docs").rglob("*.md"))]
+    if not page.name.endswith(".local.md")
+]
 bad = [
     f"{page}: {target}"
     for page in pages
