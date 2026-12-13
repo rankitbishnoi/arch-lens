@@ -73,7 +73,9 @@ test:
 msrv:
 	RUSTUP_TOOLCHAIN=1.95 cargo check --workspace --all-targets --locked
 
-# The documents name no tracker keys, and their relative links resolve.
+# Every Markdown file at the root and under docs/ names no tracker keys, and its relative links
+# resolve. Git-ignored *.local.md notes are skipped. grep exits 1 when nothing matches; a match
+# (0) or an error (2) fails.
 check-docs:
-	! grep -rnE '\bARCH-[0-9]+\b' docs README.md
+	grep -rnE --exclude='*.local.md' '\bARCH-[0-9]+\b' docs ./*.md; [ $$? -eq 1 ]
 	python3 scripts/check-doc-links.py
