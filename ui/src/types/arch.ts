@@ -5,9 +5,33 @@
  */
 export type ArchLensMeaningLayer = ConfigFile | ApproversFile | SystemFile | ModuleFile | FlowFile | TicketRecord;
 /**
+ * Which findings block: `onboarding` blocks only schema errors, `strict` blocks most.
+ */
+export type Strictness = "onboarding" | "strict";
+/**
+ * Coverage report formats.
+ */
+export type CoverageFormat = "jacoco" | "lcov";
+/**
+ * Relations written in the meaning layer. (`contains`, `imports` and `calls` come from code.)
+ */
+export type Relation = "uses" | "reads" | "writes" | "publishes" | "subscribes";
+/**
+ * The decision an approval records.
+ */
+export type ApprovalStatus = "approved" | "changes_requested";
+/**
  * The lifecycle of a node, shown by the governance shade.
  */
 export type Lifecycle = "discovery" | "approved" | "in_progress" | "live" | "deprecated";
+/**
+ * The six flow types.
+ */
+export type FlowType = "user_journey" | "api" | "event" | "cron" | "state_machine" | "infra_crosscutting";
+/**
+ * Ticket or epic.
+ */
+export type TicketKind = "ticket" | "epic";
 
 /**
  * `.arch/config.json`. Every field is optional; `{}` is a valid file.
@@ -25,6 +49,9 @@ export interface ConfigFile {
    * Editor for deep links: `vscode`, `intellij`, `cursor` or a URL pattern.
    */
   editor?: string | null;
+  /**
+   * Approval enforcement.
+   */
   governance?: Governance;
   /**
    * Globs to leave out of extraction.
@@ -37,12 +64,18 @@ export interface ConfigFile {
   /**
    * Which findings of the plan-vs-PR check block.
    */
-  strictness?: "onboarding" | "strict";
+  strictness?: Strictness;
+  /**
+   * Where tests and coverage reports are.
+   */
   testing?: Testing;
+  /**
+   * How ticket keys look and link out.
+   */
   tickets?: TicketSettings;
 }
 /**
- * Approval enforcement.
+ * Approval enforcement settings.
  */
 export interface Governance {
   /**
@@ -51,7 +84,7 @@ export interface Governance {
   enforceApprovers?: boolean;
 }
 /**
- * Where tests and coverage reports are.
+ * Test locations and coverage reports.
  */
 export interface Testing {
   /**
@@ -70,14 +103,14 @@ export interface Coverage {
   /**
    * Report format.
    */
-  format: "jacoco" | "lcov";
+  format: CoverageFormat;
   /**
    * Report path, relative to the repository root.
    */
   path: string;
 }
 /**
- * How ticket keys look and link out.
+ * Ticket key format and tracker links.
  */
 export interface TicketSettings {
   /**
@@ -180,7 +213,7 @@ export interface SystemEdge {
   /**
    * How the source relates to the target.
    */
-  relation: "uses" | "reads" | "writes" | "publishes" | "subscribes";
+  relation: Relation;
   /**
    * Target node ID.
    */
@@ -253,6 +286,9 @@ export interface Annotation {
    * Where the node is in its life.
    */
   lifecycle?: Lifecycle | null;
+  /**
+   * Tickets, pull requests and documents about the node.
+   */
   links?: Links;
   /**
    * Free-form tags, such as `cache-aside`.
@@ -278,10 +314,10 @@ export interface Approval {
   /**
    * The decision.
    */
-  status: "approved" | "changes_requested";
+  status: ApprovalStatus;
 }
 /**
- * Tickets, pull requests and documents about the node.
+ * Links from a node to work and documents.
  */
 export interface Links {
   /**
@@ -330,7 +366,7 @@ export interface Flow {
   /**
    * Which of the six flow types it is.
    */
-  type: "user_journey" | "api" | "event" | "cron" | "state_machine" | "infra_crosscutting";
+  type: FlowType;
 }
 /**
  * One step of a flow, from one node to another.
@@ -388,7 +424,7 @@ export interface TicketRecord {
   /**
    * Ticket or epic.
    */
-  kind: "ticket" | "epic";
+  kind: TicketKind;
   /**
    * Key of the parent epic. Children point to their parent; epics never list children.
    */
@@ -423,30 +459,19 @@ export interface Plan {
   approvals?: {
     [k: string]: Approval;
   };
+  /**
+   * Flow IDs.
+   */
   flows?: ChangeSet;
-  nodes?: ChangeSet1;
+  /**
+   * Node IDs.
+   */
+  nodes?: ChangeSet;
 }
 /**
- * Flow IDs.
+ * IDs to add, modify and remove.
  */
 export interface ChangeSet {
-  /**
-   * IDs to add.
-   */
-  add?: string[];
-  /**
-   * IDs to modify.
-   */
-  modify?: string[];
-  /**
-   * IDs to remove.
-   */
-  remove?: string[];
-}
-/**
- * Node IDs.
- */
-export interface ChangeSet1 {
   /**
    * IDs to add.
    */

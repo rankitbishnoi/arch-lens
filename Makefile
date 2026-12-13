@@ -15,7 +15,11 @@ SCHEMA := $(abspath $(TARGET_DIR))/arch-schema.json
 TYPES := ui/src/types/arch.ts
 DEPS := ui/node_modules/.package-lock.json
 BANNER := /* Generated from the arch-lens schema by `make types`. Do not edit. */
-JSON2TS := cd ui && npx --no-install json2ts "$(SCHEMA)" --bannerComment '$(BANNER)'
+# json2ts reads a copy of the schema with each `$ref` that has siblings moved into `allOf`, so
+# named types stay named (see ui/scripts/schema-for-types.mjs).
+SCHEMA_FOR_TYPES := $(SCHEMA:.json=.for-types.json)
+JSON2TS := cd ui && node scripts/schema-for-types.mjs "$(SCHEMA)" "$(SCHEMA_FOR_TYPES)" \
+	&& npx --no-install json2ts "$(SCHEMA_FOR_TYPES)" --bannerComment '$(BANNER)'
 
 all: ui
 	ARCH_LENS_REQUIRE_UI=1 cargo build --release -p arch-cli --locked
@@ -31,7 +35,7 @@ $(DEPS): ui/package-lock.json
 types: schema $(DEPS)
 	$(JSON2TS) > "$(SCHEMA).ts"
 	cmp -s "$(SCHEMA).ts" $(TYPES) || cp "$(SCHEMA).ts" $(TYPES)
-	rm -f "$(SCHEMA).ts"
+	rm -f "$(SCHEMA).ts" "$(SCHEMA_FOR_TYPES)"
 
 ui: types
 	cd ui && npm run build
@@ -45,6 +49,7 @@ ui-typecheck: $(DEPS)
 # Fails when the committed types no longer match the schema.
 check-types: schema $(DEPS)
 	$(JSON2TS) > "$(SCHEMA).check.ts"
+	rm -f "$(SCHEMA_FOR_TYPES)"
 	@if cmp -s "$(SCHEMA).check.ts" $(TYPES); then \
 		rm -f "$(SCHEMA).check.ts"; echo "$(TYPES) matches the schema"; \
 	else \

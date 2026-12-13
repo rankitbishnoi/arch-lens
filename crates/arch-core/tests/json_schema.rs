@@ -134,3 +134,29 @@ fn every_object_type_is_closed() {
     }
     assert!(closed >= 20, "only {closed} object types found");
 }
+
+/// The generated UI types take their names from these `$defs` keys. (`FlowType` is pinned by
+/// `flow_type_enum_is_exactly_six`.)
+#[test]
+fn named_types_are_defs() {
+    let schema = schema();
+    for (name, expected) in [
+        ("ApprovalStatus", vec!["approved", "changes_requested"]),
+        ("CoverageFormat", vec!["jacoco", "lcov"]),
+        (
+            "Relation",
+            vec!["uses", "reads", "writes", "publishes", "subscribes"],
+        ),
+        ("Strictness", vec!["onboarding", "strict"]),
+        ("TicketKind", vec!["ticket", "epic"]),
+    ] {
+        assert_eq!(values(def(&schema, name)), expected, "{name} values");
+    }
+    let change_set: Vec<&str> = def(&schema, "ChangeSet")["properties"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(change_set, vec!["add", "modify", "remove"]);
+}
