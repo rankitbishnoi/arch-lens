@@ -2,7 +2,9 @@
 //!
 //! Only the tests run `git`; the reader itself never does. Every call is hermetic: no global or
 //! system config, fixed names and dates, and a ceiling so git never walks up into the
-//! repository the tests live in.
+//! repository the tests live in. Git also runs as if its default object format were SHA-256, so
+//! a fixture that forgets to ask for SHA-1, the only format the reader supports, fails here
+//! rather than on a git whose built-in default has changed.
 
 #![allow(
     dead_code,
@@ -45,6 +47,7 @@ pub fn git_command(dir: &Path) -> Command {
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CEILING_DIRECTORIES", root())
+        .env("GIT_DEFAULT_HASH", "sha256")
         .env("GIT_AUTHOR_NAME", "Fixture")
         .env("GIT_AUTHOR_EMAIL", "fixture@example.com")
         .env("GIT_AUTHOR_DATE", "2026-01-01T00:00:00Z")
@@ -75,7 +78,7 @@ pub fn git<S: AsRef<OsStr>>(dir: &Path, args: &[S]) -> String {
 /// A new repository on `main` in a fresh directory.
 pub fn init(name: &str) -> PathBuf {
     let dir = fresh(name);
-    git(&dir, &["init", "-q", "-b", "main"]);
+    git(&dir, &["init", "-q", "--object-format=sha1", "-b", "main"]);
     dir
 }
 
