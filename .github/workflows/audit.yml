@@ -1,0 +1,84 @@
+# Checks the locked Rust and npm dependencies against the published security advisories, once a
+# week. It reports and never gates: a finding turns the scheduled run red, and GitHub tells the
+# maintainer. It is not part of `ci-ok`. It also runs on a pull request that changes a lockfile,
+# so a dependency with a published advisory shows on its own pull request (Dependabot's included),
+# or that changes this file, so a change to it is tried before it merges. On a pull request a
+# finding shows as a failed Audit run without blocking the merge.
+#
+# Only GitHub-owned actions and Swatinem/rust-cache are allowed here, pinned by commit SHA (both
+# enforced in the repository settings). cargo-audit is therefore built from crates.io in a run
+# step, at a pinned version, against its own lockfile.
+
+name: Audit
+
+on:
+  schedule:
+    - cron: "23 3 * * 1" # Mondays 03:23 UTC
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/audit.yml
+      - Cargo.lock
+      - tools/index-store-bench/Cargo.lock
+      - ui/package-lock.json
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  cargo-audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install the Rust toolchain from rust-toolchain.toml
+        run: |
+          rustup toolchain install
+          rustup show active-toolchain
+
+      # Best effort: keeps ~/.cargo/bin between runs, so the install below can skip the build.
+      # GitHub evicts a cache nobody reads for 7 days, so expect a cold build on many Mondays.
+      # The key names the cargo-audit version so a version change starts a fresh entry.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: audit-0.23.0
+          cache-targets: "false"
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - run: cargo install cargo-audit --locked --version 0.23.0
+
+      # A binary restored from the cache is used as is; make sure it is the pinned version.
+      - name: Check the cargo-audit version
+        run: cargo audit --version | grep -Fx "cargo-audit-audit 0.23.0"
+
+      # Fails on a vulnerability, an unsound crate or a yanked version. Unmaintained crates are
+      # printed as warnings.
+      - name: Audit the workspace lockfile
+        run: cargo audit --deny unsound --deny yanked
+
+      - name: Audit the benchmark harness lockfile
+        if: ${{ !cancelled() }}
+        run: cargo audit --deny unsound --deny yanked -f tools/index-store-bench/Cargo.lock
+
+  npm-audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: ui/.nvmrc
+
+      # Reads ui/package-lock.json; installs nothing and runs no package scripts.
+      - name: Audit the UI's npm packages
+        working-directory: ui
+        run: npm audit --audit-level=low

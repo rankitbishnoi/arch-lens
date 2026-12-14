@@ -33,5 +33,8 @@ All notable changes to ArchLens are recorded here. The format follows
   supported Rust and the docs. Each check is a `make` target, so a local run matches CI.
 - For contributors: a small Java project with a two-branch history and hand-written lists of the
   nodes expected from it, for testing the Java language pack.
+- For contributors: installing the UI's npm packages no longer runs their install scripts
+  (`ui/.npmrc`). Dependabot proposes Cargo, npm and GitHub Actions updates every week, and a
+  weekly job checks the locked Rust and npm dependencies against published security advisories.
 
 [Unreleased]: https://github.com/rankitbishnoi/arch-lens/commits/main
