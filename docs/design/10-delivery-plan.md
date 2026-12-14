@@ -18,7 +18,7 @@ In scope:
 - Java language pack: classes, methods, constructors, IDs, package grouping, best-effort calls,
   test-reference detection data, fixture project.
 - Ticket records and the plan-vs-PR check (single tickets).
-- Benchmarks: the owner's ~2.4k-file backend, a ~10k and a 20k–40k-file public Java repo.
+- Benchmarks: a ~2.4k-file private Java service, a ~10k and a 20k–40k-file public Java repo.
 - MCP server: context, search, system/annotation/flow upserts, ticket plan/finalize, diff, validate.
 - CLI: `init`, `validate`, `diff`, `schema`, `ui`, `mcp`.
 - Web server: refs, graph, diff, ticket endpoints, SSE, embedded UI, watcher.

@@ -5,8 +5,8 @@ All ten questions raised during design were answered on 2026-12-10; each answer 
 | # | Question | Status |
 |---|---|---|
 | ~~O1~~ | Licence | **Decided:** MIT OR Apache-2.0 (see decision log) |
-| ~~O2~~ | GitHub repository | **Decided:** `rankitbishnoi/arch-lens`, private until v0.1 (see decision log) |
-| ~~O3~~ | First real Java repo | **Decided:** the owner's work backend, ArchLens files on a local unpushed branch (see decision log) |
+| ~~O2~~ | GitHub repository | **Reversed** (owner, 2026-12-12): `rankitbishnoi/arch-lens`, public since 2026-12-12 (see decision log) |
+| ~~O3~~ | First real Java repo | **Decided:** a ~2.4k-file private Java service, ArchLens files on a local unpushed branch (see decision log) |
 | ~~O4~~ | Check strictness | **Decided:** `onboarding` then `strict` mode (see decision log) |
 | ~~O5~~ | Built, not planned | **Decided:** always warns (see decision log) |
 | ~~O6~~ | Approver identity in the UI | **Decided:** no UI check; the PR check judges (see decision log) |

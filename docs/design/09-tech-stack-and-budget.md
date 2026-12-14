@@ -564,7 +564,7 @@ the prefix-index gain and size.
 | Item | Target |
 |---|---|
 | Idle CPU | **0%**: hard requirement. Work happens only on file events or requests |
-| Target repo size | **50k+ source files** (owner decision). Benchmarked on ~2.4k, ~10k and 20k–40k-file Java repos |
+| Target repo size | **50k+ source files** (owner decision). Benchmarked on a ~2.4k-file private Java service and ~10k and 20k–40k-file public Java repos |
 | RAM (`ui`, `mcp`) | Tens of MB at any repo size: the graph lives in the index, memory holds only the current view. Measured and reported |
 | First open of a repo | Parse every file in parallel, once (rough guess: seconds for ~2k files, 1–3 minutes for 50k), with progress shown |
 | Disk | Index size grows with the repo (rough guess: hundreds of MB at 50k files), plus up to 256 MB of WAL while indexing; reported, and cleanable with a command |
