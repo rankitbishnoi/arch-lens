@@ -41,6 +41,8 @@ CASES = [
     ("brackets inside code are not a link", "`a[i](j)`", "<p><code>ai</code></p>", False),
     ("a wrapped line starting with a number", "Released in\n2026. Then more.", "<p>Released in 2026. Then more.</p>", True),
     ("a numbered list", "1. one\n2. two", "<ol><li><p>one</p></li><li><p>two</p></li></ol>", True),
+    ("a numbered list with wrapped items", "1. one\n   more\n2. two\n   more", "<ol><li>one more</li><li>two more</li></ol>", True),
+    ("a paragraph after a list keeps its number", "- item\n\nIn\n2026. Then.", "<ul><li>item</li></ul><p>In 2026. Then.</p>", True),
     ("a bullet list", "- one\n  - two", "<ul><li>one<ul><li>two</li></ul></li></ul>", True),
     ("a table", "| a | b |\n|---|---|\n| c | `d` |", "<table><tr><th>a</th><th>b</th></tr><tr><td>c</td><td><code>d</code></td></tr></table>", True),
     ("a table cell that changed", "| a | b |\n|---|---|\n| c | d |", "<table><tr><th>a</th><th>b</th></tr><tr><td>c</td><td>e</td></tr></table>", False),

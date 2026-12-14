@@ -57,6 +57,8 @@ def markdown_words(text):
     out = []
     in_fence = False
     block_start = True  # a list may start here: after a blank line, a list item or a block
+    in_list = False  # inside a list item, where the next number starts the next item
+    after_blank = False
     for line in text.splitlines():
         if line.lstrip().startswith("```"):
             in_fence = not in_fence
@@ -66,17 +68,21 @@ def markdown_words(text):
             out.append(line)
             continue
         if not line.strip():
-            block_start = True
+            block_start = after_blank = True
             continue
+        if after_blank and not line[:1].isspace() and not BULLET.match(line) and not NUMBERED.match(line):
+            in_list = False
+        after_blank = False
         if TABLE_RULE.fullmatch(line):
             continue
         heading = re.match(r"^\s*#{1,6}\s+", line)
         if heading:
             line = line[heading.end():]
         line = re.sub(r"^\s*(>\s?)+", "", line)
-        item = BULLET.match(line) or (NUMBERED.match(line) if block_start else None)
+        item = BULLET.match(line) or (NUMBERED.match(line) if block_start or in_list else None)
         if item:
             line = line[item.end():]
+            in_list = True
         row = line.lstrip().startswith("|")
         block_start = bool(heading or item or row)
         out.append(markdown_inline(line, table_row=row))
