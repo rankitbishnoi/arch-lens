@@ -36,15 +36,28 @@ constructor. Fields are not nodes in v0.1.
 
 ## Node IDs
 
-**Proposed scheme** (deterministic, derived from code):
+**Scheme** (decided, deterministic, derived from code):
 
 - Java class: `java:com.acme.articles.ArticleService`
 - Java method: `java:com.acme.articles.ArticleService#fetchArticle(String)` (parameter types in
   the ID so overloads differ)
 - Java constructor: `java:com.acme.articles.ArticleService#<init>(ArticleRepo)`
-- Inner class: `java:com.acme.articles.ArticleService$Cache`
+- Member class: `java:com.acme.articles.ArticleService$Cache`
+- Local class (declared in a method body): `java:com.acme.articles.ArticleService$1Local`, in
+  javac's binary-name style `Outer$<k>Name`
 - Agent-written nodes (containers, infra, external systems) use their own namespace, e.g.
   `sys:articles-api`, `infra:redis.cache`, `ext:stripe`.
+
+**Parameter types (decision log 16, rule D).** Qualified through single-type imports; same-package,
+`java.lang` and wildcard-imported types stay simple names; generic arguments erased; method type
+variables erased to their first bound (`Object` if none); varargs and brackets after the name
+written as `[]`. For example `java:com.acme.articles.service.ArticleService#save(com.acme.articles.model.Article)`
+and `java:com.acme.articles.Application#main(String[])`.
+
+**Not nodes in v0.1 (decision log 17):** fields, implicit constructors, a record's generated
+accessors and canonical constructor, enum constants (with or without a body), lambdas, anonymous
+classes, and anything declared inside a lambda or an anonymous class body, a local class there
+included.
 
 Rust and TypeScript schemes are defined with their language packs.
 

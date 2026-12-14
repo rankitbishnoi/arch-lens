@@ -139,7 +139,7 @@ Steps run in array order; there is no `order` field.
   "status": "in_progress",
   "plan": {
     "nodes": {
-      "add":    ["java:com.acme.articles.ArticleService#sortResults(List)"],
+      "add":    ["java:com.acme.articles.ArticleService#sortResults(java.util.List)"],
       "modify": ["java:com.acme.articles.ArticleService#fetchArticle(String)"],
       "remove": []
     },

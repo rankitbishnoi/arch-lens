@@ -36,7 +36,7 @@ Designed so contributors can add a language without touching the core.
 
 | Language | When | Specific edge cases |
 |---|---|---|
-| Java | v0.1 | Overloads (param types in ID), inner and anonymous classes, Lombok-generated methods (invisible), records, enums, interfaces vs implementations |
+| Java | v0.1 | Overloads (param types in ID), member classes (`Outer$Inner`) and local classes (`Outer$1Local`) are nodes, anonymous classes and lambdas are not, Lombok-generated methods (invisible), records, enums, interfaces vs implementations |
 | Rust | later | `impl` blocks and traits, methods split across several `impl`s, macro-generated code (invisible), `mod.rs` vs `foo.rs` |
 | TypeScript + TSX | later | Arrow functions assigned to `const`, React components, decorators (NestJS), overloads, default exports, two grammars |
 | Swift | on demand (no plan until a real codebase needs it) | Extensions, protocols |
@@ -56,8 +56,7 @@ Binary grows ~0.5–3 MB per grammar.
   Members the compiler generates have nothing to capture: a record's accessors and canonical
   constructor are like Lombok's methods in this.
 - **IDs:** of the parameter-type rules tried, one is both overload-safe and stable under
-  rewrites that keep the signature on this sample (rule D below). Which rule IDs use is an
-  open decision for 02 · Graph Model.
+  rewrites that keep the signature on this sample (rule D below). Decided: D (decision log 16).
 
 ### Method
 
@@ -96,8 +95,8 @@ Binary grows ~0.5–3 MB per grammar.
   and a top-level class are both just `class` to `tags.scm`.
 - The last column says what the capture does not give, so code has to read it from elsewhere in
   the tree. Only the names of anonymous classes and lambdas are absent from the tree altogether.
-  Where javac's name is given, it is for reference only; how these get IDs is open (see the end
-  of this section).
+  Where javac's name is given, it is for reference only; which of these are nodes is decided
+  (see the end of this section).
 
 | Construct | Kind in draft | tags.scm | Draft | Verdict | Not given by the capture (javac's name for reference) |
 |---|---|---|---|---|---|
@@ -257,14 +256,14 @@ were tried:
   E, as erasure does. Java cannot overload on that difference anyway, and the signature and body
   hash still record the change.
 
-Proposed, for the owner to decide in 02 · Graph Model:
+Decided: D (decision log 16). The two candidates were:
 - **D:** on this sample, it gives overload-safe, stable IDs at the cost of longer, qualified
   names.
 - **E:** it keeps the short form of the current examples and accepts a collision when an
   overload set mixes two types with the same simple name. It would need a fallback, such as
   qualifying only the clashing types.
 
-How anonymous classes and lambdas get IDs, and whether they are nodes at all, is also open.
+Lambdas and anonymous classes are not nodes in v0.1; member and local classes are (decision log 17).
 
 ## Accuracy by part
 
