@@ -7,7 +7,7 @@ page's text differs from its repository copy. Both sides are normalised first, s
 does not count: whitespace, Markdown and HTML markup, link syntax, list and table syntax,
 emphasis, and curly quotes are folded away. Words, numbers, code text and punctuation count.
 
-Usage, from the repository root:
+Usage, from anywhere:
 
     python3 scripts/kb-compare.py EXPORT_DIR [--only 01,09]
 
@@ -20,68 +20,89 @@ its name starts with (after an optional "p"), such as "01.html", "p09.json" or
 - .json: a saved page record with a "description_html" field (optionally under "result");
 - .txt: the page's plain text.
 
-Every design page needs an export unless --only names a subset. Exit status: 0 when every page
-compared matches, 1 when any differs or is missing, 2 on a usage error.
+Every design page needs an export unless --only names a subset, and every file in the folder
+must be an export of a design page. Exit status: 0 when every page compared matches; 1 when any
+differs, is missing or cannot be read, or a file matches no design page; 2 on a usage error.
 """
 
 import argparse
+import difflib
 import html
 import html.parser
 import json
 import pathlib
 import re
 import sys
-import difflib
 
-DESIGN = pathlib.Path("docs/design")
+DESIGN = pathlib.Path(__file__).resolve().parent.parent / "docs" / "design"
+SUFFIXES = {".md", ".html", ".json", ".txt"}
 QUOTES = str.maketrans({"“": '"', "”": '"', "‘": "'", "’": "'", " ": " "})
 BLOCK_TAGS = {
     "p", "li", "td", "th", "tr", "h1", "h2", "h3", "h4", "h5", "h6", "pre", "br", "div",
     "blockquote", "ul", "ol", "table", "thead", "tbody", "hr",
 }
+TABLE_RULE = re.compile(r"\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*")
+BULLET = re.compile(r"^\s*[-*+]\s+")
+NUMBERED = re.compile(r"^\s*\d+[.)]\s+")
+# A backslash escape: the backslash goes and the character stays.
+ESCAPE = re.compile(r"\\([\\`*_{}\[\]()#+\-.!|<>~])")
+
+
+class UsageError(Exception):
+    pass
 
 
 def markdown_words(text):
     """Words of a Markdown document with its markup removed. Code keeps its text exactly."""
     out = []
     in_fence = False
+    block_start = True  # a list may start here: after a blank line, a list item or a block
     for line in text.splitlines():
         if line.lstrip().startswith("```"):
             in_fence = not in_fence
+            block_start = True
             continue
         if in_fence:
             out.append(line)
             continue
-        if re.fullmatch(r"\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*", line):
-            continue  # table separator row
-        line = re.sub(r"^\s*#{1,6}\s+", "", line)
+        if not line.strip():
+            block_start = True
+            continue
+        if TABLE_RULE.fullmatch(line):
+            continue
+        heading = re.match(r"^\s*#{1,6}\s+", line)
+        if heading:
+            line = line[heading.end():]
         line = re.sub(r"^\s*(>\s?)+", "", line)
-        line = re.sub(r"^\s*([-*+]|\d+[.)])\s+", "", line)
-        if line.lstrip().startswith("|"):
-            line = re.sub(r"(?<!\\)\|", " ", line)
-        out.append(markdown_inline(line))
+        item = BULLET.match(line) or (NUMBERED.match(line) if block_start else None)
+        if item:
+            line = line[item.end():]
+        row = line.lstrip().startswith("|")
+        block_start = bool(heading or item or row)
+        out.append(markdown_inline(line, table_row=row))
     return words("\n".join(out))
 
 
-def markdown_inline(line):
-    """One line of Markdown with inline markup removed; code spans are kept verbatim."""
+def markdown_inline(line, table_row=False):
+    """One line of Markdown with inline markup removed. Code spans are kept verbatim."""
+    codes = []
+
+    def keep(match):
+        span = match.group(2)
+        codes.append(span.strip() if span.strip() else span)
+        return f"\x00{len(codes) - 1}\x00"
+
+    line = re.sub(r"(?<![\\`])(`+)(?!`)(.+?)(?<!`)\1(?!`)", keep, line)
+    if table_row:
+        line = re.sub(r"(?<!\\)\|", " ", line)
     line = re.sub(r"!?\[([^\]]*)\]\([^)]*\)", r"\1", line)  # links and images: keep the text
-    parts = re.split(r"(`+)(.+?)\1", line)
-    text = []
-    for i, part in enumerate(parts):
-        kind = i % 3
-        if kind == 1:
-            continue  # the backtick run around a code span
-        if kind == 2:
-            text.append(part.strip() if part.strip() else part)
-            continue
-        part = re.sub(r"<(https?://[^>]+)>", r"\1", part)  # autolinks
-        part = re.sub(r"\\([\\`*_{}\[\]()#+\-.!|<>~])", r"\1", part)  # escapes
-        part = part.replace("**", "").replace("__", "").replace("~~", "")
-        part = re.sub(r"(?<![\w*])\*(?=\S)(.+?)(?<=\S)\*(?![\w*])", r"\1", part)
-        part = re.sub(r"(?<![\w])_(?=\S)(.+?)(?<=\S)_(?![\w])", r"\1", part)
-        text.append(part)
-    return "".join(text)
+    line = re.sub(r"<(https?://[^>]+)>", r"\1", line)  # autolinks
+    for mark in (r"\*\*", "__", "~~"):
+        line = re.sub(rf"(?<!\\){mark}(?=\S)(.+?)(?<=[^\s\\]){mark}", r"\1", line)
+    line = re.sub(r"(?<![\w*\\])\*(?=[^\s*])(.+?)(?<=[^\s\\*])\*(?![\w*])", r"\1", line)
+    line = re.sub(r"(?<![\w\\])_(?=[^\s_])(.+?)(?<=[^\s\\_])_(?!\w)", r"\1", line)
+    line = ESCAPE.sub(r"\1", html.unescape(line))
+    return re.sub(r"\x00(\d+)\x00", lambda m: codes[int(m.group(1))], line)
 
 
 class _Text(html.parser.HTMLParser):
@@ -102,6 +123,7 @@ class _Text(html.parser.HTMLParser):
 
 
 def html_words(text):
+    """Words of an HTML body. The parser decodes each entity once, and only once."""
     parser = _Text()
     parser.feed(text)
     parser.close()
@@ -109,7 +131,7 @@ def html_words(text):
 
 
 def words(text):
-    return html.unescape(text).translate(QUOTES).split()
+    return text.translate(QUOTES).split()
 
 
 def page_words(path):
@@ -127,14 +149,20 @@ def page_words(path):
 
 
 def exports(folder):
-    found = {}
+    """Export files by page number, and the files that are not page exports."""
+    found, stray = {}, []
     for path in sorted(folder.iterdir()):
-        match = re.match(r"p?(\d\d)\b", path.name)
-        if match and path.suffix.lower() in {".md", ".html", ".json", ".txt"}:
-            if match.group(1) in found:
-                sys.exit(f"two exports for page {match.group(1)}: {found[match.group(1)].name}, {path.name}")
-            found[match.group(1)] = path
-    return found
+        if path.name.startswith(".") or path.is_dir():
+            continue
+        match = re.match(r"p?(\d\d)(?!\d)", path.name)
+        if not match or path.suffix.lower() not in SUFFIXES:
+            stray.append(path.name)
+            continue
+        number = match.group(1)
+        if number in found:
+            raise UsageError(f"two exports for page {number}: {found[number].name}, {path.name}")
+        found[number] = path
+    return found, stray
 
 
 def compare(repo, page):
@@ -153,38 +181,62 @@ def compare(repo, page):
     return hunks
 
 
-def main():
+def run(export_dir, only=None, design=DESIGN, out=print):
+    """Compares the exports with the design pages; returns the exit status."""
+    every = {p.name[:2]: p for p in sorted(design.glob("[0-9][0-9]-*.md"))}
+    if not every:
+        raise UsageError(f"no design pages in {design}")
+    pages = every
+    if only is not None:
+        wanted = [n.strip() for n in only.split(",")]
+        if not all(re.fullmatch(r"\d{1,2}", n) for n in wanted):
+            raise UsageError(f"--only takes page numbers separated by commas, not {only!r}")
+        wanted = [n.zfill(2) for n in wanted]
+        unknown = [n for n in wanted if n not in every]
+        if unknown:
+            raise UsageError(f"no design page numbered {', '.join(unknown)}")
+        pages = {n: every[n] for n in wanted}
+    found, stray = exports(export_dir)
+
+    problems = 0
+    for name in stray:
+        out(f"{name}: not a page export (expected a name starting NN and .md, .html, .json or .txt)")
+        problems += 1
+    for number in sorted(set(found) - set(every)):
+        out(f"{found[number].name}: no design page numbered {number}")
+        problems += 1
+    matching = 0
+    for number, doc in pages.items():
+        if number not in found:
+            out(f"{number} {doc.name}: MISSING (no export in {export_dir})")
+            continue
+        try:
+            page = page_words(found[number])
+        except (ValueError, KeyError, TypeError, AttributeError) as err:
+            out(f"{number} {doc.name}: cannot read {found[number].name}: {err!r}")
+            continue
+        hunks = compare(markdown_words(doc.read_text(encoding="utf-8")), page)
+        if hunks:
+            out(f"{number} {doc.name}: {len(hunks)} difference(s) against {found[number].name}")
+            out("\n".join(hunks))
+        else:
+            out(f"{number} {doc.name}: same as {found[number].name}")
+            matching += 1
+    out(f"{matching} of {len(pages)} pages match")
+    return 0 if matching == len(pages) and not problems else 1
+
+
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("export_dir", type=pathlib.Path)
     parser.add_argument("--only", help="comma-separated page numbers, such as 01,09")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if not args.export_dir.is_dir():
         parser.error(f"not a folder: {args.export_dir}")
-
-    pages = {p.name[:2]: p for p in sorted(DESIGN.glob("[0-9][0-9]-*.md"))}
-    if args.only:
-        wanted = [n.strip().zfill(2) for n in args.only.split(",")]
-        unknown = [n for n in wanted if n not in pages]
-        if unknown:
-            parser.error(f"no design page numbered {', '.join(unknown)}")
-        pages = {n: pages[n] for n in wanted}
-    found = exports(args.export_dir)
-
-    failed = 0
-    for number, doc in pages.items():
-        if number not in found:
-            print(f"{number} {doc.name}: MISSING (no export in {args.export_dir})")
-            failed += 1
-            continue
-        hunks = compare(markdown_words(doc.read_text(encoding="utf-8")), page_words(found[number]))
-        if hunks:
-            print(f"{number} {doc.name}: {len(hunks)} difference(s) against {found[number].name}")
-            print("\n".join(hunks))
-            failed += 1
-        else:
-            print(f"{number} {doc.name}: same as {found[number].name}")
-    print(f"{len(pages) - failed} of {len(pages)} pages match")
-    return 1 if failed else 0
+    try:
+        return run(args.export_dir, args.only)
+    except UsageError as err:
+        parser.error(str(err))
 
 
 if __name__ == "__main__":
