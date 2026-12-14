@@ -468,15 +468,19 @@ What the index implementation needs (run here unless marked untested):
       the store comparison, which is why the delete of unused blobs is batched under the policy.
 - **Corruption (measured 2026-12-13, the damaged-rows spike):**
   - each blob row stores a checksum over its definition rows, seeded from the blob hash, and a check
-    over the blob row itself. The checksum is xxh3-64; the crate is chosen when the index is built
-    (the spike measured its own in-tree hash, not xxh3). A connection checks a blob the first time
-    it reads that blob's rows: key range, row count and checksum. Summaries check the blob row.
-    Search re-checks that each result contains the searched token;
+    over the blob row itself. The checksum is xxh3-64; the crate is chosen when the index is
+    implemented (the spike measured its own in-tree hash, not xxh3). A connection checks a blob the
+    first time it reads that blob's rows: key range, row count and checksum. Summaries check the
+    blob row. Search re-checks that each result contains the searched token;
   - at every process start, after opening the index, the process runs `PRAGMA integrity_check`
     and the FTS5 integrity-check on a background connection, without holding up queries (2.0 s
     at 1M definitions);
-  - any SQLite error other than busy, from any statement, a checksum failure or a failed check
-    deletes the file and indexes again. A file with no rows for a ref is indexed as usual;
+  - a full rebuild happens only on damage: `SQLITE_CORRUPT` or `SQLITE_NOTADB`, from any
+    statement, a checksum failure or a failed check deletes the file and indexes again. Every
+    other SQLite error (busy, full, read-only, out of memory, can't open, locked and the rest) is
+    reported instead, since a rebuild would not help (a busy checkpoint is retried, O9h). The
+    exact list of codes is settled when the index is implemented. A file with no rows for a ref
+    is indexed as usual;
   - measured on 1M definitions, with the spike's own hash, not xxh3: +1.0 MB on disk and +1.8%
     cold-index time. On a connection's first read of a blob: symbol lookup p50 0.56 → 2.9 ms and
     p99 0.96 → 5.5 ms; search p99 up to 0.64 ms. Less once blobs are checked;
