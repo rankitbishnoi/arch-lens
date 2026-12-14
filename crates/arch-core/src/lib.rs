@@ -4,5 +4,6 @@
 // warning, until the index module uses it.
 use rusqlite as _;
 
+pub mod extract;
 pub mod git_reader;
 pub mod schema;
