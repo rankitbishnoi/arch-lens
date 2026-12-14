@@ -37,7 +37,7 @@ owner did not object to and can still overturn.
 | 14 | First version | v0.1 slice accepted (see 10-delivery-plan). Taking a few days is fine. | Owner |
 | 14a | First language | **Java.** | Owner |
 | 14b | Where the code lives | This repository (`github.com/rankitbishnoi/arch-lens`), spec layout (`crates/arch-core`, `crates/arch-cli`, `ui/`), binary `arch-lens`. | Proposed |
-| 14c | First test bed | A sample Spring-style Java fixture (controller → service → repository, constructor injection), then a real Java repo of the owner's. | Proposed |
+| 14c | First test bed | A sample Spring-style Java fixture (controller → service → repository, constructor injection), then a ~2.4k-file private Java service (O3). | Proposed |
 | O1 | Licence | **MIT OR Apache-2.0** (dual). | Owner |
 | O2 | GitHub repository | **`rankitbishnoi/arch-lens`** on the owner's personal account, **public since 2026-12-12**. This reverses the earlier plan to open it only at v0.1. | Owner (reversed 2026-12-12) |
 | O3 | First real Java repo | **A ~2.4k-file private Java service.** ArchLens files stay on a **local branch that is never pushed**; committing them there comes after v0.1 works, with the team's agreement. | Owner |

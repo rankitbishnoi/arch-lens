@@ -35,7 +35,8 @@ Versions are pinned below.
 
 This table is a dated snapshot and is not kept in step: `Cargo.toml`, `Cargo.lock` and
 `ui/package-lock.json` are the source of truth, and Dependabot proposes updates weekly. Rows for
-crates not yet in `Cargo.toml` keep the version verified on 2026-12-11.
+crates and npm packages not yet in `Cargo.toml` or `ui/package.json` keep the version verified on
+2026-12-11.
 
 Pins are caret requirements at the verified versions in `[workspace.dependencies]`, with
 `Cargo.lock` committed and every build, lint and test run with `--locked`. The toolchain is pinned
@@ -53,7 +54,7 @@ Each version was exercised in throwaway probes outside the repo, not just looked
   clone returned no merge-base, and the line hunks matched `git diff -U0` (Myers) on Java-like
   edits, including two where only the slider heuristic agrees with git. The reader's own test now
   checks that no process starts, with `git`, filter, textconv and fsmonitor commands armed as
-  loggers. macOS only; unproven on Windows.
+  loggers. It runs on Unix, so CI runs it on Linux and macOS; Windows is not supported in v0.1.
 - **`rmcp`:** a stdio server answered `initialize`, `tools/list` and `tools/call` for a
   macro-defined tool.
 - **`tree-sitter-java`:** a Java class (annotations, generics, a constructor, a record) parsed with

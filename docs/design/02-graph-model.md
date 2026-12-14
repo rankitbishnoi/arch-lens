@@ -23,7 +23,7 @@ the whole graph. This is what lets ArchLens handle repositories of 50k+ source f
 | 3 Code and contracts | Methods, functions, constructors, endpoints, schemas, test suites | Skeleton, plus planned nodes from ticket records |
 
 **Proposed:** for Java, Level 2 is a class grouped visually by package; Level 3 is a method or
-constructor. Fields are not nodes in v0.1.
+constructor. Fields are not nodes in v0.1 (decided, decision log 17).
 
 ## Joining the layers
 
@@ -51,8 +51,8 @@ constructor. Fields are not nodes in v0.1.
 **Parameter types (decision log 16, rule D).** Qualified through single-type imports; same-package,
 `java.lang` and wildcard-imported types stay simple names; generic arguments erased; method type
 variables erased to their first bound (`Object` if none); varargs and brackets after the name
-written as `[]`. For example `java:com.acme.articles.service.ArticleService#save(com.acme.articles.model.Article)`
-and `java:com.acme.articles.Application#main(String[])`.
+written as `[]`. For example
+`java:com.acme.articles.repository.ArticleRepository#save(com.acme.articles.model.Article)` and `java:com.acme.articles.Application#main(String[])`.
 
 **Not nodes in v0.1 (decision log 17):** fields, implicit constructors, a record's generated
 accessors and canonical constructor, enum constants (with or without a body), lambdas, anonymous

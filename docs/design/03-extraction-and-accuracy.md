@@ -16,8 +16,8 @@
   table used to resolve call edges, and a full-text table for search.
 - A pack's output depends only on the file's bytes, the pack and its version: a pack never sees
   the path, so a result is stored once per (blob, pack, pack version, extraction format version)
-  and reused for every path and ref that holds the blob. Core puts each file's definitions into
-  one canonical order (decision log 24).
+  and reused for every path and ref that holds the blob (decision log 24). Core puts each file's
+  definitions into one canonical order.
 - The first index of a repository parses files in parallel across CPU cores (once); after that,
   only changed files are parsed. Diffs between refs compare only the files git reports as changed.
 - Extraction sits behind a trait so a more precise source (e.g. SCIP) could be added later
@@ -142,14 +142,14 @@ constant body matched the 54 class files javac produced, compared as a set.
 ### Draft definitions query
 
 Several patterns can capture one node, and their kinds combine. A default generic method is
-captured as `method`, `generic_method` and `default_method`. Which of these become node kinds is
-decided with the ID scheme.
+captured as `method`, `generic_method` and `default_method`. Which constructs are nodes is
+decided in decision log 17.
 
 ```scheme
 ; Java definitions for ArchLens (draft). Every @definition.* capture is a node candidate;
 ; @name is its simple name. Several patterns can capture one node, and their kinds combine
-; (a default generic method is method, generic_method and default_method); which of them
-; become node kinds is decided with the ID scheme. The enclosing chain, the package and any
+; (a default generic method is method, generic_method and default_method); which constructs
+; are nodes is decided in decision log 17. The enclosing chain, the package and any
 ; name for an anonymous class or lambda are computed in code, not by this query.
 
 ; Types, wherever they are declared.

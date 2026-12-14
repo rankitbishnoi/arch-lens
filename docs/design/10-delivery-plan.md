@@ -25,6 +25,7 @@ In scope:
 - Canvas: drill-down levels 0–3, flow viewer, diff/ticket shade (colour only; merged/unmerged fill
   comes with epics), inspector with editor links, ref pickers.
 - Agent kit: agent skill (`SKILL.md`), `AGENTS.md` section, onboarding and gate playbooks.
+- Release: 0.1.0 binaries for macOS arm64 and Linux x86_64 on GitHub Releases.
 
 ## Later (after v0.1)
 
@@ -36,4 +37,4 @@ In scope:
 | More languages | Rust pack, TypeScript + TSX pack, language-pack authoring guide (Swift on demand) |
 | Search and polish | Cmd+K palette, tag filters, guessed-edge toggle |
 | CI and integrations | `arch-lens export` static HTML diff for PRs, CI action, optional Jira/Plane/GitHub status pills |
-| Open-source readiness | Contribution guide, release binaries, Homebrew, docs site |
+| Open-source readiness | Homebrew, docs site |
