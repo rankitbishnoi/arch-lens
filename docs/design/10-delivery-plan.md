@@ -3,9 +3,10 @@
 ## Working method
 
 - Tracked in Plane: epics, tasks and spikes. Each item is delivered on its own:
-  plan → implement → verify → review → PR → merge.
+  plan → implement → verify → review → PR → merge after a green CI (`ci-ok`).
 - This design is mirrored in the Plane knowledge base (project pages).
-- Every epic has one release ticket.
+- v0.1: one release (0.1.0) ships all seven v0.1 epics; after that, one release ticket per
+  version.
 
 ## v0.1: prove the core loop on one real Java ticket
 

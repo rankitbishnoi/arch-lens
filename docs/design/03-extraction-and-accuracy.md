@@ -14,6 +14,10 @@
 - Each parsed file's result is stored in the **on-disk index** keyed by blob content hash, so an
   unchanged file is never parsed twice, across refs and runs. The index also holds the symbol
   table used to resolve call edges, and a full-text table for search.
+- A pack's output depends only on the file's bytes, the pack and its version: a pack never sees
+  the path, so a result is stored once per (blob, pack, pack version, extraction format version)
+  and reused for every path and ref that holds the blob. Core puts each file's definitions into
+  one canonical order (decision log 24).
 - The first index of a repository parses files in parallel across CPU cores (once); after that,
   only changed files are parsed. Diffs between refs compare only the files git reports as changed.
 - Extraction sits behind a trait so a more precise source (e.g. SCIP) could be added later

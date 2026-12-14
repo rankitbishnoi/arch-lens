@@ -31,7 +31,16 @@ React + TypeScript + Vite + Tailwind + Zustand + `cmdk`, `@xyflow/react` with me
 `onlyRenderVisibleElements`, `elkjs` in a Web Worker with a layout cache, `visibilitychange` guard.
 Versions are pinned below.
 
-## Pinned versions (verified 2026-12-11)
+## Pinned versions (snapshot as of 2026-12-14)
+
+This table is a dated snapshot and is not kept in step: `Cargo.toml`, `Cargo.lock` and
+`ui/package-lock.json` are the source of truth, and Dependabot proposes updates weekly. Rows for
+crates not yet in `Cargo.toml` keep the version verified on 2026-12-11.
+
+Pins are caret requirements at the verified versions in `[workspace.dependencies]`, with
+`Cargo.lock` committed and every build, lint and test run with `--locked`. The toolchain is pinned
+to 1.100.1 in `rust-toolchain.toml`; `rust-version` (MSRV) is 1.95, provisional, and CI checks it
+with `make msrv`. The workspace uses edition 2024 and resolver 3 (decision log 18 and 19).
 
 Each version was exercised in throwaway probes outside the repo, not just looked up.
 
@@ -60,8 +69,9 @@ Each version was exercised in throwaway probes outside the repo, not just looked
   Node.
 - **npm:** all packages installed with `--strict-peer-deps` and no conflicts.
 
-Platform: macOS arm64 only, with rustc 1.100.1 and Node 24.14.1. Linux is not verified. It uses a
-different `notify` backend (inotify), so the watcher needs a Linux run before Linux is claimed.
+Platform: the probes ran on macOS arm64, with rustc 1.100.1 and Node 24.14.1. CI builds and tests on
+ubuntu-24.04 and macos-26. Not yet verified on Linux: the watcher (Linux uses a different
+`notify` backend, inotify) and the index benchmarks. Windows: not supported in v0.1.
 
 ### Rust
 
@@ -83,6 +93,8 @@ different `notify` backend (inotify), so the watcher needs a Linux run before Li
 | `serde_path_to_error` | 0.1.20 | 2025-09-15 | default; field paths in `.arch` file errors | crates.io, dtolnay/path-to-error |
 | `clap` | 4.6.10 | 2026-11-24 | `derive` | crates.io, clap-rs/clap |
 | `rusqlite` | 0.44.0 | 2026-12-10 | `bundled` (SQLite 3.55.0, FTS5 compiled in) | crates.io, rusqlite/rusqlite |
+| `rustix` | 1.1.6 | 2026-10-27 | `default-features = false`, `fs`, `std`; Unix only (see findings) | crates.io, bytecodealliance/rustix |
+| `xxhash-rust` | 0.8.21 | 2026-11-15 | `xxh3`; licence BSL-1.0, accepted (decision log 25) | crates.io, DoumanAsh/xxhash-rust |
 
 The highest declared `rust-version` among these is 1.95 (`gix`), so the workspace's minimum
 supported Rust is at least 1.95. The dependency tree has one `notify`, one `schemars` and one
@@ -469,8 +481,8 @@ What the index implementation needs (run here unless marked untested):
       the store comparison, which is why the delete of unused blobs is batched under the policy.
 - **Corruption (measured 2026-12-13, the damaged-rows spike):**
   - each blob row stores a checksum over its definition rows, seeded from the blob hash, and a check
-    over the blob row itself. The checksum is xxh3-64; the crate is chosen when the index is
-    implemented (the spike measured its own in-tree hash, not xxh3). A connection checks a blob the
+    over the blob row itself. The checksum is xxh3-64 through `xxhash-rust`, chosen with
+    the extraction trait (the spike measured its own in-tree hash, not xxh3). A connection checks a blob the
     first time it reads that blob's rows: key range, row count and checksum. Summaries check the
     blob row. Search re-checks that each result contains the searched token;
   - at every process start, after opening the index, the process runs `PRAGMA integrity_check`
@@ -563,7 +575,7 @@ the prefix-index gain and size.
 Compared with the original spec: the < 15 MB RAM target and "tree-sitter only on validate" are
 dropped because the full skeleton is generated.
 
-## Platforms and distribution (proposed)
+## Platforms and distribution
 
-macOS and Linux first; Windows later. `cargo install` and GitHub release binaries first; Homebrew
-later.
+0.1.0 ships macOS arm64 and Linux x86_64 binaries on GitHub Releases, with no crates.io publish
+(decision log 22). Windows is not supported in v0.1. Homebrew and other platforms come later.
