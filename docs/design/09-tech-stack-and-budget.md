@@ -72,7 +72,7 @@ different `notify` backend (inotify), so the watcher needs a Linux run before Li
 | `tree-sitter-java` | 0.23.5 | 2024-12-21 | default; grammar ABI 14 (latest release) | crates.io, tree-sitter/tree-sitter-java |
 | `rmcp` | 3.13.0 | 2026-12-09 | `default-features = false`, `server`, `macros`, `transport-io` | crates.io, modelcontextprotocol/rust-sdk |
 | `axum` | 0.8.9 | 2026-04-14 | default | crates.io, tokio-rs/axum |
-| `tokio` | 1.54.1 | 2026-10-21 | `default-features = false`, `rt`, `macros`, `net` | crates.io, tokio-rs/tokio |
+| `tokio` | 1.54.2 | 2026-12-11 | `default-features = false`, `rt`, `macros`, `net` | crates.io, tokio-rs/tokio |
 | `notify` | 9.0.0 | 2026-11-21 | default | crates.io, notify-rs/notify |
 | `notify-debouncer-full` | 0.8.0 | 2026-11-21 | default (**proposed** over `-mini`, see below) | crates.io, notify-rs/notify |
 | `rust-embed` | 8.14.0 | 2026-11-11 | `mime-guess` (content types; see findings) | crates.io, pyrossh.dev/repos/rust-embed |

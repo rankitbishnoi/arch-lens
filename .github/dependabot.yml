@@ -1,0 +1,58 @@
+# Weekly version updates. Security updates are separate (repository settings) and are not held
+# by the cooldown.
+#
+# Minor and patch updates come as one pull request per ecosystem; each major update gets its own.
+# A new release waits seven days before Dependabot proposes it, so a bad publish has time to be
+# caught upstream. Commit subjects follow the repository's Conventional Commits shape:
+# `build(deps): ...` for Cargo and npm (`build(deps-dev): ...` when only npm dev dependencies
+# change), `ci(deps): ...` for workflow actions.
+#
+# tools/index-store-bench is a benchmark harness with its own lockfile; it is audited weekly
+# (.github/workflows/audit.yml) but gets no update pull requests.
+
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: ci
+      include: scope
+    groups:
+      actions:
+        patterns: ["*"]
+        update-types: [minor, patch]
+
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: build
+      include: scope
+    groups:
+      cargo:
+        patterns: ["*"]
+        update-types: [minor, patch]
+
+  - package-ecosystem: npm
+    directory: /ui
+    schedule:
+      interval: weekly
+      day: monday
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: build
+      include: scope
+    groups:
+      npm:
+        patterns: ["*"]
+        update-types: [minor, patch]
