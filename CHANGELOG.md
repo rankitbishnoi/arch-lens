@@ -21,6 +21,11 @@ All notable changes to ArchLens are recorded here. The format follows
 - `arch-core` reads any branch, tag or commit straight from git without checking it out, as well
   as the files on disk (`WORKTREE`), and reports the files and line ranges changed between two of
   them. It never starts a `git` process.
+- `arch-core` turns the files of any branch, commit or `WORKTREE` into definitions, imports and
+  call sites through language packs, chosen by file extension. Files no pack claims are counted.
+  A file a pack cannot handle, or whose content cannot be read, is flagged and the run goes on;
+  in `WORKTREE`, a file that cannot be read while listing still stops the run. Each result records
+  the pack and the pack version that produced it.
 - `arch-lens ui` serves the web UI built into the binary on 127.0.0.1, on a free port, and prints
   its URL. The UI is a placeholder page for now.
 - For contributors: CI checks every pull request on Linux and macOS (format, lint, build, tests,
