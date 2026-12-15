@@ -21,8 +21,14 @@ public class CachingArticleRepository implements ArticleRepository {
     @Override
     public Optional<Article> findById(long id) {
         reads++;
+        /** Whether a cached article answers a lookup by id. */
+        class Lookup {
+            boolean matches(Article article) {
+                return article.id() == id;
+            }
+        }
         Entry entry = cache.get(id);
-        if (entry != null && entry.isFresh(reads)) {
+        if (entry != null && entry.isFresh(reads) && new Lookup().matches(entry.article)) {
             return Optional.of(entry.article);
         }
         Optional<Article> found = delegate.findById(id);
@@ -32,6 +38,18 @@ public class CachingArticleRepository implements ArticleRepository {
 
     @Override
     public Optional<Article> findBySlug(String slug) {
+        /** Whether a cached article answers a lookup by slug. */
+        class Lookup {
+            boolean matches(String wanted) {
+                return wanted.equals(slug);
+            }
+        }
+        Lookup lookup = new Lookup();
+        for (Entry entry : cache.values()) {
+            if (entry.isFresh(reads) && lookup.matches(entry.article.slug())) {
+                return Optional.of(entry.article);
+            }
+        }
         return delegate.findBySlug(slug);
     }
 
@@ -57,7 +75,13 @@ public class CachingArticleRepository implements ArticleRepository {
         }
 
         boolean isFresh(long now) {
-            return now - storedAt < FRESH_FOR_READS;
+            /** How many reads ago the entry was stored. */
+            class Age {
+                long of(long at) {
+                    return at - storedAt;
+                }
+            }
+            return new Age().of(now) < FRESH_FOR_READS;
         }
     }
 }

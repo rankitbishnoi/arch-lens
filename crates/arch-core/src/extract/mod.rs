@@ -10,9 +10,9 @@
 //!
 //! - **Its output depends only on the bytes and its version.** A pack never sees the path, so it
 //!   cannot depend on it. That is what lets a result be stored once per (blob, pack, pack
-//!   version) and reused for every path and ref that holds the same blob. Anything that needs
-//!   the path or other files, such as a module path built from the directory layout, is worked
-//!   out later, when a ref's files are joined.
+//!   version, [format version](FORMAT_VERSION)) and reused for every path and ref that holds the
+//!   same blob. Anything that needs the path or other files, such as a module path built from
+//!   the directory layout, is worked out later, when a ref's files are joined.
 //! - **The same bytes always give the same output**, in the same order. Core sorts definitions
 //!   into a canonical order, but imports and call sites keep the pack's order.
 //! - **Its version changes whenever its output for the same bytes can change**, including when

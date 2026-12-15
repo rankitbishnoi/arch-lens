@@ -6,32 +6,15 @@
 
 mod support;
 
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use arch_core::git_reader::{GitReader, PathFilter, Source};
-use support::{build_history, junit_stub, sample, scratch};
+use std::collections::BTreeSet;
 
-/// Whether `javac` can run; panics instead of skipping when `ARCH_LENS_REQUIRE_JAVAC` is set.
-fn javac_available() -> bool {
-    let found = Command::new("javac")
-        .arg("-version")
-        .output()
-        .is_ok_and(|o| o.status.success());
-    let required =
-        std::env::var("ARCH_LENS_REQUIRE_JAVAC").is_ok_and(|v| !v.is_empty() && v != "0");
-    if !found {
-        assert!(
-            !required,
-            "javac not found and ARCH_LENS_REQUIRE_JAVAC is set"
-        );
-        // Straight to stderr: the test harness captures `eprintln!` from passing tests, which
-        // would hide the skip.
-        let _ = writeln!(std::io::stderr(), "skipped: javac not found");
-    }
-    found
-}
+use support::{
+    build_history, class_names, golden, is_anonymous, javac_available, junit_stub, sample, scratch,
+};
 
 fn java_sources(dir: &Path, out: &mut Vec<PathBuf>) {
     for entry in std::fs::read_dir(dir).expect("read a source directory") {
@@ -44,8 +27,8 @@ fn java_sources(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// Compiles the project under `root` plus the JUnit stub into a fresh directory.
-fn compile(root: &Path, name: &str) {
+/// Compiles the project under `root` plus the JUnit stub into a fresh directory, and returns it.
+fn compile(root: &Path, name: &str) -> PathBuf {
     let mut sources = Vec::new();
     java_sources(&root.join("src"), &mut sources);
     java_sources(&junit_stub(), &mut sources);
@@ -69,6 +52,7 @@ fn compile(root: &Path, name: &str) {
             .is_file(),
         "javac produced no class files"
     );
+    out_dir
 }
 
 #[test]
@@ -77,6 +61,27 @@ fn base_compiles_with_javac() {
         return;
     }
     compile(&sample().join("base"), "javac_base");
+}
+
+#[test]
+fn golden_types_match_javac_class_files() {
+    if !javac_available() {
+        return;
+    }
+    // Every type in the golden list has the class file javac writes for it, local classes'
+    // numbers included, and every named class javac writes for the project is in the list.
+    let classes = compile(&sample().join("base"), "javac_golden_types");
+    let javac: BTreeSet<String> = class_names(&classes)
+        .into_iter()
+        .filter(|c| c.starts_with("com.acme.") && !is_anonymous(c))
+        .collect();
+    let golden: BTreeSet<String> = golden("base.nodes")
+        .into_iter()
+        .filter(|n| !n.id.contains('#'))
+        .map(|n| n.id.strip_prefix("java:").expect("java: prefix").to_owned())
+        .collect();
+    assert_eq!(golden, javac);
+    assert!(golden.contains("com.acme.articles.repository.CachingArticleRepository$2Lookup"));
 }
 
 #[test]

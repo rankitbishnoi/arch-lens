@@ -118,8 +118,8 @@ fn ticket_adds_private_changes_public_removes_one() {
 /// The commit ids the script must produce. They change only when the fixture's files, the
 /// commit messages, names or dates change; update them deliberately when that is intended.
 const PINNED: [(&str, &str); 2] = [
-    ("main", "48af86816d5619f0afd910aeb9c4f1138b16d5ff"),
-    ("ticket", "c1e48b09b51723317a38d80bcf4f5bf57db5819b"),
+    ("main", "2ee9fae96faa8c89ff53de43a9bac1446cf063ff"),
+    ("ticket", "fb3ecbe5d2cd766ba4799bb2276500579298d5c0"),
 ];
 
 fn assert_pinned(dir: &std::path::Path) {

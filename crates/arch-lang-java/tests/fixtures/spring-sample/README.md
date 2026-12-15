@@ -30,6 +30,10 @@ sh crates/arch-lang-java/tests/fixtures/spring-sample/build-history.sh /tmp/spri
   `find(long)` / `find(String)`, `tagged(String...)` / `tagged(List<String>)`, and
   `<T extends Article> T newer(T, T)`.
 - A record (`Article`) and an enum (`ArticleStatus`), each with one declared method.
+- Local classes, numbered as javac names them: two named `Lookup` in different methods of
+  `CachingArticleRepository` (`$1Lookup` in `findById`, `$2Lookup` in `findBySlug`, each with a
+  different method so the order shows in the lists), and `Age` in a method of the member class
+  `Entry` (`$Entry$1Age`).
 - A lambda and an anonymous class, which are not nodes.
 - Unit tests under `src/test/java` that call production methods.
 
@@ -43,10 +47,11 @@ One node per line, `<id>` TAB `<path>`, sorted by ID in byte order, with `#` com
 the top only. The path is relative to the project root. The lists are written by hand. The
 header of each file states the ID rule and which declarations are nodes.
 
-The fixture avoids cases the ID rule has not been tried on yet: wildcard imports, type
-variables declared on a class, a type written both qualified and by simple name, nested types
-used as parameter types, compact record constructors, enum constants with bodies, local classes
-and annotation types.
+The fixture keeps to a plain service. The harder cases of the ID rule (wildcard imports, type
+variables declared on a class, a type written both qualified and by simple name, types declared
+in the file used as parameter types, compact record constructors, enum constants with bodies,
+local classes inside lambdas, and annotation types) are covered by the small files in
+`../java-edges/` instead, whose expected IDs are written in their tests.
 
 ## What the tests here check, and what they don't
 
@@ -59,12 +64,13 @@ The tests in `crates/arch-lang-java/tests/spring_sample_*.rs` check that:
 - the golden lists are well formed and follow the ID syntax;
 - every golden node is declared in its own file, by name and parameter count;
 - the lambdas and the anonymous class stay in the source and out of the lists;
-- the two lists differ by exactly the ticket change.
+- the two lists differ by exactly the ticket change;
+- the Java pack's extracted nodes equal the lists at `main` and `ticket`, as sets of (id, path),
+  with no file flagged (`spring_sample_extract.rs`);
+- every type in the lists matches a class file javac writes for it.
 
 When a fixture file changes on purpose, the pinned commit ids in `spring_sample_history.rs`
 change with it; update them in the same commit.
 
-They do not show that a list is complete, or that each parameter type was qualified and erased
-correctly. That takes extracted output to compare with, and those tests live with Java
-definition extraction. Expected call edges come with call-edge extraction, and the expected diff
-comes with the diff engine.
+Expected call edges come with call-edge extraction, and the expected diff comes with the diff
+engine.

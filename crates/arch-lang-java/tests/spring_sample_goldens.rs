@@ -27,6 +27,14 @@ fn is_identifier(s: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
+/// A segment after the top-level type: a member type's name, or a local type's `<k>Name` with k
+/// from 1 and no leading zero. A bare number (an anonymous class) is not a node.
+fn is_type_segment(s: &str) -> bool {
+    let name = s.trim_start_matches(|c: char| c.is_ascii_digit());
+    let k = &s[..s.len() - name.len()];
+    (k.is_empty() || !k.starts_with('0')) && is_identifier(name)
+}
+
 fn is_dotted_name(s: &str) -> bool {
     s.split('.').all(is_identifier)
 }
@@ -43,7 +51,7 @@ fn check_param(p: &str) -> Result<(), String> {
     }
 }
 
-/// The syntax of a Java node ID under the agreed rule: `java:` + package + `Type($Inner)*`,
+/// The syntax of a Java node ID under the agreed rule: `java:` + package + `Type($Inner|$<k>Local)*`,
 /// then optionally `#name(params)` or `#<init>(params)`, params comma-separated with no spaces,
 /// generics or varargs.
 fn check_id(id: &str) -> Result<(), String> {
@@ -60,7 +68,9 @@ fn check_id(id: &str) -> Result<(), String> {
     if !is_dotted_name(package) {
         return Err(format!("{id}: bad package {package:?}"));
     }
-    if !types.split('$').all(is_identifier) {
+    let mut chain = types.split('$');
+    let top_level_ok = chain.next().is_some_and(is_identifier);
+    if !top_level_ok || !chain.all(is_type_segment) {
         return Err(format!("{id}: bad type chain {types:?}"));
     }
     if let Some(member) = member {
@@ -201,13 +211,16 @@ fn check_in_source(node: &Node, version: Version) -> Result<(), String> {
         return Err(format!("{id}: {} is not in package {package}", node.path));
     }
     for t in &types {
+        // A local type's segment is `<k>Name`; the source declares `Name`.
+        let t = t.trim_start_matches(|c: char| c.is_ascii_digit());
         if !declares_type(&text, t) {
             return Err(format!("{id}: no type {t} declared in {}", node.path));
         }
     }
     if let Some(member) = member {
         let (name, constructor) = if member == "<init>" {
-            (*types.last().expect("a type"), true)
+            let last = types.last().expect("a type");
+            (last.trim_start_matches(|c: char| c.is_ascii_digit()), true)
         } else {
             (member, false)
         };
@@ -291,6 +304,9 @@ fn rule_d_syntax_rejects_bad_ids() {
         "java:a.C$D",
         "java:a.C#<init>()",
         "java:a.C#m(int,String[][],java.util.Map.Entry)",
+        "java:a.C$1Local",
+        "java:a.C$12Local#m()",
+        "java:a.C$Member$1Local$Inner",
     ] {
         assert_eq!(check_id(good), Ok(()), "{good}");
     }
@@ -307,6 +323,10 @@ fn rule_d_syntax_rejects_bad_ids() {
         "java:a..C",                          // empty package part
         "java:a.C$",                          // empty inner name
         "java:a.C#<clinit>()",                // not a member name
+        "java:a.C$1",                         // an anonymous class
+        "java:a.C$0Local",                    // local classes count from 1
+        "java:a.C$01Local",                   // leading zero
+        "java:a.1C",                          // a top-level type with a number
     ] {
         assert!(check_id(bad).is_err(), "accepted {bad}");
     }
@@ -420,6 +440,38 @@ fn fixture_has_each_required_construct() {
         caching.contains("    class Entry {"),
         "Entry is not a non-static member class"
     );
+
+    // Local classes: two of one name in different methods of one class, numbered in source
+    // order, and one in a method of a member class.
+    let caching = "java:com.acme.articles.repository.CachingArticleRepository";
+    for (local, method, declared) in [
+        (
+            "$1Lookup",
+            "findById(long id)",
+            "boolean matches(Article article)",
+        ),
+        (
+            "$2Lookup",
+            "findBySlug(String slug)",
+            "boolean matches(String wanted)",
+        ),
+        ("$Entry$1Age", "isFresh(long now)", "long of(long at)"),
+    ] {
+        let id = format!("{caching}{local}");
+        assert!(all.contains(id.as_str()), "missing local class {id}");
+        let source = text(&path_of(&id));
+        let opens = source.find(method).unwrap_or_else(|| panic!("no {method}"));
+        let declares = source
+            .find(declared)
+            .unwrap_or_else(|| panic!("no {declared}"));
+        let next_method = source[opens + method.len()..]
+            .find("    public ")
+            .map_or(source.len(), |at| opens + method.len() + at);
+        assert!(
+            opens < declares && declares < next_method,
+            "{id}'s {declared} is not inside {method}"
+        );
+    }
 
     // Overloads: one method name with two parameter lists.
     let mut by_name = std::collections::BTreeMap::<&str, usize>::new();
