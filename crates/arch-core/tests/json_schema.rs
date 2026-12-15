@@ -160,3 +160,18 @@ fn named_types_are_defs() {
         .collect();
     assert_eq!(change_set, vec!["add", "modify", "remove"]);
 }
+
+#[test]
+fn ticket_status_is_a_plain_string() {
+    // `status` is free text copied from the tracker: no fixed set of values.
+    let schema = schema();
+    let status = &def(&schema, "TicketRecord")["properties"]["status"];
+    assert_eq!(
+        status["type"],
+        serde_json::json!(["string", "null"]),
+        "{status}"
+    );
+    for keyword in ["enum", "oneOf", "anyOf", "const", "$ref"] {
+        assert!(status.get(keyword).is_none(), "{keyword} in {status}");
+    }
+}

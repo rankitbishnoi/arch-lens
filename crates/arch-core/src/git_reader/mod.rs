@@ -374,6 +374,18 @@ impl ReaderHandle {
         }
     }
 
+    /// Lists the files directly in `dir` (repository-relative, no trailing `/`) at `source`,
+    /// without listing the rest of the tree.
+    pub(crate) fn files_in_dir(&self, source: &Source, dir: &str) -> Result<FileList, Error> {
+        match source {
+            Source::Worktree => self.worktree_files_in_dir(dir),
+            other => {
+                let commit = self.commit_of(other)?;
+                self.tree_files_in_dir(commit, dir)
+            }
+        }
+    }
+
     /// Reads one file listed by [`ReaderHandle::files`]. Returns the blob id of the bytes
     /// actually read with the bytes. For a `WORKTREE` entry whose content or type changed since
     /// it was listed, returns [`Error::ChangedSinceListed`] instead, so content is never paired

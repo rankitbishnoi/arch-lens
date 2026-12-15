@@ -114,7 +114,13 @@ export interface Coverage {
  */
 export interface TicketSettings {
   /**
-   * Regular expression a ticket key matches. Defaults to `[A-Z][A-Z0-9]+-\d+`.
+   * Regular expression a whole ticket key matches, also used to find the key in a branch
+   * name. Defaults to `[A-Z][A-Z0-9]+-\d+`. The syntax is the `regex-lite` crate's: no
+   * look-around or back-references, and `\d` is `[0-9]`. Whatever the pattern, a key that
+   * ArchLens writes is 1 to 128 ASCII letters, digits, `-`, `_` or `.`, starting with a
+   * letter or digit, not ending in `.`, and not a Windows device name such as `CON`. A
+   * pattern is at most 1024 characters and must compile small: an alternation of around 45
+   * five-letter project prefixes is about the limit.
    */
   keyPattern?: string;
   /**
@@ -401,8 +407,8 @@ export interface FlowFile {
 /**
  * A ticket or epic record.
  *
- * An epic holds no plan; the loader rejects an epic with one. The JSON Schema cannot say so and
- * still lists `plan` for epics.
+ * An epic holds no plan; the loader and the ticket store reject an epic with one. The JSON
+ * Schema cannot say so and still lists `plan` for epics.
  */
 export interface TicketRecord {
   /**
@@ -441,7 +447,9 @@ export interface TicketRecord {
     [k: string]: unknown;
   } | null;
   /**
-   * Delivery status, such as `in_progress`. The set of values is not fixed yet.
+   * The tracker's delivery status, copied as free text, such as `planned`, `in_progress`,
+   * `in_review` or `done`. ArchLens shows it and never interprets it: whether work is merged
+   * comes from git, and the tracker stays the source of truth for status.
    */
   status?: string | null;
   /**
