@@ -255,7 +255,8 @@ were tried:
 - **D:** it passes both constraints on this sample. Its known limits, not covered by the sample:
   - a type from the same package, from `java.lang` or from a wildcard import stays a simple
     name, so writing it fully qualified in one version and simply in another changes the ID;
-  - type variables declared on the class were not tried.
+  - type variables declared on the class were not tried (decision log 16 now erases them, as
+    javac does).
 - **Changing only type arguments** (`List<String>` to `List<Integer>`) keeps the ID under B to
   E, as erasure does. Java cannot overload on that difference anyway, and the signature and body
   hash still record the change.
@@ -266,6 +267,12 @@ Decided: D (decision log 16). The two candidates were:
 - **E:** it keeps the short form of the current examples and accepts a collision when an
   overload set mixes two types with the same simple name. It would need a fallback, such as
   qualifying only the clashing types.
+
+Decision log 16 extends D beyond what this sample ran: type variables of enclosing types (and of
+an enclosing method or constructor, for a local class) are erased too; a single-type import from
+`java.lang` or the file's own package, and any static import, does not qualify a name; and a
+simple name resolves to the nearest declaration in lexical scope, type variables included. These
+follow javac and were not part of this sample.
 
 Lambdas and anonymous classes are not nodes in v0.1; member and local classes are (decision log 17).
 
