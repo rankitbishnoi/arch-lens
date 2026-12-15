@@ -23,7 +23,7 @@ the whole graph. This is what lets ArchLens handle repositories of 50k+ source f
 | 3 Code and contracts | Methods, functions, constructors, endpoints, schemas, test suites | Skeleton, plus planned nodes from ticket records |
 
 **Proposed:** for Java, Level 2 is a class grouped visually by package; Level 3 is a method or
-constructor. Fields are not nodes in v0.1.
+constructor. Fields are not nodes in v0.1 (decided, decision log 17).
 
 ## Joining the layers
 
@@ -36,15 +36,42 @@ constructor. Fields are not nodes in v0.1.
 
 ## Node IDs
 
-**Proposed scheme** (deterministic, derived from code):
+**Scheme** (decided, deterministic, derived from code):
 
 - Java class: `java:com.acme.articles.ArticleService`
 - Java method: `java:com.acme.articles.ArticleService#fetchArticle(String)` (parameter types in
   the ID so overloads differ)
 - Java constructor: `java:com.acme.articles.ArticleService#<init>(ArticleRepo)`
-- Inner class: `java:com.acme.articles.ArticleService$Cache`
+- Member class: `java:com.acme.articles.ArticleService$Cache`
+- Local class: `java:com.acme.articles.ArticleService$1Local`, in javac's binary-name style
+  `Outer$<k>Name`. A local class is any type declaration that is not a direct member of a type
+  body or of the compilation unit: one in a method, a constructor, an initializer or a
+  switch-expression block in a field initializer (decision log 17). The numbers are positional, as
+  in javac: adding an earlier local class of the same name, even inside a lambda where it is not a
+  node, renumbers the later ones. A local class inside an anonymous class body or an enum constant
+  body is numbered under that class (`Anon$1$1L`).
+- Annotation element: `java:com.acme.articles.Audited#value()`
+- A class in the default package: `java:Name`, its javac binary name
 - Agent-written nodes (containers, infra, external systems) use their own namespace, e.g.
   `sys:articles-api`, `infra:redis.cache`, `ext:stripe`.
+
+**Parameter types (decision log 16, rule D).** Qualified through single-type imports, except an
+import from `java.lang` or the file's own package and any static import; same-package, `java.lang`
+and wildcard-imported types stay simple names; a simple name resolves to the nearest declaration
+in lexical scope, type variables included, as javac does, and one that resolves to a type declared
+in the file stays as written; generic arguments erased; every type variable in scope, of the
+method and of each enclosing type, erased to its first bound (`Object` if none); varargs and
+brackets after the name written as `[]`. For example
+`java:com.acme.articles.repository.ArticleRepository#save(com.acme.articles.model.Article)` and
+`java:com.acme.articles.Application#main(String[])`.
+
+A definition whose ID would contain a name that is not valid UTF-8 (its own name, its package, an
+enclosing type or a parameter type) is skipped and reported as a problem, not given a lossy ID.
+
+**Not nodes in v0.1 (decision log 17):** fields, implicit constructors, a record's generated
+accessors and canonical constructor (a declared compact constructor is a node), enum constants
+(with or without a body), lambdas, anonymous classes, and anything declared inside a lambda, an
+anonymous class body or an enum constant body, a local class there included.
 
 Rust and TypeScript schemes are defined with their language packs.
 

@@ -8,7 +8,9 @@ straight from git. Agents add what code can't show (systems, infrastructure, run
 plans) through MCP. You then see what a ticket, an epic or a branch changed, from the whole system
 down to a single method, and a plan-vs-PR check catches changes nobody planned.
 
-**Status:** design agreed, no code yet. First release targets Java.
+**Status:** v0.1 in progress. The workspace, CI, the `.arch` schema, the git reader, the UI shell,
+the language-pack registry and the ticket-record store are built; Java extraction is next. The first release targets Java
+on macOS arm64 and Linux x86_64. Windows is not supported in v0.1.
 
 ## Build
 

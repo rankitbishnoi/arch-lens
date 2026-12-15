@@ -14,6 +14,10 @@
 - Each parsed file's result is stored in the **on-disk index** keyed by blob content hash, so an
   unchanged file is never parsed twice, across refs and runs. The index also holds the symbol
   table used to resolve call edges, and a full-text table for search.
+- A pack's output depends only on the file's bytes, the pack and its version: a pack never sees
+  the path, so a result is stored once per (blob, pack, pack version, extraction format version)
+  and reused for every path and ref that holds the blob (decision log 24). Core puts each file's
+  definitions into one canonical order.
 - The first index of a repository parses files in parallel across CPU cores (once); after that,
   only changed files are parsed. Diffs between refs compare only the files git reports as changed.
 - Extraction sits behind a trait so a more precise source (e.g. SCIP) could be added later
@@ -36,7 +40,7 @@ Designed so contributors can add a language without touching the core.
 
 | Language | When | Specific edge cases |
 |---|---|---|
-| Java | v0.1 | Overloads (param types in ID), inner and anonymous classes, Lombok-generated methods (invisible), records, enums, interfaces vs implementations |
+| Java | v0.1 | Overloads (param types in ID), member classes (`Outer$Inner`) and local classes (`Outer$1Local`) are nodes, anonymous classes and lambdas are not, Lombok-generated methods (invisible), records, enums, interfaces vs implementations |
 | Rust | later | `impl` blocks and traits, methods split across several `impl`s, macro-generated code (invisible), `mod.rs` vs `foo.rs` |
 | TypeScript + TSX | later | Arrow functions assigned to `const`, React components, decorators (NestJS), overloads, default exports, two grammars |
 | Swift | on demand (no plan until a real codebase needs it) | Extensions, protocols |
@@ -56,8 +60,7 @@ Binary grows ~0.5–3 MB per grammar.
   Members the compiler generates have nothing to capture: a record's accessors and canonical
   constructor are like Lombok's methods in this.
 - **IDs:** of the parameter-type rules tried, one is both overload-safe and stable under
-  rewrites that keep the signature on this sample (rule D below). Which rule IDs use is an
-  open decision for 02 · Graph Model.
+  rewrites that keep the signature on this sample (rule D below). Decided: D (decision log 16).
 
 ### Method
 
@@ -96,8 +99,8 @@ Binary grows ~0.5–3 MB per grammar.
   and a top-level class are both just `class` to `tags.scm`.
 - The last column says what the capture does not give, so code has to read it from elsewhere in
   the tree. Only the names of anonymous classes and lambdas are absent from the tree altogether.
-  Where javac's name is given, it is for reference only; how these get IDs is open (see the end
-  of this section).
+  Where javac's name is given, it is for reference only; which of these are nodes is decided
+  (see the end of this section).
 
 | Construct | Kind in draft | tags.scm | Draft | Verdict | Not given by the capture (javac's name for reference) |
 |---|---|---|---|---|---|
@@ -139,14 +142,14 @@ constant body matched the 54 class files javac produced, compared as a set.
 ### Draft definitions query
 
 Several patterns can capture one node, and their kinds combine. A default generic method is
-captured as `method`, `generic_method` and `default_method`. Which of these become node kinds is
-decided with the ID scheme.
+captured as `method`, `generic_method` and `default_method`. Which constructs are nodes is
+decided in decision log 17.
 
 ```scheme
 ; Java definitions for ArchLens (draft). Every @definition.* capture is a node candidate;
 ; @name is its simple name. Several patterns can capture one node, and their kinds combine
-; (a default generic method is method, generic_method and default_method); which of them
-; become node kinds is decided with the ID scheme. The enclosing chain, the package and any
+; (a default generic method is method, generic_method and default_method); which constructs
+; are nodes is decided in decision log 17. The enclosing chain, the package and any
 ; name for an anonymous class or lambda are computed in code, not by this query.
 
 ; Types, wherever they are declared.
@@ -252,19 +255,26 @@ were tried:
 - **D:** it passes both constraints on this sample. Its known limits, not covered by the sample:
   - a type from the same package, from `java.lang` or from a wildcard import stays a simple
     name, so writing it fully qualified in one version and simply in another changes the ID;
-  - type variables declared on the class were not tried.
+  - type variables declared on the class were not tried (decision log 16 now erases them, as
+    javac does).
 - **Changing only type arguments** (`List<String>` to `List<Integer>`) keeps the ID under B to
   E, as erasure does. Java cannot overload on that difference anyway, and the signature and body
   hash still record the change.
 
-Proposed, for the owner to decide in 02 · Graph Model:
+Decided: D (decision log 16). The two candidates were:
 - **D:** on this sample, it gives overload-safe, stable IDs at the cost of longer, qualified
   names.
 - **E:** it keeps the short form of the current examples and accepts a collision when an
   overload set mixes two types with the same simple name. It would need a fallback, such as
   qualifying only the clashing types.
 
-How anonymous classes and lambdas get IDs, and whether they are nodes at all, is also open.
+Decision log 16 extends D beyond what this sample ran: type variables of enclosing types (and of
+an enclosing method or constructor, for a local class) are erased too; a single-type import from
+`java.lang` or the file's own package, and any static import, does not qualify a name; and a
+simple name resolves to the nearest declaration in lexical scope, type variables included. These
+follow javac and were not part of this sample.
+
+Lambdas and anonymous classes are not nodes in v0.1; member and local classes are (decision log 17).
 
 ## Accuracy by part
 

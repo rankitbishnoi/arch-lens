@@ -1,8 +1,9 @@
 # ArchLens: Overview and Vision
 
-> Status: design agreed 2026-12-10, before any code. This set of documents supersedes the original
-> blueprint (`archlens_initial_project_specification.md`) wherever they differ. The original is kept
-> unchanged for reference.
+> Status: design agreed 2026-12-10; v0.1 in progress since. This set of documents supersedes the
+> original blueprint (`archlens_initial_project_specification.md`) wherever they differ. The
+> original is kept unchanged for reference. Repository: https://github.com/rankitbishnoi/arch-lens
+> (public since 2026-12-12).
 
 ## What ArchLens is
 

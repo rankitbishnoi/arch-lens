@@ -3,9 +3,10 @@
 ## Working method
 
 - Tracked in Plane: epics, tasks and spikes. Each item is delivered on its own:
-  plan → implement → verify → review → PR → merge.
+  plan → implement → verify → review → PR → merge after a green CI (`ci-ok`).
 - This design is mirrored in the Plane knowledge base (project pages).
-- Every epic has one release ticket.
+- v0.1: one release (0.1.0) ships all seven v0.1 epics; after that, one release ticket per
+  version.
 
 ## v0.1: prove the core loop on one real Java ticket
 
@@ -17,13 +18,14 @@ In scope:
 - Java language pack: classes, methods, constructors, IDs, package grouping, best-effort calls,
   test-reference detection data, fixture project.
 - Ticket records and the plan-vs-PR check (single tickets).
-- Benchmarks: the owner's ~2.4k-file backend, a ~10k and a 20k–40k-file public Java repo.
+- Benchmarks: a ~2.4k-file private Java service, a ~10k and a 20k–40k-file public Java repo.
 - MCP server: context, search, system/annotation/flow upserts, ticket plan/finalize, diff, validate.
 - CLI: `init`, `validate`, `diff`, `schema`, `ui`, `mcp`.
 - Web server: refs, graph, diff, ticket endpoints, SSE, embedded UI, watcher.
 - Canvas: drill-down levels 0–3, flow viewer, diff/ticket shade (colour only; merged/unmerged fill
   comes with epics), inspector with editor links, ref pickers.
 - Agent kit: agent skill (`SKILL.md`), `AGENTS.md` section, onboarding and gate playbooks.
+- Release: 0.1.0 binaries for macOS arm64 and Linux x86_64 on GitHub Releases.
 
 ## Later (after v0.1)
 
@@ -35,4 +37,4 @@ In scope:
 | More languages | Rust pack, TypeScript + TSX pack, language-pack authoring guide (Swift on demand) |
 | Search and polish | Cmd+K palette, tag filters, guessed-edge toggle |
 | CI and integrations | `arch-lens export` static HTML diff for PRs, CI action, optional Jira/Plane/GitHub status pills |
-| Open-source readiness | Contribution guide, release binaries, Homebrew, docs site |
+| Open-source readiness | Homebrew, docs site |

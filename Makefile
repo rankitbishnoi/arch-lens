@@ -80,7 +80,8 @@ msrv:
 
 # Every Markdown file at the root and under docs/ names no tracker keys, and its relative links
 # resolve. Git-ignored *.local.md notes are skipped. grep exits 1 when nothing matches; a match
-# (0) or an error (2) fails.
+# (0) or an error (2) fails. The knowledge-base comparison script's tests run here too.
 check-docs:
 	grep -rnE --exclude='*.local.md' '\bARCH-[0-9]+\b' docs ./*.md; [ $$? -eq 1 ]
 	python3 scripts/check-doc-links.py
+	python3 scripts/test_kb_compare.py
