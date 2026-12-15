@@ -10,7 +10,8 @@
     "suspicious": "warn"
   },
   "rules": {
-    "react/react-in-jsx-scope": "off"
+    "react/react-in-jsx-scope": "off",
+    "no-restricted-imports": ["error", { "patterns": ["**/mockups/**"] }]
   },
   "ignorePatterns": [
     "src/types/arch.ts"

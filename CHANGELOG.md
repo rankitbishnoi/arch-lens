@@ -48,6 +48,8 @@ All notable changes to ArchLens are recorded here. The format follows
   and is flagged. No command runs the Java pack yet.
 - `arch-lens ui` serves the web UI built into the binary on 127.0.0.1, on a free port, and prints
   its URL. The UI is a placeholder page for now.
+- The web UI follows the system's light or dark setting. Its colours, type scale and spacing come
+  from one token sheet, `ui/src/styles/tokens.css`, which the canvas will build on.
 - For contributors: CI checks every pull request on Linux and macOS (format, lint, build, tests,
   the UI checks and a smoke test of the release binary), and once on Linux for the oldest
   supported Rust and the docs. Each check is a `make` target, so a local run matches CI.

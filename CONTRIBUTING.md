@@ -19,3 +19,9 @@ that starts "For contributors:".
 
 Changelog entries and the other documents name no issue-tracker keys; `make check-docs` fails on
 one.
+
+## Canvas mockups
+
+`cd ui && npm ci && npm run dev`, then open `/mockups.html` on the address it prints. It shows
+every planned state of the canvas and the design tokens. The page is for development only: it is
+not built into the binary, and `make smoke` fails if it is.

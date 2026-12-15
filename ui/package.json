@@ -10,9 +10,10 @@
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "typecheck": "tsc --noEmit",
-    "lint": "oxlint --deny-warnings src vite.config.ts"
+    "lint": "oxlint --deny-warnings src vite.config.ts scripts/vision-screenshots.js"
   },
   "dependencies": {
+    "@xyflow/react": "^13.1.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "zustand": "^5.1.0"

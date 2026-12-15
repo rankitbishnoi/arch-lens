@@ -1,1 +1,12 @@
 @import "tailwindcss";
+@import "./styles/tokens.css";
+
+/* The canvas mockups (mockups.html) are a dev-only page with their own stylesheet; keep their
+   classes out of the shipped CSS. */
+@source not "./mockups";
+
+@layer base {
+  body {
+    @apply bg-canvas font-sans text-base text-fg;
+  }
+}

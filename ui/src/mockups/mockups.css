@@ -1,0 +1,11 @@
+@import "tailwindcss";
+@import "../styles/tokens.css";
+
+.react-flow__node:focus-within {
+  z-index: 10 !important;
+}
+
+/* Edge labels (diff glyphs, flow step text) sit above the edges, which are raised over frames. */
+.react-flow__edgelabel-renderer {
+  z-index: 1000;
+}
