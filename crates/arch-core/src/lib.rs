@@ -6,4 +6,6 @@ use rusqlite as _;
 
 pub mod extract;
 pub mod git_reader;
+mod meaning_write;
 pub mod schema;
+pub mod tickets;

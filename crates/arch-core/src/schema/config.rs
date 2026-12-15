@@ -4,6 +4,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::common::is_default;
+use super::ticket::is_web_link;
+use crate::tickets::TicketKey;
 
 /// The default `tickets.keyPattern`: keys like `ABC-123`.
 pub const DEFAULT_KEY_PATTERN: &str = r"[A-Z][A-Z0-9]+-\d+";
@@ -97,7 +99,13 @@ pub enum CoverageFormat {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TicketSettings {
-    /// Regular expression a ticket key matches. Defaults to `[A-Z][A-Z0-9]+-\d+`.
+    /// Regular expression a whole ticket key matches, also used to find the key in a branch
+    /// name. Defaults to `[A-Z][A-Z0-9]+-\d+`. The syntax is the `regex-lite` crate's: no
+    /// look-around or back-references, and `\d` is `[0-9]`. Whatever the pattern, a key that
+    /// ArchLens writes is 1 to 128 ASCII letters, digits, `-`, `_` or `.`, starting with a
+    /// letter or digit, not ending in `.`, and not a Windows device name such as `CON`. A
+    /// pattern is at most 1024 characters and must compile small: an alternation of around 45
+    /// five-letter project prefixes is about the limit.
     #[serde(
         default = "default_key_pattern",
         skip_serializing_if = "is_default_key_pattern"
@@ -106,6 +114,20 @@ pub struct TicketSettings {
     /// Tracker URL with `{key}` in it, such as `https://example.atlassian.net/browse/{key}`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url_template: Option<String>,
+}
+
+impl TicketSettings {
+    /// `urlTemplate` with every `{key}` replaced by `key`. `None` when no template is set, the
+    /// template has no `{key}` in it, or the result is not an `http` or `https` link free of
+    /// whitespace and control characters: the template comes from a committed file. Keys hold
+    /// only characters that are safe in a URL.
+    pub fn url_for(&self, key: &TicketKey) -> Option<String> {
+        let template = self.url_template.as_deref()?;
+        template
+            .contains("{key}")
+            .then(|| template.replace("{key}", key.as_str()))
+            .filter(|url| is_web_link(url))
+    }
 }
 
 impl Default for TicketSettings {
@@ -123,4 +145,32 @@ fn default_key_pattern() -> String {
 
 fn is_default_key_pattern(pattern: &String) -> bool {
     pattern == DEFAULT_KEY_PATTERN
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn url_for_replaces_every_key_or_gives_none() {
+        let key = TicketKey::from_file_name_rule("XAP-34").unwrap();
+        let with = |template: Option<&str>| TicketSettings {
+            url_template: template.map(str::to_owned),
+            ..TicketSettings::default()
+        };
+        assert_eq!(
+            with(Some("https://t.example/browse/{key}?k={key}")).url_for(&key),
+            Some("https://t.example/browse/XAP-34?k=XAP-34".to_owned())
+        );
+        assert_eq!(with(Some("https://t.example/browse/")).url_for(&key), None);
+        for hostile in [
+            "javascript:alert('{key}')",
+            "data:text/html,{key}",
+            "https://t.example/{key} x",
+            "https://t.example/\u{202e}{key}",
+        ] {
+            assert_eq!(with(Some(hostile)).url_for(&key), None, "{hostile}");
+        }
+        assert_eq!(with(None).url_for(&key), None);
+    }
 }

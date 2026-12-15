@@ -36,6 +36,56 @@ impl ReaderHandle {
         Ok(FileList { entries, skipped })
     }
 
+    /// The files directly in `dir` (repository-relative, no trailing `/`) at `commit`, looked up
+    /// in the tree rather than listing the whole commit. Same rules as [`Self::tree_files`]:
+    /// regular and executable files only, names that are not UTF-8 counted as skipped.
+    pub(crate) fn tree_files_in_dir(&self, commit: CommitId, dir: &str) -> Result<FileList, Error> {
+        let empty = FileList {
+            entries: Vec::new(),
+            skipped: 0,
+        };
+        let tree = self
+            .repo
+            .find_commit(commit.to_gix())
+            .map_err(Error::object)?
+            .tree()
+            .map_err(Error::object)?;
+        // One component at a time, so a submodule or a file on the way means "no such
+        // directory" rather than an attempt to load an object that is not in this repository.
+        let mut sub = tree;
+        for part in dir.split('/') {
+            let Some(entry) = sub.find_entry(part) else {
+                return Ok(empty);
+            };
+            if !entry.mode().is_tree() {
+                return Ok(empty);
+            }
+            let id = entry.object_id();
+            sub = self.repo.find_tree(id).map_err(Error::object)?;
+        }
+        let mut entries = Vec::new();
+        let mut skipped = 0;
+        for item in sub.iter() {
+            let item = item.map_err(Error::object)?;
+            if !matches!(
+                item.mode().kind(),
+                EntryKind::Blob | EntryKind::BlobExecutable
+            ) {
+                continue;
+            }
+            match item.filename().to_str() {
+                Ok(name) => entries.push(FileEntry {
+                    path: format!("{dir}/{name}"),
+                    id: BlobId::from_gix(item.object_id()),
+                    origin: Origin::Commit(commit),
+                }),
+                Err(_) => skipped += 1,
+            }
+        }
+        entries.sort_by(|a, b| a.path.cmp(&b.path));
+        Ok(FileList { entries, skipped })
+    }
+
     /// Changes from tree `a` to tree `b` (`None` is the empty tree), plus the number of paths
     /// left out because they are not valid UTF-8.
     ///

@@ -11,7 +11,7 @@ use super::{BlobId, Error, FileEntry, FileList, Origin, PathFilter, ReaderHandle
 impl ReaderHandle {
     /// The working tree, if the repository has one that belongs to it (see
     /// [`GitReader::discover`](super::GitReader::discover)).
-    fn workdir(&self) -> Result<&Path, Error> {
+    pub(crate) fn workdir(&self) -> Result<&Path, Error> {
         if !self.worktree_ok {
             return Err(Error::NoWorktree);
         }
@@ -69,6 +69,15 @@ impl ReaderHandle {
 
     pub(crate) fn worktree_files(&self, filter: &PathFilter) -> Result<FileList, Error> {
         self.walk(Vec::new(), filter)
+    }
+
+    /// The working-tree files directly in `dir` (repository-relative, no trailing `/`), by the
+    /// same rules as a full listing, walking only `dir`.
+    pub(crate) fn worktree_files_in_dir(&self, dir: &str) -> Result<FileList, Error> {
+        let literal = BString::from(format!(":(top,literal){dir}"));
+        let mut list = self.walk(vec![literal], &PathFilter::all())?;
+        list.entries.retain(|e| directly_in(dir, &e.path));
+        Ok(list)
     }
 
     /// The entry for one working-tree path, by the same rules as a full listing, without
@@ -228,6 +237,13 @@ fn open_beneath(workdir: &Path, path: &str) -> std::io::Result<Option<std::fs::F
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
     }
+}
+
+/// Whether `path` is a file directly in `dir`, not deeper.
+pub(crate) fn directly_in(dir: &str, path: &str) -> bool {
+    path.strip_prefix(dir)
+        .and_then(|rest| rest.strip_prefix('/'))
+        .is_some_and(|name| !name.is_empty() && !name.contains('/'))
 }
 
 /// Rejects anything but a normalised relative path outside `.git` with no symlinked parent.

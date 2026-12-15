@@ -149,6 +149,8 @@ fn file_kind_detect_table() {
         ("services/articles/arch.json", None),
         (".arch/flows/.arch.json", None),
         (".arch/tickets/.json", None),
+        // A temporary file a ticket write leaves behind if it is interrupted.
+        (".arch/tickets/.XAP-34.json.tmp-123-0", None),
         ("README.md", None),
     ];
     for (path, expected) in cases {
@@ -283,4 +285,15 @@ fn null_is_not_a_default() {
         parsed.is_ok(),
         "an optional value with no default takes null"
     );
+}
+
+#[test]
+fn ticket_status_is_free_text() {
+    for status in ["wip", "in_progress", "Waiting on QA"] {
+        let t = ticket(&format!(
+            r#"{{ "id": "XAP-34", "kind": "ticket", "title": "t", "status": "{status}" }}"#
+        ))
+        .unwrap();
+        assert_eq!(t.status.as_deref(), Some(status));
+    }
 }

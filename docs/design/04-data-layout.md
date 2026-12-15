@@ -155,6 +155,45 @@ plan-vs-actual report, merge information.
 
 An epic record has `"kind": "epic"`, a title, an optional parent, and no `plan`.
 
+`status` is the tracker's delivery status copied as free text (`planned`, `in_progress`,
+`in_review`, `done` or anything else). ArchLens shows it and never interprets it: whether work is
+merged comes from git, and the tracker stays the source of truth for status. It will never become
+a fixed set, since that would narrow the field.
+
+The tracker link is `externalUrl` when the record has one, otherwise `tickets.urlTemplate` with
+`{key}` replaced by the record's `id`, worked out when the record is read and never written into
+it. Both come from committed files, so ArchLens never sets or hands out a link that is not
+`http` or `https`, or that holds spaces or control characters. A link already in a
+hand-written record is kept as it is.
+
+**Keys.** A key matches the whole of `tickets.keyPattern` when a record is created or its parent
+changes. The pattern uses the `regex-lite` syntax: no look-around or back-references, and `\d` is
+`[0-9]`. Whatever the pattern, a key that ArchLens writes is 1 to 128 ASCII letters, digits, `-`,
+`_` or `.`, starting with a letter or digit, not ending in `.` and not a Windows device name
+(`CON`, `NUL` and the like), so no pattern can turn a key into a path. In a branch name of at
+most 255 bytes, the key is the leftmost match with no letter or digit right before or after it;
+under the default pattern `feat/UTF-8-support` gives `UTF-8`. Reading and listing records never apply the pattern, so changing it later hides no
+history.
+
+**Writing records.** ArchLens writes a record:
+- with keys in alphabetical order at every level, two-space indents and a trailing newline, and
+  each plan list (`add`, `modify`, `remove`) sorted with duplicates removed, so diffs stay small;
+- atomically: a temporary file, flushed, renamed over the record, so a reader never sees half a
+  record. An interrupted write can leave `.arch/tickets/.<KEY>.json.tmp-<pid>-<n>` behind; it is
+  never read as a record and can be deleted;
+- inside the working tree only, refusing a symbolic link at `.arch`, `.arch/tickets` or the
+  record;
+- under a lock on `.arch/tickets` held from reading the record to replacing it, so the `ui` and
+  `mcp` processes never lose each other's changes. A writer waits up to 10 s for the lock. An
+  update changes only the parts it names: the plan's nodes, its flows, or single approval gates;
+- only when it is at most 1 MiB, and only on Unix: without a lock, a write elsewhere could
+  overwrite a record finalized meanwhile.
+
+A record written into an `.arch` that git ignores, or that is a nested repository, is written
+but not listed at `WORKTREE`, since the git reader does not see those files.
+
+Once `result` is not `null` the record is frozen and every further write is refused.
+
 ## Rules for every file
 
 - **Schema:** `arch-lens schema` writes `.arch/schema.json` from the same Rust types that read

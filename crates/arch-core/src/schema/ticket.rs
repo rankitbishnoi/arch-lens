@@ -6,11 +6,14 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::common::{Approval, is_default, unique_keys};
+use super::config::TicketSettings;
+use super::load::hides_text;
+use crate::tickets::TicketKey;
 
 /// A ticket or epic record.
 ///
-/// An epic holds no plan; the loader rejects an epic with one. The JSON Schema cannot say so and
-/// still lists `plan` for epics.
+/// An epic holds no plan; the loader and the ticket store reject an epic with one. The JSON
+/// Schema cannot say so and still lists `plan` for epics.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TicketRecord {
@@ -32,7 +35,9 @@ pub struct TicketRecord {
     /// Branch the work happens on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
-    /// Delivery status, such as `in_progress`. The set of values is not fixed yet.
+    /// The tracker's delivery status, copied as free text, such as `planned`, `in_progress`,
+    /// `in_review` or `done`. ArchLens shows it and never interprets it: whether work is merged
+    /// comes from git, and the tracker stays the source of truth for status.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<String>,
     /// Nodes and flows the ticket will add, modify and remove. Tickets only.
@@ -42,6 +47,50 @@ pub struct TicketRecord {
     /// written, as `null` until then.
     #[serde(default)]
     pub result: Option<serde_json::Map<String, serde_json::Value>>,
+}
+
+/// A rule a ticket record breaks that its JSON shape cannot express.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RecordRule {
+    /// The field at fault.
+    pub(crate) field: &'static str,
+    /// What is wrong.
+    pub(crate) message: &'static str,
+}
+
+impl TicketRecord {
+    /// Checks the rules the schema cannot state: an epic holds no plan. Readers and writers both
+    /// run it.
+    pub(crate) fn validate(&self) -> Result<(), RecordRule> {
+        if self.kind == TicketKind::Epic && self.plan.is_some() {
+            return Err(RecordRule {
+                field: "plan",
+                message: "an epic record holds no plan; its children do",
+            });
+        }
+        Ok(())
+    }
+
+    /// The link to this ticket in the tracker: `externalUrl` when the record has one, otherwise
+    /// `tickets.urlTemplate` filled in with the record's `id` (see
+    /// [`TicketSettings::url_for`]). `None` when neither gives one, or when the link is not an
+    /// `http` or `https` link free of whitespace and control characters: both come from files
+    /// anyone can commit.
+    pub fn tracker_url(&self, settings: &TicketSettings) -> Option<String> {
+        let url = match &self.external_url {
+            Some(url) => url.clone(),
+            None => settings.url_for(&TicketKey::from_file_name_rule(&self.id).ok()?)?,
+        };
+        is_web_link(&url).then_some(url)
+    }
+}
+
+/// Whether `url` is an `http` or `https` link with no whitespace, control characters or
+/// characters that hide or reorder text: the only links ArchLens writes or hands out.
+pub(crate) fn is_web_link(url: &str) -> bool {
+    let lower = url.get(..8).unwrap_or(url).to_ascii_lowercase();
+    (lower.starts_with("http://") || lower.starts_with("https://"))
+        && !url.chars().any(|c| c.is_whitespace() || hides_text(c))
 }
 
 /// Ticket or epic.

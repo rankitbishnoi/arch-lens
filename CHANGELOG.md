@@ -26,6 +26,17 @@ All notable changes to ArchLens are recorded here. The format follows
   A file a pack cannot handle, or whose content cannot be read, is flagged and the run goes on;
   in `WORKTREE`, a file that cannot be read while listing still stops the run. Each result records
   the pack and the pack version that produced it.
+- `arch-core` creates and updates ticket records in `.arch/tickets/`. Each write is atomic,
+  stays inside the repository without following symbolic links, and comes out with sorted keys
+  and sorted plan lists, so diffs stay small. An update changes only what it names, such as the
+  plan's nodes or one approval, and a lock keeps two ArchLens processes from losing each other's
+  changes. Keys are checked against `tickets.keyPattern` and can be found in branch names. A
+  finalized record (one with a `result`) refuses every further write. A record's tracker link
+  falls back to `tickets.urlTemplate`. ArchLens never sets or hands out a link that is not
+  `http` or `https`, and keeps one already in a hand-written record. The ticket records at any branch, commit or `WORKTREE` can
+  be listed, with each broken record reported beside the others; in `WORKTREE` a file that
+  cannot be read still stops the listing. A ticket's `status` is
+  documented as free text copied from the tracker.
 - `arch-lens ui` serves the web UI built into the binary on 127.0.0.1, on a free port, and prints
   its URL. The UI is a placeholder page for now.
 - For contributors: CI checks every pull request on Linux and macOS (format, lint, build, tests,

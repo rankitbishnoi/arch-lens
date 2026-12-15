@@ -21,9 +21,11 @@ pub use config::{
     TicketSettings,
 };
 pub use flow::{Flow, FlowFile, FlowType, Step};
+pub(crate) use load::shown;
 pub use load::{FileKind, MeaningFile, Position, SchemaError, parse_file};
 pub use module::ModuleFile;
 pub use system::{Container, Infra, Relation, SystemEdge, SystemEntry, SystemFile};
+pub(crate) use ticket::is_web_link;
 pub use ticket::{ChangeSet, Plan, TicketKind, TicketRecord};
 
 /// Only for the generated schema: any one of the six file kinds.

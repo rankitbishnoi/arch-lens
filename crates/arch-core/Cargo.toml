@@ -9,6 +9,8 @@ publish.workspace = true
 
 [dependencies]
 gix.workspace = true
+# tickets.keyPattern: small, no dependencies, no backtracking.
+regex-lite.workspace = true
 rusqlite.workspace = true
 schemars.workspace = true
 serde.workspace = true

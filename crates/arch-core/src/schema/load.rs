@@ -17,7 +17,7 @@ use super::config::ConfigFile;
 use super::flow::FlowFile;
 use super::module::ModuleFile;
 use super::system::SystemFile;
-use super::ticket::{TicketKind, TicketRecord};
+use super::ticket::TicketRecord;
 
 /// The six kinds of committed meaning-layer file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -123,13 +123,13 @@ fn parse_kind(kind: FileKind, file: &Path, text: &str) -> Result<MeaningFile, Sc
         FileKind::Flow => MeaningFile::Flow(parse(file, text)?),
         FileKind::Ticket => {
             let record: TicketRecord = parse(file, text)?;
-            if record.kind == TicketKind::Epic && record.plan.is_some() {
+            if let Err(rule) = record.validate() {
                 return Err(SchemaError {
                     file: file.to_path_buf(),
-                    location: "/plan".to_owned(),
-                    field: Some("plan".to_owned()),
+                    location: format!("/{}", rule.field),
+                    field: Some(rule.field.to_owned()),
                     position: None,
-                    message: "an epic record holds no plan; its children do".to_owned(),
+                    message: rule.message.to_owned(),
                 });
             }
             MeaningFile::Ticket(record)
@@ -442,14 +442,14 @@ const SHOWN_CHARS: usize = 300;
 
 /// Characters that can hide or reorder text on screen: control characters, bidirectional
 /// overrides and isolates, zero-width characters, and line and paragraph separators.
-fn hides_text(c: char) -> bool {
+pub(crate) fn hides_text(c: char) -> bool {
     c.is_control()
-        || matches!(c, '\u{200B}'..='\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
+        || matches!(c, '\u{00AD}' | '\u{061C}' | '\u{200B}'..='\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
 }
 
 /// `text` made safe for a terminal or a log: characters that hide text escaped, at most
 /// [`SHOWN_CHARS`] characters kept.
-fn shown(text: &str) -> String {
+pub(crate) fn shown(text: &str) -> String {
     let chars: Vec<char> = text.chars().collect();
     let half = SHOWN_CHARS / 2;
     let kept: Vec<&[char]> = if chars.len() > SHOWN_CHARS {
