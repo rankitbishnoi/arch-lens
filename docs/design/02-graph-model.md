@@ -44,20 +44,27 @@ constructor. Fields are not nodes in v0.1 (decided, decision log 17).
 - Java constructor: `java:com.acme.articles.ArticleService#<init>(ArticleRepo)`
 - Member class: `java:com.acme.articles.ArticleService$Cache`
 - Local class (declared in a method body): `java:com.acme.articles.ArticleService$1Local`, in
-  javac's binary-name style `Outer$<k>Name`
+  javac's binary-name style `Outer$<k>Name`. The numbers are positional, as in javac: adding an
+  earlier local class of the same name, even inside a lambda where it is not a node, renumbers
+  the later ones.
+- Annotation element: `java:com.acme.articles.Audited#value()`
+- A class in the default package: `java:Name`, its javac binary name
 - Agent-written nodes (containers, infra, external systems) use their own namespace, e.g.
   `sys:articles-api`, `infra:redis.cache`, `ext:stripe`.
 
-**Parameter types (decision log 16, rule D).** Qualified through single-type imports; same-package,
-`java.lang` and wildcard-imported types stay simple names; generic arguments erased; method type
-variables erased to their first bound (`Object` if none); varargs and brackets after the name
-written as `[]`. For example
+**Parameter types (decision log 16, rule D).** Qualified through single-type imports, except an
+import from `java.lang` or the file's own package and any static import; same-package, `java.lang`
+and wildcard-imported types stay simple names; a type declared in the file shadows an import and a
+type variable of the same simple name and keeps its in-file name; generic arguments erased; every
+type variable in scope, class or method, erased to its first bound (`Object` if none); varargs and
+brackets after the name written as `[]`. A definition whose name is not valid UTF-8 is skipped
+and reported, not given a lossy ID. For example
 `java:com.acme.articles.repository.ArticleRepository#save(com.acme.articles.model.Article)` and `java:com.acme.articles.Application#main(String[])`.
 
 **Not nodes in v0.1 (decision log 17):** fields, implicit constructors, a record's generated
-accessors and canonical constructor, enum constants (with or without a body), lambdas, anonymous
-classes, and anything declared inside a lambda or an anonymous class body, a local class there
-included.
+accessors and canonical constructor (a declared compact constructor is a node), enum constants
+(with or without a body), lambdas, anonymous classes, and anything declared inside a lambda, an
+anonymous class body or an enum constant body, a local class there included.
 
 Rust and TypeScript schemes are defined with their language packs.
 
