@@ -1,12 +1,15 @@
 # Hand-written golden node list for the Spring sample at the base commit (`main`).
 # One node per line: <id> TAB <path>, sorted by id (byte order), no duplicates.
 # IDs follow the Java ID rule: parameter types qualified through single-type imports (same-package
-# and java.lang types stay simple names), generics erased, method type variables erased to their
-# first bound (Object if none), varargs and brackets after the name written as [].
-# Nodes: every class, interface, enum and record (member classes as Outer$Inner), and every
-# declared method and constructor, test sources included.
+# and java.lang types stay simple names), a name declared in the file staying as written, generics
+# erased, type variables erased to their first bound (Object if none), varargs and brackets after
+# the name written as [].
+# Nodes: every class, interface, enum, record and annotation type (member classes as Outer$Inner,
+# local classes as Outer$<k>Name), every declared method and constructor, and every element of an
+# annotation type, test sources included.
 # Not nodes: implicit constructors, a record's generated accessors and canonical constructor,
-# enum constants, lambdas, anonymous classes and everything declared inside them.
+# enum constants, lambdas, anonymous classes, and everything declared inside a lambda, an
+# anonymous class or an enum constant body.
 java:com.acme.articles.Application	src/main/java/com/acme/articles/Application.java
 java:com.acme.articles.Application#main(String[])	src/main/java/com/acme/articles/Application.java
 java:com.acme.articles.model.Article	src/main/java/com/acme/articles/model/Article.java
@@ -24,9 +27,15 @@ java:com.acme.articles.repository.CachingArticleRepository#findAll()	src/main/ja
 java:com.acme.articles.repository.CachingArticleRepository#findById(long)	src/main/java/com/acme/articles/repository/CachingArticleRepository.java
 java:com.acme.articles.repository.CachingArticleRepository#findBySlug(String)	src/main/java/com/acme/articles/repository/CachingArticleRepository.java
 java:com.acme.articles.repository.CachingArticleRepository#save(com.acme.articles.model.Article)	src/main/java/com/acme/articles/repository/CachingArticleRepository.java
+java:com.acme.articles.repository.CachingArticleRepository$1Lookup	src/main/java/com/acme/articles/repository/CachingArticleRepository.java
+java:com.acme.articles.repository.CachingArticleRepository$1Lookup#matches(com.acme.articles.model.Article)	src/main/java/com/acme/articles/repository/CachingArticleRepository.java
+java:com.acme.articles.repository.CachingArticleRepository$2Lookup	src/main/java/com/acme/articles/repository/CachingArticleRepository.java
+java:com.acme.articles.repository.CachingArticleRepository$2Lookup#matches(String)	src/main/java/com/acme/articles/repository/CachingArticleRepository.java
 java:com.acme.articles.repository.CachingArticleRepository$Entry	src/main/java/com/acme/articles/repository/CachingArticleRepository.java
 java:com.acme.articles.repository.CachingArticleRepository$Entry#<init>(com.acme.articles.model.Article)	src/main/java/com/acme/articles/repository/CachingArticleRepository.java
 java:com.acme.articles.repository.CachingArticleRepository$Entry#isFresh(long)	src/main/java/com/acme/articles/repository/CachingArticleRepository.java
+java:com.acme.articles.repository.CachingArticleRepository$Entry$1Age	src/main/java/com/acme/articles/repository/CachingArticleRepository.java
+java:com.acme.articles.repository.CachingArticleRepository$Entry$1Age#of(long)	src/main/java/com/acme/articles/repository/CachingArticleRepository.java
 java:com.acme.articles.repository.InMemoryArticleRepository	src/main/java/com/acme/articles/repository/InMemoryArticleRepository.java
 java:com.acme.articles.repository.InMemoryArticleRepository#findAll()	src/main/java/com/acme/articles/repository/InMemoryArticleRepository.java
 java:com.acme.articles.repository.InMemoryArticleRepository#findById(long)	src/main/java/com/acme/articles/repository/InMemoryArticleRepository.java

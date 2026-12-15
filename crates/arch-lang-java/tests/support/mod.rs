@@ -9,6 +9,7 @@
     reason = "each test binary uses a different part of the support code"
 )]
 
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -106,22 +107,7 @@ pub fn source(version: Version, path: &str) -> Option<String> {
 /// Every `.java` file of the project, relative to its root, sorted. The overlay never adds or
 /// deletes files, so both versions have the same list.
 pub fn java_files() -> Vec<String> {
-    fn walk(root: &Path, dir: &Path, out: &mut Vec<String>) {
-        for entry in std::fs::read_dir(dir).expect("read a fixture directory") {
-            let path = entry.expect("a directory entry").path();
-            if path.is_dir() {
-                walk(root, &path, out);
-            } else if path.extension().is_some_and(|e| e == "java") {
-                let rel = path.strip_prefix(root).expect("under the root");
-                out.push(rel.to_str().expect("a UTF-8 path").replace('\\', "/"));
-            }
-        }
-    }
-    let root = sample().join("base");
-    let mut out = Vec::new();
-    walk(&root, &root, &mut out);
-    out.sort();
-    out
+    java_files_under(&sample().join("base"))
 }
 
 /// One line of a golden node list.
@@ -178,4 +164,106 @@ pub fn parse_golden(text: &str) -> Result<Vec<Node>, String> {
 /// The parsed golden list `golden/<name>`; panics if it is malformed.
 pub fn golden(name: &str) -> Vec<Node> {
     parse_golden(&golden_text(name)).unwrap_or_else(|e| panic!("golden/{name}: {e}"))
+}
+
+/// The `java-edges` fixture directory: small javac-valid files for the ID rule's edge cases.
+pub fn edges() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/java-edges")
+}
+
+/// Every `.java` file under `dir`, relative to it with `/` separators, sorted.
+pub fn java_files_under(dir: &Path) -> Vec<String> {
+    fn walk(root: &Path, dir: &Path, out: &mut Vec<String>) {
+        for entry in std::fs::read_dir(dir).expect("read a fixture directory") {
+            let path = entry.expect("a directory entry").path();
+            if path.is_dir() {
+                walk(root, &path, out);
+            } else if path.extension().is_some_and(|e| e == "java") {
+                let rel = path.strip_prefix(root).expect("under the root");
+                out.push(rel.to_str().expect("a UTF-8 path").replace('\\', "/"));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(dir, dir, &mut out);
+    out.sort();
+    out
+}
+
+/// Runs the Java pack on `source` with core's checks applied, as a run would.
+pub fn extract(source: &[u8]) -> arch_core::extract::FileExtraction {
+    let mut registry = arch_core::extract::PackRegistry::new();
+    registry
+        .register(Box::new(arch_lang_java::JavaPack::new()))
+        .expect("register the Java pack");
+    let (_, result) = registry
+        .extract("Test.java", source)
+        .expect("the Java pack claims .java");
+    result.expect("the pack returns an extraction")
+}
+
+/// The ids the Java pack extracts from `source`, in canonical order.
+pub fn ids(source: &str) -> Vec<String> {
+    extract(source.as_bytes())
+        .definitions
+        .into_iter()
+        .map(|d| d.id)
+        .collect()
+}
+
+/// The ids extracted from `source` that start with `prefix`, with the prefix removed.
+pub fn ids_under(source: &str, prefix: &str) -> Vec<String> {
+    ids(source)
+        .into_iter()
+        .filter_map(|id| id.strip_prefix(prefix).map(str::to_owned))
+        .collect()
+}
+
+/// The binary names of the class files under `dir` (`p/Outer$1Local.class` gives
+/// `p.Outer$1Local`).
+pub fn class_names(dir: &Path) -> std::collections::BTreeSet<String> {
+    fn walk(root: &Path, dir: &Path, out: &mut std::collections::BTreeSet<String>) {
+        for entry in std::fs::read_dir(dir).expect("read a class directory") {
+            let path = entry.expect("a directory entry").path();
+            if path.is_dir() {
+                walk(root, &path, out);
+            } else if path.extension().is_some_and(|e| e == "class") {
+                let rel = path.strip_prefix(root).expect("under the root");
+                let rel = rel.to_str().expect("a UTF-8 path").replace('\\', "/");
+                let name = rel.strip_suffix(".class").expect("a class file");
+                out.insert(name.replace('/', "."));
+            }
+        }
+    }
+    let mut out = std::collections::BTreeSet::new();
+    walk(dir, dir, &mut out);
+    out
+}
+
+/// Whether a binary name has an all-digit segment: an anonymous class, or something inside one.
+pub fn is_anonymous(binary: &str) -> bool {
+    binary
+        .split('$')
+        .skip(1)
+        .any(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Whether `javac` can run; panics instead of skipping when `ARCH_LENS_REQUIRE_JAVAC` is set.
+pub fn javac_available() -> bool {
+    let found = Command::new("javac")
+        .arg("-version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    let required =
+        std::env::var("ARCH_LENS_REQUIRE_JAVAC").is_ok_and(|v| !v.is_empty() && v != "0");
+    if !found {
+        assert!(
+            !required,
+            "javac not found and ARCH_LENS_REQUIRE_JAVAC is set"
+        );
+        // Straight to stderr: the test harness captures `eprintln!` from passing tests, which
+        // would hide the skip.
+        let _ = writeln!(std::io::stderr(), "skipped: javac not found");
+    }
+    found
 }
