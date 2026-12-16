@@ -34,7 +34,7 @@ use std::time::Duration;
 
 use serde::Serialize;
 
-/// The largest meaning file read or written, in bytes.
+/// The largest meaning file read, parsed or written, in bytes.
 pub(crate) const MAX_FILE_BYTES: u64 = 1 << 20;
 
 /// How long [`Dir::lock`] waits for another writer before giving up.

@@ -96,6 +96,36 @@ pub fn commit_all(dir: &Path, message: &str) -> String {
     git(dir, &["rev-parse", "HEAD"])
 }
 
+/// The id of the tree `git mktree` makes of `lines`.
+pub fn mktree(dir: &Path, lines: &str) -> String {
+    use std::io::Write as _;
+    use std::process::Stdio;
+
+    let mut child = git_command(dir)
+        .arg("mktree")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("run git mktree");
+    let mut stdin = child.stdin.take().expect("a pipe");
+    stdin.write_all(lines.as_bytes()).expect("write the tree");
+    drop(stdin);
+    let out = child.wait_with_output().expect("wait for git mktree");
+    assert!(out.status.success(), "git mktree failed");
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+/// A tree of ten directories that are all the same tree, `levels` deep, with `bottom` as the
+/// last: a few objects that describe `10^levels` directories.
+pub fn tree_bomb(dir: &Path, bottom: &str, levels: usize) -> String {
+    (0..levels).fold(bottom.to_owned(), |tree, _| {
+        let lines: String = (0..10)
+            .map(|i| format!("040000 tree {tree}\t{i}\n"))
+            .collect();
+        mktree(dir, &lines)
+    })
+}
+
 /// A symbolic link at `link` (under `dir`) pointing at `target`.
 #[cfg(unix)]
 pub fn symlink(dir: &Path, target: &str, link: &str) {

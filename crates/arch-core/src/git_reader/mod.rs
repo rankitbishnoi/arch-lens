@@ -31,6 +31,39 @@
 //! reopened by its path, resolved once at open. Not covered: a hard link inside the working tree to a file elsewhere is read like any
 //! file, and gix's own walk reads `.gitignore` files with a blocking open.
 //!
+//! # Limits
+//!
+//! A repository can hold files and directories of any size, and a very small one can describe a
+//! listing with a billion entries. So the reader has ceilings, [`ReadLimits`], set when the
+//! repository is opened, and refuses with [`Error::TooLarge`] before it loads what is over one:
+//!
+//! - **A file** (4 MiB): its size is looked up first, in the object's header or on the open file.
+//!   A listing of `WORKTREE` still includes a file over the ceiling, with its id; only reading it
+//!   is refused.
+//! - **A listing** (64 MiB for a whole source, 4 MiB for one directory): for each entry, its path
+//!   (or its name, for one directory) plus 28 bytes. The count stops the walk. At a ref,
+//!   directories, links and submodules count too, and a directory's own size is looked up before
+//!   it is loaded; in `WORKTREE` only files count. The changes between two commits have the same
+//!   ceiling, and only what differs counts.
+//! - **A tracked `.gitignore`** (1 MiB, fixed) when `WORKTREE` is walked: gix keeps about 47 times
+//!   its size in memory.
+//!
+//! Behind them, no single allocation gix makes for an object or the index may pass 64 MiB, or
+//! more if a ceiling is raised far enough to need it. That catches a small file stored as a delta
+//! on a huge one, which fails with [`Error::Object`]. So does the index of a very large working
+//! tree (560,000 files still open), unless `listing_bytes` is raised. `GIT_ALLOC_LIMIT` in the environment overrides it.
+//!
+//! These are limits on one file, listing or allocation, not on the whole process. Without a
+//! ceiling of their own:
+//!
+//! - the number of refs, and a ref or revision that leads to a large object other than a commit:
+//!   it is loaded under the allocation limit only, and the handle keeps the memory;
+//! - the time [`ReaderHandle::changed_files`] takes on directories that differ: both versions are
+//!   loaded for every path they appear at, and only the path is counted;
+//! - the work of one line diff;
+//! - several large `.gitignore` files on one path, and untracked ones;
+//! - the names gix's own walk of the working tree has queued before they are counted.
+//!
 //! # Line ranges
 //!
 //! See [`Hunk`]: 0-based, half-open line ranges on both sides, from git's Myers diff with the
@@ -40,19 +73,25 @@ mod diff;
 mod error;
 mod filter;
 mod ids;
+mod limits;
 mod refs;
 mod tree;
 mod worktree;
 
+use std::io::Read as _;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
-pub use error::{Cause, Error};
+pub use error::{Cause, Error, Oversized};
 pub use filter::PathFilter;
 pub use ids::{BlobId, CommitId};
+pub use limits::ReadLimits;
 
 /// Object cache per handle, as the tech-stack page sets it.
 const OBJECT_CACHE_BYTES: usize = 512 * 1024;
+
+/// The most read of a `.git` file that names the git directory.
+const DOT_GIT_FILE_BYTES: u64 = 64 << 10;
 
 /// What to read: a ref or revision, a resolved commit, or the working tree.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -221,6 +260,7 @@ pub struct GitReader {
     path: PathBuf,
     /// The canonical working tree, when it belongs to the repository (see `discover`).
     worktree: Option<PathBuf>,
+    limits: ReadLimits,
 }
 
 impl std::fmt::Debug for GitReader {
@@ -241,19 +281,43 @@ impl GitReader {
     /// directory outside the project) makes `WORKTREE` calls return [`Error::NoWorktree`]. The
     /// working tree's path is resolved once, at open, so a symbolic link on the way to it that
     /// changes later does not move where reads land.
+    ///
+    /// Reads are held to the default [`ReadLimits`].
     pub fn discover(path: impl AsRef<Path>) -> Result<Self, Error> {
+        Self::discover_with(path, ReadLimits::default())
+    }
+
+    /// As [`GitReader::discover`], with other size limits.
+    ///
+    /// The limits also set how much gix may allocate for one object or the index, and that
+    /// overrides `gitoxide.objects.allocLimit` in the repository's and the user's git
+    /// configuration. `GIT_ALLOC_LIMIT` in the environment still wins over it.
+    pub fn discover_with(path: impl AsRef<Path>, limits: ReadLimits) -> Result<Self, Error> {
         let path = path.as_ref();
-        open_with(path, gix::ThreadSafeRepository::discover(path))
+        let opened = gix::ThreadSafeRepository::discover_opts(
+            path,
+            Default::default(),
+            |options, _trust| options.config_overrides([limits.config_override()]),
+        );
+        open_with(path, opened, limits)
     }
 
     /// Opens the repository at exactly `path` (a working tree or a `.git` directory), reading
     /// only the repository's own configuration: no global or system config, no environment.
-    /// For reproducible results, such as in tests.
+    /// For reproducible results, such as in tests. Reads are held to the default
+    /// [`ReadLimits`].
     pub fn open_isolated(path: impl AsRef<Path>) -> Result<Self, Error> {
+        Self::open_isolated_with(path, ReadLimits::default())
+    }
+
+    /// As [`GitReader::open_isolated`], with other size limits.
+    pub fn open_isolated_with(path: impl AsRef<Path>, limits: ReadLimits) -> Result<Self, Error> {
         let path = path.as_ref();
+        let options = gix::open::Options::isolated().config_overrides([limits.config_override()]);
         open_with(
             path,
-            gix::ThreadSafeRepository::open_opts(path, gix::open::Options::isolated()),
+            gix::ThreadSafeRepository::open_opts(path, options),
+            limits,
         )
     }
 
@@ -270,6 +334,7 @@ impl GitReader {
             repo,
             path: self.path.clone(),
             worktree_ok,
+            limits: self.limits,
         }
     }
 }
@@ -277,6 +342,7 @@ impl GitReader {
 fn open_with<E>(
     path: &Path,
     opened: Result<gix::ThreadSafeRepository, E>,
+    limits: ReadLimits,
 ) -> Result<GitReader, Error>
 where
     E: std::error::Error + Send + Sync + 'static,
@@ -291,6 +357,7 @@ where
                 repo,
                 path,
                 worktree,
+                limits,
             })
         }
         Err(e) => {
@@ -334,7 +401,12 @@ fn worktree_belongs_to(repo: &gix::ThreadSafeRepository) -> Option<PathBuf> {
     let target = if meta.is_dir() {
         dot_git
     } else if meta.is_file() {
-        let text = std::fs::read_to_string(&dot_git).ok()?;
+        // gix refuses the same file over this size; the start of one leads nowhere.
+        let mut text = String::new();
+        let file = std::fs::File::open(&dot_git).ok()?;
+        file.take(DOT_GIT_FILE_BYTES)
+            .read_to_string(&mut text)
+            .ok()?;
         workdir.join(text.trim().strip_prefix("gitdir:")?.trim())
     } else {
         return None;
@@ -347,6 +419,7 @@ pub struct ReaderHandle {
     repo: gix::Repository,
     path: PathBuf,
     worktree_ok: bool,
+    limits: ReadLimits,
 }
 
 impl std::fmt::Debug for ReaderHandle {
@@ -364,6 +437,10 @@ impl ReaderHandle {
     }
 
     /// Lists the files of `source` that pass `filter`, without their content.
+    ///
+    /// Fails with [`Error::TooLarge`] when the whole source, not only what passes `filter`, is
+    /// over [`ReadLimits::listing_bytes`], or for `WORKTREE` when a tracked `.gitignore` is over
+    /// 1 MiB.
     pub fn files(&self, source: &Source, filter: &PathFilter) -> Result<FileList, Error> {
         match source {
             Source::Worktree => self.worktree_files(filter),
@@ -390,11 +467,28 @@ impl ReaderHandle {
     /// actually read with the bytes. For a `WORKTREE` entry whose content or type changed since
     /// it was listed, returns [`Error::ChangedSinceListed`] instead, so content is never paired
     /// with the wrong id.
+    ///
+    /// A file over [`ReadLimits::file_bytes`] gives [`Error::TooLarge`] without being read, also
+    /// when it changed in `WORKTREE` since it was listed.
     pub fn read(&self, entry: &FileEntry) -> Result<(BlobId, Vec<u8>), Error> {
+        self.read_at_most(entry, u64::MAX)
+    }
+
+    /// As [`ReaderHandle::read`], with a ceiling of `max` bytes if that is lower than the
+    /// handle's own.
+    pub(crate) fn read_at_most(
+        &self,
+        entry: &FileEntry,
+        max: u64,
+    ) -> Result<(BlobId, Vec<u8>), Error> {
+        let max = max.min(self.limits.file_bytes);
         match entry.origin {
-            Origin::Commit(_) => Ok((entry.id, self.blob(entry.id)?)),
+            Origin::Commit(_) => {
+                self.check_object_size(entry.id.to_gix(), Oversized::File, &entry.path, max)?;
+                Ok((entry.id, self.blob(entry.id)?))
+            }
             Origin::Worktree => {
-                let (id, bytes) = self.read_worktree_file(&entry.path)?;
+                let (id, bytes) = self.read_worktree_file(&entry.path, max)?;
                 if id != entry.id {
                     return Err(Error::ChangedSinceListed {
                         path: entry.path.clone(),
@@ -405,7 +499,8 @@ impl ReaderHandle {
         }
     }
 
-    /// Lists `source` and yields each entry with its content, one file at a time.
+    /// Lists `source` and yields each entry with its content, one file at a time. A file over its
+    /// ceiling yields [`Error::TooLarge`] in its place.
     pub fn read_all<'a>(
         &'a self,
         source: &Source,
@@ -418,7 +513,35 @@ impl ReaderHandle {
             .map(move |entry| self.read(&entry).map(|(_, bytes)| (entry, bytes))))
     }
 
-    pub(crate) fn blob(&self, id: BlobId) -> Result<Vec<u8>, Error> {
+    /// Refuses the object `id`, which is `what` at `path`, if it is over `limit` bytes.
+    fn check_object_size(
+        &self,
+        id: gix::ObjectId,
+        what: Oversized,
+        path: &str,
+        limit: u64,
+    ) -> Result<(), Error> {
+        match self.object_size(id)? {
+            Some(size) if size > limit => Err(Error::TooLarge {
+                what,
+                path: path.to_owned(),
+                size,
+                limit,
+            }),
+            _ => Ok(()),
+        }
+    }
+
+    /// The size of an object's content, from its header: the content is neither read nor built
+    /// from its delta bases. A header cannot understate it, because gix fails a read that comes
+    /// out at another length. `None` when the object is missing, which reading it reports better.
+    fn object_size(&self, id: gix::ObjectId) -> Result<Option<u64>, Error> {
+        let header = self.repo.try_find_header(id).map_err(Error::object)?;
+        Ok(header.map(|h| h.size()))
+    }
+
+    /// The content of a blob, whatever its size: check that first.
+    fn blob(&self, id: BlobId) -> Result<Vec<u8>, Error> {
         let mut blob = self.repo.find_blob(id.to_gix()).map_err(Error::object)?;
         Ok(std::mem::take(&mut blob.data))
     }

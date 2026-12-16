@@ -11,6 +11,12 @@
   and submodules are left out. Content is the raw bytes on disk with no git filters, and a file's
   blob hash is computed from them, so an unchanged file keeps the hash it has at the ref and is
   not parsed again. A file deleted from disk counts as deleted. Decided 2026-12-11.
+- A file over **4 MiB** is not loaded (decision log 27): it is flagged with its size, and the run
+  goes on. Listing `WORKTREE` still hashes it, in pieces. Of about 174,000 `.java` files in 13 public repositories (four of the lists were cut
+  short), one is larger: a generated 12.6 MB file in Apache Hive. Parsing sets this number, not
+  reading. The Java pack's process grew by about 24 times the file size on valid files of 2.75 and
+  5.5 MB, so one 4 MiB file should take about 96 MiB while it is parsed, and each one parsed at
+  the same time as much again. An `.arch` file may be up to 1 MiB.
 - Each parsed file's result is stored in the **on-disk index** keyed by blob content hash, so an
   unchanged file is never parsed twice, across refs and runs. The index also holds the symbol
   table used to resolve call edges, and a full-text table for search.

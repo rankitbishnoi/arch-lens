@@ -19,7 +19,7 @@ use arch_core::extract::{
     ImportKind, LanguagePack, PackError, PackRegistry, PackStamp, Problem, RegistryError, TypeRef,
     Visibility, conformance, extract_entry, plan_source, run_in_memory,
 };
-use arch_core::git_reader::{GitReader, Origin, PathFilter, ReaderHandle, Source};
+use arch_core::git_reader::{GitReader, Origin, PathFilter, ReadLimits, ReaderHandle, Source};
 use support::{commit_all, git, init, write};
 
 // ---------------------------------------------------------------- the toy pack
@@ -1069,6 +1069,35 @@ fn a_missing_blob_is_flagged_and_the_run_goes_on() {
         run.definitions()
             .any(|(p, d)| p == "src/b.toy" && d.id == "t:B")
     );
+}
+
+#[test]
+fn a_file_over_the_ceiling_is_flagged_and_the_run_goes_on() {
+    let dir = mixed_repo("extract-too-large");
+    write(&dir, "src/a.toy", "x".repeat(1001));
+    commit_all(&dir, "a large file");
+    let limits = ReadLimits::default().with_file_bytes(1000);
+    let handle = GitReader::open_isolated_with(&dir, limits)
+        .unwrap()
+        .handle();
+
+    for source in [main_ref(), Source::Worktree] {
+        let run = run_in_memory(&handle, &source, &PathFilter::all(), &registry()).unwrap();
+        let a = run.files.iter().find(|f| f.path == "src/a.toy").unwrap();
+        let FileOutcome::Unreadable(failure) = &a.outcome else {
+            panic!("expected unreadable, got {:?}", a.outcome);
+        };
+        assert_eq!(
+            failure.message,
+            "\"src/a.toy\" is 1001 bytes, over the limit of 1000 bytes for one file"
+        );
+        assert_eq!(run.counts().unreadable, 1);
+        // src/b.toy, after it in path order, was still extracted.
+        assert!(
+            run.definitions()
+                .any(|(p, d)| p == "src/b.toy" && d.id == "t:B")
+        );
+    }
 }
 
 #[test]

@@ -157,7 +157,9 @@ impl InMemoryRun {
 /// the rest. Nothing is extracted, and at a ref no blob is read.
 ///
 /// For [`Source::Worktree`] the reader hashes every file while listing, and one file it cannot
-/// read fails the listing (see the [git reader](crate::git_reader)).
+/// read fails the listing (see the [git reader](crate::git_reader)). For any source, a listing
+/// over its ceiling fails rather than leaving files out, which would look like deleted files. A
+/// single file over its ceiling is listed, and flagged when [`extract_entry`] reads it.
 pub fn plan_source(
     handle: &ReaderHandle,
     source: &Source,

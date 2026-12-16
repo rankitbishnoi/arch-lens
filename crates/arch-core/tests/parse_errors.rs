@@ -456,3 +456,27 @@ fn result_must_be_an_object() {
     );
     assert_eq!(error.location, "/result");
 }
+
+/// The limit is on the text, so it holds before any of it is parsed, for every kind of file.
+#[test]
+fn text_over_the_ceiling_is_refused_before_parsing() {
+    const MAX: usize = 1 << 20;
+    // Not JSON: parsing it would report a syntax error.
+    let broken = format!("{{{}", " ".repeat(MAX));
+    for (kind, file) in [
+        (FileKind::Config, ".arch/config.json"),
+        (FileKind::Module, "src/.arch.json"),
+        (FileKind::Ticket, ".arch/tickets/XAP-1.json"),
+    ] {
+        let error = reject(kind, file, &broken);
+        assert_eq!(error.file, Path::new(file));
+        assert_eq!(error.position, None);
+        assert_eq!(
+            error.message,
+            "1048577 bytes, over the limit of 1048576 bytes for one `.arch` file"
+        );
+    }
+    // At the limit it is parsed.
+    let error = reject(FileKind::Config, ".arch/config.json", &broken[..MAX]);
+    assert!(error.position.is_some(), "{error:?}");
+}

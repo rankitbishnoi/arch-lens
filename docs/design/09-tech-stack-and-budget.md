@@ -566,12 +566,38 @@ the prefix-index gain and size.
 |---|---|
 | Idle CPU | **0%**: hard requirement. Work happens only on file events or requests |
 | Target repo size | **50k+ source files** (owner decision). Benchmarked on a ~2.4k-file private Java service and ~10k and 20k–40k-file public Java repos |
-| RAM (`ui`, `mcp`) | Tens of MB at any repo size: the graph lives in the index, memory holds only the current view. Measured and reported |
+| RAM (`ui`, `mcp`) | Tens of MB at any repo size: the graph lives in the index, memory holds only the current view. Listing a source, and parsing a large file, pass that for a moment: see "What reading costs" below. Measured and reported |
 | First open of a repo | Parse every file in parallel, once (rough guess: seconds for ~2k files, 1–3 minutes for 50k), with progress shown |
 | Disk | Index size grows with the repo (rough guess: hundreds of MB at 50k files), plus up to 256 MB of WAL while indexing; reported, and cleanable with a command |
 | Re-open / switch ref | Only changed blobs parsed |
 | Binary | Spec size + ~0.5–3 MB per grammar + ~1.8 MiB for SQLite (measured, see "Index store") + ~2.4 MiB for the git reader (measured with the main reader operations called, release profile) |
 | Browser tab | ~45–75 MB while open, 0% CPU when hidden (spec) |
+
+### What reading costs (measured 2026-12-16)
+
+The git reader refuses a file over 4 MiB, the listing of one directory over 4 MiB and a whole
+listing over 64 MiB (decision log 27). A listing counts each entry's path plus 28 bytes, which is
+what a git tree stores beside a name. Peaks are the reader's own allocations, in a release build on
+macOS arm64:
+
+| Listing | Files | Peak | Result |
+|---|---|---|---|
+| JDK at a ref | 72,383 | 19.6 MiB | listed |
+| IntelliJ Community at a ref | 296,865 | 81.0 MiB | listed |
+| Generated repository at a ref | 280,000 | 81.6 MiB | listed |
+| The same one in `WORKTREE` | 280,000 | 109.7 MiB | listed |
+| Generated repository at a ref | 560,000 | 88.4 MiB | refused at 64 MiB |
+| A billion directories described by 44 KB of objects | none | 215.1 MiB | refused at 64 MiB, in 0.1 s |
+
+- IntelliJ's listing counts 40.8 MiB, so a 32 MiB ceiling would refuse it.
+- The `WORKTREE` figure includes git's index. Comparing a ref with `WORKTREE` holds both listings.
+- So a repository of 50,000 to 75,000 files lists in under 20 MiB at a ref, and one of 300,000 does
+  not stay in tens of MB while `WORKTREE` is listed. RAM is measured and reported, not a hard limit (decision
+  log 13).
+- A tracked `.gitignore` may be up to 1 MiB, because gix keeps about 47 times its size: one at that
+  size costs 49 MiB while `WORKTREE` is walked.
+- Parsing costs about 24 times the file, for each file being parsed at that moment, so the parallel
+  indexer has to bound how many bytes it parses at once.
 
 Compared with the original spec: the < 15 MB RAM target and "tree-sitter only on validate" are
 dropped because the full skeleton is generated.

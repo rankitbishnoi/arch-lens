@@ -18,6 +18,7 @@ use super::flow::FlowFile;
 use super::module::ModuleFile;
 use super::system::SystemFile;
 use super::ticket::TicketRecord;
+use crate::meaning_write::MAX_FILE_BYTES;
 
 /// The six kinds of committed meaning-layer file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -95,7 +96,22 @@ impl MeaningFile {
 }
 
 /// Parses `text` as a file of `kind`. `file` is only used in the error.
+///
+/// Text over 1 MiB, the most ArchLens writes to such a file, is refused before any of it is
+/// parsed: reading JSON takes up to 24 times its size in memory.
 pub fn parse_file(kind: FileKind, file: &Path, text: &str) -> Result<MeaningFile, SchemaError> {
+    if text.len() as u64 > MAX_FILE_BYTES {
+        return Err(SchemaError {
+            file: file.to_path_buf(),
+            location: String::new(),
+            field: None,
+            position: None,
+            message: format!(
+                "{} bytes, over the limit of {MAX_FILE_BYTES} bytes for one `.arch` file",
+                text.len()
+            ),
+        });
+    }
     let value = serde_json::from_str::<Value>(text);
     if let Ok(value) = &value {
         json_types_match_schema(kind, file, value)?;

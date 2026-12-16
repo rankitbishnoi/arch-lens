@@ -6,6 +6,18 @@ use std::path::PathBuf;
 /// A boxed underlying cause, kept opaque so no dependency's error type is part of the API.
 pub type Cause = Box<dyn std::error::Error + Send + Sync + 'static>;
 
+/// What was over its ceiling in [`Error::TooLarge`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Oversized {
+    /// One file's content.
+    File,
+    /// The listing of one directory.
+    Directory,
+    /// The listing of a whole source, or the changes between two.
+    Listing,
+}
+
 /// Everything the git reader can fail with.
 #[derive(Debug)]
 #[non_exhaustive]
@@ -64,7 +76,8 @@ pub enum Error {
     /// is bare, or its working tree does not lead back to it (for example `core.worktree`
     /// pointing elsewhere).
     NoWorktree,
-    /// A `WORKTREE` file changed (content or type) between being listed and being read.
+    /// A `WORKTREE` file changed (content or type) between being listed and being read, or a file
+    /// over the ceiling kept getting shorter while a listing hashed it.
     ChangedSinceListed {
         /// The repository-relative path.
         path: String,
@@ -92,8 +105,23 @@ pub enum Error {
         /// The I/O error.
         source: std::io::Error,
     },
-    /// The object database or reference store failed: a missing or corrupt object, or a
-    /// partial clone without the object.
+    /// A file or a listing is over its ceiling (see [`ReadLimits`](super::ReadLimits)). A file
+    /// over the ceiling was not read.
+    TooLarge {
+        /// What was too large.
+        what: Oversized,
+        /// The file or directory, repository-relative; empty for the repository root.
+        /// `.git/info/attributes` is named that way in a linked worktree too.
+        path: String,
+        /// The size in bytes. For a directory or a listing, what had been counted when the
+        /// reader stopped, so the whole is at least this.
+        size: u64,
+        /// The ceiling in bytes.
+        limit: u64,
+    },
+    /// The object database or reference store failed: a missing or corrupt object, a partial
+    /// clone without the object, or an object that needs more memory than the reader allows
+    /// although its own size is under the ceiling.
     Object {
         /// What failed.
         source: Cause,
@@ -172,6 +200,33 @@ impl fmt::Display for Error {
                 "WORKTREE cannot be used here: it has no commit, and cannot be compared with itself"
             ),
             Error::Io { path, .. } => write!(f, "could not read {}", path.display()),
+            Error::TooLarge {
+                what,
+                path,
+                size,
+                limit,
+            } => {
+                let scope = match what {
+                    Oversized::File => {
+                        return write!(
+                            f,
+                            "{path:?} is {size} bytes, over the limit of {limit} bytes for one file"
+                        );
+                    }
+                    Oversized::Directory => "one directory",
+                    Oversized::Listing => "a whole listing",
+                };
+                f.write_str("the listing of ")?;
+                if path.is_empty() {
+                    f.write_str("the repository")?;
+                } else {
+                    write!(f, "{path:?}")?;
+                }
+                write!(
+                    f,
+                    " is at least {size} bytes, over the limit of {limit} bytes for {scope}"
+                )
+            }
             Error::Object { .. } => write!(f, "could not read from the git repository"),
         }
     }
