@@ -27,10 +27,13 @@
 //! # Checks core applies
 //!
 //! After a pack returns, core puts the definitions in canonical order: by first line, then
-//! widest range first, then shallowest nesting through `parent` links, then id. It then drops,
-//! with a [`Problem`] for each, a definition whose id is empty, whose line range is reversed,
-//! whose id repeats an earlier one, or whose parent is not an earlier definition enclosing it. Call sites keep pointing at the same definitions. A file with any
-//! problem is flagged, and its remaining definitions still count.
+//! widest range first, then shallowest nesting through `parent` links, then id, then the order
+//! the pack gave them in. As it goes it drops, with a [`Problem`] for each, a definition whose
+//! id is empty, whose line range is reversed, whose id repeats an earlier one, or whose parent
+//! is not an earlier definition enclosing it. Nesting is counted only through definitions that
+//! are kept, so a dropped one never affects the order of the rest. Call sites keep pointing at
+//! the same definitions. A file with any problem is flagged, and its remaining definitions still
+//! count.
 //!
 //! # Lines
 //!
