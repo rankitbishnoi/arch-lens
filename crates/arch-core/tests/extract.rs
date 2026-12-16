@@ -541,6 +541,69 @@ fn output_digest_is_pinned_for_a_file_with_every_field() {
     );
 }
 
+/// A pack that puts every separator the digest text uses in every text field.
+struct SeparatorPack;
+
+impl LanguagePack for SeparatorPack {
+    fn name(&self) -> &'static str {
+        "separators"
+    }
+    fn version(&self) -> u32 {
+        1
+    }
+    fn extensions(&self) -> &'static [&'static str] {
+        &["sep"]
+    }
+    fn extract(&self, bytes: &[u8]) -> Result<FileExtraction, PackError> {
+        let text = |field: &str| format!("{field}\\a\tb\nc,d?e");
+        if bytes == b"fail" {
+            return Err(PackError::new(text("error")));
+        }
+        let mut out = FileExtraction::new().with_namespace(text("namespace"));
+        out.definitions.push(Definition::new(
+            text("outer"),
+            DefinitionKind::Type,
+            "type",
+            "Outer",
+            0..2,
+            "Outer",
+            Visibility::Public,
+        ));
+        out.definitions.push(
+            Definition::new(
+                text("id"),
+                DefinitionKind::Callable,
+                text("kind"),
+                text("label"),
+                0..1,
+                text("signature"),
+                Visibility::Public,
+            )
+            .with_parent(text("outer"))
+            .with_visibility_text(text("visibility"))
+            .with_supertypes(vec![TypeRef::resolved(text("supertype"))]),
+        );
+        out.imports
+            .push(Import::new(text("target"), ImportKind::Type, 0).with_binds(text("binds")));
+        out.calls.push(
+            CallSite::new(text("call"), 0, 0)
+                .with_receiver(text("receiver"))
+                .with_receiver_type(TypeRef::unresolved(text("type"))),
+        );
+        out.problems.push(Problem::new(text("problem")));
+        Ok(out)
+    }
+}
+
+#[test]
+fn output_digest_escapes_every_text_field() {
+    // Pinned: a field written without escaping its separators changes this digest.
+    assert_eq!(
+        conformance::output_digest(&SeparatorPack, &[b"ok", b"fail"]),
+        "dbec432d7553b201"
+    );
+}
+
 /// A pack that only sets the namespace.
 struct NsPack(Option<&'static str>);
 

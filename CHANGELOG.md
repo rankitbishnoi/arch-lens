@@ -24,8 +24,10 @@ All notable changes to ArchLens are recorded here. The format follows
 - `arch-core` turns the files of any branch, commit or `WORKTREE` into definitions, imports and
   call sites through language packs, chosen by file extension. Files no pack claims are counted.
   A file a pack cannot handle, or whose content cannot be read, is flagged and the run goes on;
-  in `WORKTREE`, a file that cannot be read while listing still stops the run. Each result records
-  the pack and the pack version that produced it.
+  in `WORKTREE`, a file that cannot be read while listing still stops the run. A file that
+  declares the same definition id twice is flagged and keeps the first; members of a later copy
+  that lie outside the kept one are left out. Each result records the pack and the pack version
+  that produced it.
 - `arch-core` creates and updates ticket records in `.arch/tickets/`. Each write is atomic,
   stays inside the repository without following symbolic links, and comes out with sorted keys
   and sorted plan lists, so diffs stay small. An update changes only what it names, such as the
