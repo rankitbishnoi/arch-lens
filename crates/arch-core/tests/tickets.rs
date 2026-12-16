@@ -8,7 +8,7 @@ mod support;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use arch_core::git_reader::{GitReader, ReaderHandle, Source};
+use arch_core::git_reader::{Error, GitReader, Oversized, ReadLimits, ReaderHandle, Source};
 use arch_core::schema::{
     Approval, ApprovalStatus, ChangeSet, FileKind, MeaningFile, Plan, TicketKind, TicketRecord,
     TicketSettings, parse_file,
@@ -932,6 +932,119 @@ fn list_reports_an_unreadable_object_beside_the_others() {
         "{:?}",
         listing.problems
     );
+}
+
+/// `record_json` with spaces at the end, `len` bytes in all.
+fn padded_record(id: &str, len: usize) -> String {
+    let record = record_json(id);
+    let spaces = " ".repeat(len - record.len());
+    record + &spaces
+}
+
+#[test]
+fn list_reports_an_oversized_record_beside_the_others() {
+    const MAX: usize = 1 << 20;
+    let dir = support::init("tickets_list_oversized");
+    support::write(&dir, ".arch/tickets/XAP-1.json", record_json("XAP-1"));
+    support::write(
+        &dir,
+        ".arch/tickets/XAP-2.json",
+        padded_record("XAP-2", MAX),
+    );
+    support::write(
+        &dir,
+        ".arch/tickets/XAP-3.json",
+        padded_record("XAP-3", MAX + 1),
+    );
+    support::commit_all(&dir, "records");
+    // The reader's own ceiling, 4 MiB by default, holds too when it is lower.
+    let lower = ReadLimits::default().with_file_bytes(1000);
+    for (limits, clean, over) in [
+        (ReadLimits::default(), &[1, 2][..], &[(3, MAX + 1, MAX)][..]),
+        (lower, &[1], &[(2, MAX, 1000), (3, MAX + 1, 1000)]),
+    ] {
+        let handle = GitReader::open_isolated_with(&dir, limits)
+            .unwrap()
+            .handle();
+        for source in [Source::Ref("main".to_owned()), Source::Worktree] {
+            let listing = list_tickets(&handle, &source).unwrap();
+            let expected: Vec<String> = clean
+                .iter()
+                .map(|n| format!(".arch/tickets/XAP-{n}.json"))
+                .collect();
+            assert_eq!(listed_paths(&listing), expected);
+            let refused: Vec<_> = listing
+                .problems
+                .iter()
+                .map(|problem| match problem {
+                    ListProblem::Read {
+                        path,
+                        error:
+                            Error::TooLarge {
+                                what: Oversized::File,
+                                path: in_error,
+                                size,
+                                limit,
+                            },
+                    } if path == in_error => (path.clone(), *size, *limit),
+                    other => panic!("{other:?}"),
+                })
+                .collect();
+            let expected: Vec<_> = over
+                .iter()
+                .map(|(n, size, limit)| {
+                    let path = format!(".arch/tickets/XAP-{n}.json");
+                    (path, *size as u64, *limit as u64)
+                })
+                .collect();
+            assert_eq!(refused, expected);
+        }
+    }
+}
+
+#[test]
+fn list_refuses_a_directory_just_over_the_ceiling() {
+    let dir = support::init("tickets_list_full_directory");
+    support::write(&dir, ".arch/tickets/XAP-1.json", record_json("XAP-1"));
+    support::write(&dir, ".arch/tickets/XAP-2.json", record_json("XAP-2"));
+    support::commit_all(&dir, "records");
+    // Not directly in the directory, and not committed: no part of either count.
+    support::write(&dir, ".arch/tickets/old/XAP-3.json", record_json("XAP-3"));
+    // Each name, and the 28 bytes a git tree stores with it.
+    let count = 2 * ("XAP-1.json".len() as u64 + 28);
+    for source in [Source::Ref("main".to_owned()), Source::Worktree] {
+        let list = |limit: u64| {
+            let limits = ReadLimits::default().with_directory_bytes(limit);
+            let reader = GitReader::open_isolated_with(&dir, limits).unwrap();
+            list_tickets(&reader.handle(), &source)
+        };
+        assert_eq!(list(count).unwrap().records.len(), 2);
+        match list(count - 1) {
+            Err(Error::TooLarge {
+                what: Oversized::Directory,
+                path,
+                size,
+                limit,
+            }) => {
+                assert_eq!(path, ".arch/tickets");
+                assert_eq!((size, limit), (count, count - 1));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    // The directories on the way have the ceiling of a whole listing: here the root tree fits
+    // in it, and `.arch`, with a longer name in it, does not.
+    support::write(&dir, ".arch/a-longer-name.json", "{}");
+    support::commit_all(&dir, "a fuller .arch");
+    for (limit, refused) in [(20, ""), (40, ".arch")] {
+        let limits = ReadLimits::default().with_listing_bytes(limit);
+        let reader = GitReader::open_isolated_with(&dir, limits).unwrap();
+        let listed = list_tickets(&reader.handle(), &Source::Ref("main".to_owned()));
+        assert!(
+            matches!(&listed, Err(Error::TooLarge { what: Oversized::Listing, path, .. }) if path == refused),
+            "{listed:?}"
+        );
+    }
 }
 
 #[cfg(unix)]

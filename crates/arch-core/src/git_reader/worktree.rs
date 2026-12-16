@@ -1,12 +1,20 @@
 //! Files of the working tree, read from disk.
 
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
 use gix::bstr::{BString, ByteSlice};
 use gix::dir::entry::{Kind, Status};
 use gix::dir::walk::EmissionMode;
 
-use super::{BlobId, Error, FileEntry, FileList, Origin, PathFilter, ReaderHandle};
+use super::limits::{ENTRY_BYTES, MAX_GITIGNORE_BYTES};
+use super::{BlobId, Error, FileEntry, FileList, Origin, Oversized, PathFilter, ReaderHandle};
+
+/// How much of a file over the ceiling is held at a time while it is hashed.
+const HASH_PIECE_BYTES: usize = 64 << 10;
+
+/// How often a file that keeps getting shorter while it is hashed is tried before giving up.
+const HASH_ATTEMPTS: usize = 3;
 
 impl ReaderHandle {
     /// The working tree, if the repository has one that belongs to it (see
@@ -18,10 +26,18 @@ impl ReaderHandle {
         self.repo.workdir().ok_or(Error::NoWorktree)
     }
 
-    /// Walks the working tree as git does, with `patterns` as pathspecs (none: everything).
-    fn walk(&self, patterns: Vec<BString>, filter: &PathFilter) -> Result<FileList, Error> {
+    /// Walks the working tree as git does, with `patterns` as pathspecs (none: everything), or
+    /// for the files directly in the directory `only_in`. The names are collected and counted
+    /// first, so a listing over its ceiling stops before any file is opened.
+    fn walk(
+        &self,
+        patterns: Vec<BString>,
+        filter: &PathFilter,
+        only_in: Option<&str>,
+    ) -> Result<FileList, Error> {
         let workdir = self.workdir()?.to_path_buf();
         let index = self.repo.index_or_empty().map_err(Error::object)?;
+        self.check_tracked_gitignores(&workdir, &index)?;
         let options = self
             .repo
             .dirwalk_options()
@@ -34,7 +50,12 @@ impl ReaderHandle {
             .repo
             .dirwalk_iter(index, patterns, Default::default(), options)
             .map_err(Error::object)?;
-        let mut entries = Vec::new();
+        let (what, limit) = match only_in {
+            Some(_) => (Oversized::Directory, self.limits.directory_bytes),
+            None => (Oversized::Listing, self.limits.listing_bytes),
+        };
+        let mut counted: u64 = 0;
+        let mut paths = Vec::new();
         let mut skipped = 0;
         for item in walk {
             let item = item.map_err(Error::object)?;
@@ -44,40 +65,99 @@ impl ReaderHandle {
             {
                 continue;
             }
-            let Ok(path) = entry.rela_path.to_str() else {
-                skipped += 1;
-                continue;
+            let name = match only_in {
+                Some(dir) => match name_directly_in(dir.as_bytes(), &entry.rela_path) {
+                    Some(name) => name,
+                    None => continue,
+                },
+                None => entry.rela_path.as_slice(),
             };
-            if !filter.matches(path) {
-                continue;
+            // Counted before the filter, as at a ref: gix has listed it either way.
+            counted = counted.saturating_add(name.len() as u64 + ENTRY_BYTES);
+            if counted > limit {
+                return Err(Error::TooLarge {
+                    what,
+                    path: only_in.unwrap_or_default().to_owned(),
+                    size: counted,
+                    limit,
+                });
             }
+            match entry.rela_path.to_str() {
+                Ok(path) if filter.matches(path) => paths.push(path.to_owned()),
+                Ok(_) => {}
+                Err(_) => skipped += 1,
+            }
+        }
+        paths.sort_unstable();
+        let mut entries = Vec::with_capacity(paths.len());
+        for path in paths {
             // Listed as a regular file; if it has gone or changed type since, leave it out. An
             // unreadable file fails the listing with `Io` rather than silently going missing.
-            let id = match read_regular_file(&workdir, path)? {
-                Some((id, _)) => id,
-                None => continue,
-            };
-            entries.push(FileEntry {
-                path: path.to_owned(),
-                id,
-                origin: Origin::Worktree,
-            });
+            if let Some(id) = hash_regular_file(&workdir, &path, self.limits.file_bytes)? {
+                entries.push(FileEntry {
+                    path,
+                    id,
+                    origin: Origin::Worktree,
+                });
+            }
         }
-        entries.sort_by(|a, b| a.path.cmp(&b.path));
         Ok(FileList { entries, skipped })
     }
 
+    /// Refuses a tracked `.gitignore` over [`MAX_GITIGNORE_BYTES`] before gix's walk reads it
+    /// whole. An untracked one is the user's own file and is not checked.
+    fn check_tracked_gitignores(
+        &self,
+        workdir: &Path,
+        index: &gix::index::State,
+    ) -> Result<(), Error> {
+        for entry in index.entries() {
+            let path = entry.path(index);
+            let name = path.rfind_byte(b'/').map_or(path, |i| path[i + 1..].into());
+            // In any case: on a file system that ignores it, another spelling is the same file.
+            if !name.eq_ignore_ascii_case(b".gitignore") {
+                continue;
+            }
+            let opened = match open_beneath(workdir, path) {
+                Ok(opened) => opened,
+                // What this process cannot open, gix cannot read either. The walk skips a
+                // directory like that, and hashing reports a file like that.
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => continue,
+                Err(source) => {
+                    return Err(Error::Io {
+                        path: workdir.join(path.to_str_lossy().as_ref()),
+                        source,
+                    });
+                }
+            };
+            let size = match opened {
+                Some((_, size)) => size,
+                // Left out by a sparse checkout: gix reads it from the repository instead.
+                None if entry
+                    .flags
+                    .contains(gix::index::entry::Flags::SKIP_WORKTREE) =>
+                {
+                    self.object_size(entry.id)?.unwrap_or_default()
+                }
+                None => continue,
+            };
+            if size > MAX_GITIGNORE_BYTES {
+                return Err(too_large(&path.to_str_lossy(), size, MAX_GITIGNORE_BYTES));
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn worktree_files(&self, filter: &PathFilter) -> Result<FileList, Error> {
-        self.walk(Vec::new(), filter)
+        self.walk(Vec::new(), filter, None)
     }
 
     /// The working-tree files directly in `dir` (repository-relative, no trailing `/`), by the
-    /// same rules as a full listing, walking only `dir`.
+    /// same rules as a full listing, walking only `dir`. Files deeper down are walked past, but
+    /// neither counted nor opened.
     pub(crate) fn worktree_files_in_dir(&self, dir: &str) -> Result<FileList, Error> {
         let literal = BString::from(format!(":(top,literal){dir}"));
-        let mut list = self.walk(vec![literal], &PathFilter::all())?;
-        list.entries.retain(|e| directly_in(dir, &e.path));
-        Ok(list)
+        self.walk(vec![literal], &PathFilter::all(), Some(dir))
     }
 
     /// The entry for one working-tree path, by the same rules as a full listing, without
@@ -87,6 +167,8 @@ impl ReaderHandle {
     /// `/` or backslashes), outside any `.git` directory, and with no symbolic link among its
     /// parent directories; otherwise [`Error::InvalidPath`]. Returns `None` when the path is
     /// missing, ignored, a symbolic link, inside a nested repository, or otherwise not listed.
+    ///
+    /// Fails with [`Error::TooLarge`] when any tracked `.gitignore` is over 1 MiB.
     pub fn worktree_entry(&self, path: &str) -> Result<Option<FileEntry>, Error> {
         let workdir = self.workdir()?.to_path_buf();
         check_relative_path(&workdir, path)?;
@@ -98,14 +180,19 @@ impl ReaderHandle {
         }
         // `top`: relative to the working tree, not to the process's current directory.
         let literal = BString::from(format!(":(top,literal){path}"));
-        let list = self.walk(vec![literal], &PathFilter::all())?;
+        let list = self.walk(vec![literal], &PathFilter::all(), None)?;
         Ok(list.entries.into_iter().find(|e| e.path == path))
     }
 
-    /// Reads and hashes one working-tree file, failing if it is no longer a regular file.
-    pub(crate) fn read_worktree_file(&self, path: &str) -> Result<(BlobId, Vec<u8>), Error> {
+    /// Reads and hashes one working-tree file, failing if it is no longer a regular file or is
+    /// over `max` bytes.
+    pub(crate) fn read_worktree_file(
+        &self,
+        path: &str,
+        max: u64,
+    ) -> Result<(BlobId, Vec<u8>), Error> {
         let workdir = self.workdir()?;
-        match read_regular_file(workdir, path)? {
+        match read_regular_file(workdir, path, max)? {
             Some(found) => Ok(found),
             None => Err(Error::ChangedSinceListed {
                 path: path.to_owned(),
@@ -118,6 +205,9 @@ impl ReaderHandle {
     /// `.git/info/attributes`) sets `text`, `eol`, `crlf`, `filter` (for example LFS), `ident` or
     /// `working-tree-encoding`. When it does, the affected files on disk get blob ids that differ
     /// from the ref's, since the reader hashes raw bytes.
+    ///
+    /// An attributes file over [`ReadLimits::file_bytes`](super::ReadLimits::file_bytes) gives
+    /// [`Error::TooLarge`].
     pub fn worktree_filters_active(&self) -> Result<bool, Error> {
         let workdir = self.workdir()?.to_path_buf();
         let config = self.repo.config_snapshot();
@@ -130,15 +220,18 @@ impl ReaderHandle {
         // `info/` lives in the common directory, shared by linked worktrees. It is inside the
         // repository, so it is read the way git reads it, following a symbolic link.
         let info = self.repo.common_dir().join("info").join("attributes");
-        match std::fs::read(&info) {
-            Ok(bytes) if sets_content_attribute(&bytes) => return Ok(true),
-            Ok(_) => {}
+        let max = self.limits.file_bytes;
+        match read_attributes(&info, max) {
+            Ok(Content::Whole(bytes)) if sets_content_attribute(&bytes) => return Ok(true),
+            Ok(Content::Whole(_)) => {}
+            Ok(Content::Over(size)) => return Err(too_large(".git/info/attributes", size, max)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(source) => return Err(Error::Io { path: info, source }),
         }
-        let attribute_files = self.walk(Vec::new(), &PathFilter::new(&[".gitattributes"], &[])?)?;
+        let filter = PathFilter::new(&[".gitattributes"], &[])?;
+        let attribute_files = self.walk(Vec::new(), &filter, None)?;
         for entry in attribute_files.entries {
-            if let Some((_, bytes)) = read_regular_file(&workdir, &entry.path)?
+            if let Some((_, bytes)) = read_regular_file(&workdir, &entry.path, max)?
                 && sets_content_attribute(&bytes)
             {
                 return Ok(true);
@@ -148,24 +241,137 @@ impl ReaderHandle {
     }
 }
 
-/// Reads `path` under `workdir` if it is a regular file, with its blob id. `None` when it is
-/// missing or is not a regular file, including when it, or a directory on the way to it, is a
-/// symbolic link.
-fn read_regular_file(workdir: &Path, path: &str) -> Result<Option<(BlobId, Vec<u8>)>, Error> {
-    use std::io::Read as _;
+fn too_large(path: &str, size: u64, limit: u64) -> Error {
+    Error::TooLarge {
+        what: Oversized::File,
+        path: path.to_owned(),
+        size,
+        limit,
+    }
+}
 
+/// What a read with a ceiling found.
+#[derive(Debug, PartialEq, Eq)]
+enum Content {
+    /// All of it.
+    Whole(Vec<u8>),
+    /// More than the ceiling: the size, as far as it is known.
+    Over(u64),
+}
+
+/// Reads all of `reader`, whose size was `size` when it was opened, unless it is over `max`. A
+/// size already over is refused without reading. A file that has grown since is read to one byte
+/// past the ceiling, which is enough to know.
+fn read_whole(reader: impl Read, size: u64, max: u64) -> std::io::Result<Content> {
+    if size > max {
+        return Ok(Content::Over(size));
+    }
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(usize::try_from(size).unwrap_or(usize::MAX))?;
+    reader.take(max.saturating_add(1)).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max {
+        return Ok(Content::Over(bytes.len() as u64));
+    }
+    Ok(Content::Whole(bytes))
+}
+
+/// [`read_whole`] for an open file. One that grew past the ceiling is reported at the size it
+/// has now.
+fn read_file(file: &std::fs::File, size: u64, max: u64) -> std::io::Result<Content> {
+    match read_whole(file, size, max)? {
+        Content::Over(read) => Ok(Content::Over(file.metadata()?.len().max(read))),
+        whole => Ok(whole),
+    }
+}
+
+/// The content of the attributes file in the git directory, following a symbolic link as git
+/// does.
+fn read_attributes(path: &Path, max: u64) -> std::io::Result<Content> {
+    let file = std::fs::File::open(path)?;
+    let size = file.metadata()?.len();
+    read_file(&file, size, max)
+}
+
+/// The blob id of `bytes`.
+fn hash(bytes: &[u8]) -> Result<BlobId, Error> {
+    gix::objs::compute_hash(gix::hash::Kind::Sha1, gix::objs::Kind::Blob, bytes)
+        .map(BlobId::from_gix)
+        .map_err(Error::object)
+}
+
+/// The blob id of the first `size` bytes of `reader`, read a piece at a time. `None` when there
+/// are fewer.
+fn hash_in_pieces(mut reader: impl Read, size: u64) -> std::io::Result<Option<BlobId>> {
+    let mut hasher = gix::hash::hasher(gix::hash::Kind::Sha1);
+    hasher.update(&gix::objs::encode::loose_header(
+        gix::objs::Kind::Blob,
+        size,
+    ));
+    let mut piece = vec![0; HASH_PIECE_BYTES];
+    let mut left = size;
+    while left > 0 {
+        let want = usize::try_from(left).map_or(piece.len(), |left| left.min(piece.len()));
+        match reader.read(&mut piece[..want]) {
+            Ok(0) => return Ok(None),
+            Ok(n) => {
+                hasher.update(&piece[..n]);
+                left -= n as u64;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    let id = hasher.try_finalize().map_err(std::io::Error::other)?;
+    Ok(Some(BlobId::from_gix(id)))
+}
+
+/// The blob id of `path` under `workdir`, for a listing. `None` as for [`read_regular_file`].
+///
+/// A file over `max` bytes is hashed in pieces, so a large file is listed like any other. The id
+/// covers the length it had when it was opened, so a log that keeps growing still lists. One
+/// that got shorter is tried again, then reported as [`Error::ChangedSinceListed`].
+fn hash_regular_file(workdir: &Path, path: &str, max: u64) -> Result<Option<BlobId>, Error> {
     let io = |source| Error::Io {
         path: workdir.join(path),
         source,
     };
-    let Some(mut file) = open_beneath(workdir, path).map_err(io)? else {
+    for _ in 0..HASH_ATTEMPTS {
+        let Some((file, size)) = open_beneath(workdir, path.as_bytes()).map_err(io)? else {
+            return Ok(None);
+        };
+        if size > max {
+            if let Some(id) = hash_in_pieces(&file, size).map_err(io)? {
+                return Ok(Some(id));
+            }
+        } else if let Content::Whole(bytes) = read_whole(&file, size, max).map_err(io)? {
+            return hash(&bytes).map(Some);
+        }
+        // It got shorter, or grew past the ceiling: start again from what it is now.
+    }
+    Err(Error::ChangedSinceListed {
+        path: path.to_owned(),
+    })
+}
+
+/// Reads `path` under `workdir` if it is a regular file, with its blob id. `None` when it is
+/// missing or is not a regular file, including when it, or a directory on the way to it, is a
+/// symbolic link. [`Error::TooLarge`] when it is over `max` bytes.
+fn read_regular_file(
+    workdir: &Path,
+    path: &str,
+    max: u64,
+) -> Result<Option<(BlobId, Vec<u8>)>, Error> {
+    let io = |source| Error::Io {
+        path: workdir.join(path),
+        source,
+    };
+    let Some((file, size)) = open_beneath(workdir, path.as_bytes()).map_err(io)? else {
         return Ok(None);
     };
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes).map_err(io)?;
-    let id = gix::objs::compute_hash(gix::hash::Kind::Sha1, gix::objs::Kind::Blob, &bytes)
-        .map_err(Error::object)?;
-    Ok(Some((BlobId::from_gix(id), bytes)))
+    match read_file(&file, size, max).map_err(io)? {
+        Content::Whole(bytes) => Ok(Some((hash(&bytes)?, bytes))),
+        Content::Over(size) => Err(too_large(path, size, max)),
+    }
 }
 
 /// Opens `path` (relative, `/`-separated) under `workdir` one directory at a time, each step
@@ -175,25 +381,23 @@ fn read_regular_file(workdir: &Path, path: &str) -> Result<Option<(BlobId, Vec<u
 /// name, swapping a directory below `workdir` for a symbolic link at any moment cannot lead
 /// outside `workdir`. `workdir` itself is opened by its (resolved) path, so the guarantee holds
 /// beneath it, not for a later change to `workdir` or a directory above it.
-/// `None` when the path is gone or is not a regular file reached without symbolic links.
+/// `None` when the path is gone or is not a regular file reached without symbolic links;
+/// otherwise the file and its size.
 #[cfg(unix)]
-fn open_beneath(workdir: &Path, path: &str) -> std::io::Result<Option<std::fs::File>> {
+fn open_beneath(workdir: &Path, path: &[u8]) -> std::io::Result<Option<(std::fs::File, u64)>> {
     use rustix::fs::{CWD, FileType, Mode, OFlags, fstat, openat};
     use rustix::io::Errno;
 
-    let parts: Vec<&str> = path.split('/').collect();
+    let parts: Vec<&[u8]> = path.split(|b| *b == b'/').collect();
     let Some((last, parents)) = parts.split_last() else {
         return Ok(None);
     };
-    if parts
-        .iter()
-        .any(|p| p.is_empty() || *p == "." || *p == "..")
-    {
+    if parts.iter().any(|p| matches!(*p, b"" | b"." | b"..")) {
         return Ok(None);
     }
     // Errors that mean the entry is gone or has changed type: a link refused by O_NOFOLLOW
     // (ELOOP, or ENOTDIR for a directory step), a socket (ENXIO on Linux, EOPNOTSUPP on macOS).
-    let gone = |e: Errno| -> std::io::Result<Option<std::fs::File>> {
+    let gone = |e: Errno| -> std::io::Result<Option<(std::fs::File, u64)>> {
         if matches!(
             e,
             Errno::NOENT | Errno::LOOP | Errno::NOTDIR | Errno::NXIO | Errno::OPNOTSUPP
@@ -223,27 +427,35 @@ fn open_beneath(workdir: &Path, path: &str) -> std::io::Result<Option<std::fs::F
     if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
         return Ok(None);
     }
-    Ok(Some(std::fs::File::from(fd)))
+    let size = u64::try_from(stat.st_size).unwrap_or(u64::MAX);
+    Ok(Some((std::fs::File::from(fd), size)))
 }
 
 /// Without `openat`, a best effort: refuse a final symbolic link and non-regular files.
 /// Unproven, like everything on non-Unix platforms.
 #[cfg(not(unix))]
-fn open_beneath(workdir: &Path, path: &str) -> std::io::Result<Option<std::fs::File>> {
+fn open_beneath(workdir: &Path, path: &[u8]) -> std::io::Result<Option<(std::fs::File, u64)>> {
+    let Ok(path) = path.to_str() else {
+        return Ok(None);
+    };
     let full = workdir.join(path);
     match std::fs::symlink_metadata(&full) {
-        Ok(meta) if meta.file_type().is_file() => std::fs::File::open(full).map(Some),
+        Ok(meta) if meta.file_type().is_file() => {
+            let file = std::fs::File::open(full)?;
+            let size = file.metadata()?.len();
+            Ok(Some((file, size)))
+        }
         Ok(_) => Ok(None),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
     }
 }
 
-/// Whether `path` is a file directly in `dir`, not deeper.
-pub(crate) fn directly_in(dir: &str, path: &str) -> bool {
+/// The file name of `path` if it is directly in `dir`, not deeper.
+fn name_directly_in<'p>(dir: &[u8], path: &'p [u8]) -> Option<&'p [u8]> {
     path.strip_prefix(dir)
-        .and_then(|rest| rest.strip_prefix('/'))
-        .is_some_and(|name| !name.is_empty() && !name.contains('/'))
+        .and_then(|rest| rest.strip_prefix(b"/"))
+        .filter(|name| !name.is_empty() && !name.contains(&b'/'))
 }
 
 /// Rejects anything but a normalised relative path outside `.git` with no symlinked parent.
@@ -307,4 +519,68 @@ fn sets_content_attribute(bytes: &[u8]) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Fails the test if it is read.
+    struct Untouchable;
+
+    impl Read for Untouchable {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            panic!("the file was read")
+        }
+    }
+
+    /// A file of 100,000 bytes that counts how many were taken from it.
+    struct Counted(usize);
+
+    impl Read for Counted {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = buf.len().min(100_000 - self.0);
+            buf[..n].fill(b'x');
+            self.0 += n;
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn a_size_over_the_ceiling_is_refused_without_reading() {
+        assert_eq!(
+            read_whole(Untouchable, 101, 100).unwrap(),
+            Content::Over(101)
+        );
+    }
+
+    #[test]
+    fn a_read_stops_one_byte_past_the_ceiling() {
+        // It was empty when it was opened, and has grown well past the ceiling since.
+        let mut grown = Counted(0);
+        assert_eq!(
+            read_whole(&mut grown, 0, 1000).unwrap(),
+            Content::Over(1001)
+        );
+        assert_eq!(grown.0, 1001);
+        // Growth up to the ceiling is read.
+        assert_eq!(
+            read_whole(&b"grown"[..], 2, 5).unwrap(),
+            Content::Whole(b"grown".to_vec())
+        );
+    }
+
+    #[test]
+    fn hash_uses_the_length_it_was_given() {
+        // Longer than one piece, and not a whole number of them.
+        let bytes: Vec<u8> = (0..HASH_PIECE_BYTES * 2 + 7).map(|i| i as u8).collect();
+        let len = bytes.len() as u64;
+        let in_pieces = |size| hash_in_pieces(&bytes[..], size).unwrap();
+        assert_eq!(in_pieces(len), Some(hash(&bytes).unwrap()));
+        assert_eq!(
+            in_pieces(len - 10),
+            Some(hash(&bytes[..bytes.len() - 10]).unwrap())
+        );
+        assert_eq!(in_pieces(len + 1), None);
+    }
 }

@@ -1,6 +1,7 @@
 //! Listing the ticket records at a ref or in the working tree.
 
 use crate::git_reader::{BlobId, Error, ReaderHandle, Source};
+use crate::meaning_write::MAX_FILE_BYTES;
 use crate::schema::{FileKind, MeaningFile, SchemaError, TicketRecord, parse_file};
 
 use super::TICKETS_DIR;
@@ -23,7 +24,8 @@ pub struct ListedTicket {
 pub enum ListProblem {
     /// The file does not parse as a ticket record. Not returned as a record.
     Schema(SchemaError),
-    /// The file could not be read (for example it changed in `WORKTREE` while being listed).
+    /// The file could not be read: it is too large, or it changed in `WORKTREE` while being
+    /// listed, for example.
     /// Not returned as a record.
     Read {
         /// The file, repository-relative.
@@ -57,10 +59,13 @@ pub struct TicketListing {
 /// `WORKTREE`. Only that directory is read, not the rest of the tree.
 ///
 /// A bad record becomes a [`ListProblem`] beside the others, whether it does not parse, is not
-/// UTF-8, or its object cannot be read at a commit. In `WORKTREE`, though, a file that cannot be
+/// UTF-8, is over 1 MiB (the most ArchLens writes to one; less if the reader's own ceiling is
+/// lower), or its object cannot be read at a commit. In `WORKTREE`, though, a file that cannot be
 /// read at all (no read permission, for example) stops the listing with [`Error::Io`], as it
 /// does for every working-tree listing. The key pattern is not applied, so records written under
-/// an earlier pattern are still listed. Otherwise fails only when `source` cannot be read.
+/// an earlier pattern are still listed. A directory over
+/// [`ReadLimits::directory_bytes`](crate::git_reader::ReadLimits::directory_bytes) is refused
+/// with [`Error::TooLarge`]. Otherwise fails only when `source` cannot be read.
 pub fn list_tickets(handle: &ReaderHandle, source: &Source) -> Result<TicketListing, Error> {
     let files = handle.files_in_dir(source, TICKETS_DIR)?;
     let mut listing = TicketListing {
@@ -72,7 +77,7 @@ pub fn list_tickets(handle: &ReaderHandle, source: &Source) -> Result<TicketList
             continue;
         }
         let path = entry.path().to_owned();
-        let (blob, bytes) = match handle.read(&entry) {
+        let (blob, bytes) = match handle.read_at_most(&entry, MAX_FILE_BYTES) {
             Ok(read) => read,
             Err(error) => {
                 listing.problems.push(ListProblem::Read { path, error });

@@ -40,6 +40,10 @@ impl ReaderHandle {
     /// changed paths left out because they are not valid UTF-8. Either side may be
     /// `WORKTREE`, but not both ([`Error::InvalidSourcePair`]). Only files passing `filter` on
     /// their side count. No rename detection: a move is a deletion and an addition.
+    ///
+    /// Fails with [`Error::TooLarge`] when the differences between two commits, or either listing
+    /// when one side is `WORKTREE`, are over
+    /// [`ReadLimits::listing_bytes`](super::ReadLimits::listing_bytes).
     pub fn changed_files(
         &self,
         base: &Source,
@@ -55,15 +59,14 @@ impl ReaderHandle {
             (commit, Source::Worktree) => self.commit_to_worktree(commit, filter)?,
             (a, b) => {
                 let (ca, cb) = (self.commit_of(a)?, self.commit_of(b)?);
-                let (tree_changes, skipped) = self.diff_trees(Some(ca), Some(cb))?;
                 let entry = |path: &str, id, commit| FileEntry {
                     path: path.to_owned(),
                     id,
                     origin: Origin::Commit(commit),
                 };
-                let changes = tree_changes
-                    .into_iter()
-                    .filter_map(|change| match change {
+                let mut changes = Vec::new();
+                let skipped = self.diff_trees(Some(ca), Some(cb), |change| {
+                    changes.extend(match change {
                         BlobChange::Added(p, id) => filter
                             .matches(&p)
                             .then(|| FileChange::Added(entry(&p, id, cb))),
@@ -76,8 +79,8 @@ impl ReaderHandle {
                                 new: entry(&p, new, cb),
                             })
                         }
-                    })
-                    .collect();
+                    });
+                })?;
                 (changes, skipped)
             }
         };
@@ -114,7 +117,8 @@ impl ReaderHandle {
 
     /// The changed line ranges of one change from [`ReaderHandle::changed_files`]. A
     /// `WORKTREE` side is re-read and must still match its listed id, else
-    /// [`Error::ChangedSinceListed`].
+    /// [`Error::ChangedSinceListed`]. A side over
+    /// [`ReadLimits::file_bytes`](super::ReadLimits::file_bytes) gives [`Error::TooLarge`].
     pub fn changed_lines(&self, change: &FileChange) -> Result<LineChanges, Error> {
         let (old, new) = match change {
             FileChange::Added(new) => (Vec::new(), self.read(new)?.1),

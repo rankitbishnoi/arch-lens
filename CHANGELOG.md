@@ -21,13 +21,18 @@ All notable changes to ArchLens are recorded here. The format follows
 - `arch-core` reads any branch, tag or commit straight from git without checking it out, as well
   as the files on disk (`WORKTREE`), and reports the files and line ranges changed between two of
   them. It never starts a `git` process.
+- `arch-core` refuses to read a file over 4 MiB, an `.arch` file over 1 MiB, or a listing over
+  64 MiB (4 MiB for one directory), with an error that names the path and the size, so one huge
+  file or a tree built to repeat itself cannot use up memory. `ReadLimits` changes the file and
+  listing ceilings when a repository is opened. Listing `WORKTREE` still includes a larger file,
+  and refuses a tracked `.gitignore` over 1 MiB.
 - `arch-core` turns the files of any branch, commit or `WORKTREE` into definitions, imports and
   call sites through language packs, chosen by file extension. Files no pack claims are counted.
-  A file a pack cannot handle, or whose content cannot be read, is flagged and the run goes on;
-  in `WORKTREE`, a file that cannot be read while listing still stops the run. A file that
-  declares the same definition id twice is flagged and keeps the first; members of a later copy
-  that lie outside the kept one are left out. Each result records the pack and the pack version
-  that produced it.
+  A file a pack cannot handle, or whose content cannot be read or is too large, is flagged and the
+  run goes on; in `WORKTREE`, a file that cannot be read while listing still stops the run. A file
+  that declares the same definition id twice is flagged and keeps the first; members of a later
+  copy that lie outside the kept one are left out. Each result records the pack and the pack
+  version that produced it.
 - `arch-core` creates and updates ticket records in `.arch/tickets/`. Each write is atomic,
   stays inside the repository without following symbolic links, and comes out with sorted keys
   and sorted plan lists, so diffs stay small. An update changes only what it names, such as the
