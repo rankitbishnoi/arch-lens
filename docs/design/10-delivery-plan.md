@@ -22,8 +22,8 @@ In scope:
 - MCP server: context, search, system/annotation/flow upserts, ticket plan/finalize, diff, validate.
 - CLI: `init`, `validate`, `diff`, `schema`, `ui`, `mcp`.
 - Web server: refs, graph, diff, ticket endpoints, SSE, embedded UI, watcher.
-- Canvas: drill-down levels 0–3, flow viewer, diff/ticket shade (colour only; merged/unmerged fill
-  comes with epics), inspector with editor links, ref pickers.
+- Canvas: drill-down levels 0–3, flow viewer, diff/ticket shade (colour plus glyph;
+  merged/unmerged fill comes with epics), inspector with editor links, ref pickers.
 - Agent kit: agent skill (`SKILL.md`), `AGENTS.md` section, onboarding and gate playbooks.
 - Release: 0.1.0 binaries for macOS arm64 and Linux x86_64 on GitHub Releases.
 
@@ -35,6 +35,6 @@ In scope:
 | More shades | Testing (+ coverage), Infra, Discovery and Governance |
 | Governance | Approvals model, opt-in enforcement setting, approvers, UI approve/request-changes, PR check for unauthorised approvals |
 | More languages | Rust pack, TypeScript + TSX pack, language-pack authoring guide (Swift on demand) |
-| Search and polish | Cmd+K palette, tag filters, guessed-edge toggle |
+| Search and polish | Cmd+K palette, tag filters |
 | CI and integrations | `arch-lens export` static HTML diff for PRs, CI action, optional Jira/Plane/GitHub status pills |
 | Open-source readiness | Homebrew, docs site |

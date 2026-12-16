@@ -29,6 +29,12 @@ fi
 [ -e "$aside" ] && fail "$aside exists beside ui/dist; remove one of them"
 [ -f "$dist/index.html" ] || fail "$dist/index.html is missing: run make first"
 [ -x "$binary" ] || fail "$binary is not an executable"
+# The canvas mockups (ui/mockups.html) are a dev-only page: neither the page nor any script or
+# stylesheet that carries its marker may be built into ui/dist. grep exits 1 when nothing matches; a match (0) or
+# an error (2) fails.
+[ ! -e "$dist/mockups.html" ] || fail "ui/dist/mockups.html exists: the mockups must not be built"
+grep -rl 'arch-lens-mockup' "$dist" && fail "ui/dist carries the mockup marker"; [ $? -eq 1 ] \
+  || fail "could not search ui/dist for the mockup marker"
 
 work=$(mktemp -d)
 server=""
@@ -99,6 +105,7 @@ expect / 200 text/html "$work/expected/index.html"
 expect "$script" 200 text/javascript "$work/expected/script"
 expect "$style" 200 text/css "$work/expected/style"
 expect /missing 404 "" ""
+expect /mockups.html 404 "" ""
 expect /../Cargo.toml 404 "" "" --path-as-is
 expect /..%2fCargo.toml 404 "" "" --path-as-is
 expect //etc/hosts 404 "" "" --path-as-is

@@ -15,7 +15,7 @@
 | Shade | Shows | Data |
 |---|---|---|
 | Production (default) | Runtime structure, module boundaries, data flows | Merged graph |
-| Ticket / Diff | Gray existing, green added, amber modified, red removed; solid = merged, hatched = unmerged; renamed/moved pairs | Branch diff or ticket/epic union |
+| Ticket / Diff | Gray existing, green added, amber modified, red removed, blue renamed; every change also has a glyph; solid = merged, hatched = unmerged; renamed/moved pairs | Branch diff or ticket/epic union |
 | Testing | Tested / untested per method; real coverage % when a report exists | Test references (skeleton) + lcov / JaCoCo |
 | Infra | Dims business logic, highlights databases, caches, queues, buckets, cron triggers, env bindings | Meaning layer infra + bindings |
 | Discovery and Governance | Lifecycle (`discovery`, `approved`, `in_progress`, `live`, `deprecated`), approval gates (`arch`, `security`, `product`), risk/debt tags | Meaning layer |
@@ -30,6 +30,46 @@
 
 Summary bar: `+4 nodes, ~2 modified, -1 removed, ↔1 renamed`. Toggle "Diff only" vs "Full
 system with diff highlighted".
+
+### Cues besides colour
+
+Decided 2026-12-15 (decision log 26).
+
+- Diff status has a glyph as well as a colour: added `+`, modified `~`, removed `-` with the label
+  struck through, renamed `↔` with the old name shown, existing none. Edges carry the same glyph.
+- Ticket, selection, flow and dimming are overlays drawn elsewhere on the node: outer ring and key
+  chip, inner ring, numbered badge, opacity (35%).
+- Hatching stays reserved for unmerged.
+
+| | existing | added | modified | removed | renamed |
+|---|---|---|---|---|---|
+| Light | `#6b7280` | `#38964d` | `#7d5402` | `#871f41` | `#194f81` |
+| Dark | `#9aa3b0` | `#93deaf` | `#c8800d` | `#ec5b59` | `#4697e4` |
+
+## Levels on the canvas
+
+- Level 0 shows actors, systems and external systems.
+- Level 1 shows containers and infrastructure.
+- Level 2 shows classes inside package frames.
+- Level 3 shows methods inside a class frame.
+- A parent with changes inside carries a count badge.
+
+## Edges and flows
+
+- Guessed edges are dashed and can be hidden from the toolbar, in v0.1.
+- A selected flow is drawn thicker with numbered steps, and its surroundings are dimmed.
+- A planned node that isn't built has a dotted outline and a "planned" tag.
+- A flow step to a missing node is a red dashed placeholder with a "? missing" tag.
+
+## Design tokens and mockups
+
+- `ui/src/styles/tokens.css` is the token source. The theme follows the system; `data-theme` forces
+  it on any element.
+- Type scale 12/13/14/16/20px in rem with system fonts; 4px spacing base.
+- Contrast: 4.5:1 for text, 3:1 for control and node borders, badges, rings and edges. Dividers and
+  dimmed content are exempt.
+- The mockups are a dev-only page (`npm run dev`, `/mockups.html`), not built into the binary, and
+  are removed once the canvas renders the same states.
 
 ## Main parts (from the spec, kept)
 

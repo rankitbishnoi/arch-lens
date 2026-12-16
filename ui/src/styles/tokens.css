@@ -1,0 +1,128 @@
+/*
+ * ArchLens design tokens: colours for light and dark, the type scale and spacing.
+ *
+ * Each colour is written once, as light-dark(<light>, <dark>). The theme follows the system
+ * setting; `data-theme="light"` or `data-theme="dark"` on any element forces it for that subtree.
+ * `@theme inline` below maps the tokens into Tailwind, so utilities such as `bg-surface`,
+ * `text-fg-muted` or `border-diff-added` read them. The stock palette and type scale are cleared,
+ * so only these tokens exist.
+ *
+ * Contrast bar, in both themes: text against its surface at least 4.5:1; control and node borders,
+ * badges, rings and edges at least 3:1 (WCAG 1.4.3 and 1.4.11). `border` is a divider between
+ * regions and sits outside the bar: use `control-border` where the line is what shows a control.
+ * Dimmed content is below the bar on purpose.
+ *
+ * The diff hues (gray, green, amber, red, and blue for renamed) are chosen to stay apart under
+ * deuteranopia, protanopia and tritanopia. Every diff state also has a glyph (src/design/shade.ts),
+ * so colour is never the only cue.
+ */
+
+/* Declared on every themed element, not only the root: the build lowers light-dark() to variables
+   that resolve where they are declared, so a nested `data-theme` needs its own copy. */
+:root,
+[data-theme] {
+  color-scheme: light dark;
+
+  /* Surfaces and text */
+  --al-surface: light-dark(#ffffff, #151a21);
+  --al-surface-raised: light-dark(#ffffff, #1d242d);
+  --al-surface-sunken: light-dark(#f3f4f6, #0f1318);
+  --al-canvas: light-dark(#f6f7f9, #11161d);
+  --al-fg: light-dark(#1f2933, #e6e9ee);
+  --al-fg-muted: light-dark(#56606d, #a3acb9);
+  --al-border: light-dark(#d4d8de, #343d49);
+  --al-control-border: light-dark(#7a8490, #748091);
+  --al-accent: light-dark(#2453b3, #8db4ff);
+  --al-focus: light-dark(#7a3fd1, #c9a6ff);
+
+  /* Canvas */
+  --al-edge: light-dark(#6b7480, #8c96a3);
+  --al-edge-guessed: light-dark(#6b7480, #8c96a3);
+  --al-flow: light-dark(#1f5fbf, #7fb0ff);
+  --al-ticket-ring: light-dark(#1f2933, #f2f4f7);
+  --al-selected-ring: light-dark(#2453b3, #8db4ff);
+  --al-dim: 0.35;
+
+  /* Diff status: border (and edge stroke) colours, then fills (a tint of the border). */
+  --al-diff-existing: light-dark(#6b7280, #9aa3b0);
+  --al-diff-added: light-dark(#38964d, #93deaf);
+  --al-diff-modified: light-dark(#7d5402, #c8800d);
+  --al-diff-removed: light-dark(#871f41, #ec5b59);
+  --al-diff-renamed: light-dark(#194f81, #4697e4);
+  --al-diff-existing-fill: color-mix(in oklab, var(--al-diff-existing) 8%, var(--al-surface-raised));
+  --al-diff-added-fill: color-mix(in oklab, var(--al-diff-added) 16%, var(--al-surface-raised));
+  --al-diff-modified-fill: color-mix(in oklab, var(--al-diff-modified) 16%, var(--al-surface-raised));
+  --al-diff-removed-fill: color-mix(in oklab, var(--al-diff-removed) 16%, var(--al-surface-raised));
+  --al-diff-renamed-fill: color-mix(in oklab, var(--al-diff-renamed) 16%, var(--al-surface-raised));
+
+  /* Plan-vs-PR finding severity, shown with an icon and a word as well */
+  --al-finding-block: light-dark(#a3122e, #ff8a9b);
+  --al-finding-warn: light-dark(#7a5200, #f0c060);
+}
+
+[data-theme="light"] {
+  color-scheme: light;
+}
+
+[data-theme="dark"] {
+  color-scheme: dark;
+}
+
+@theme inline {
+  --color-*: initial;
+
+  --color-surface: var(--al-surface);
+  --color-surface-raised: var(--al-surface-raised);
+  --color-surface-sunken: var(--al-surface-sunken);
+  --color-canvas: var(--al-canvas);
+  --color-fg: var(--al-fg);
+  --color-fg-muted: var(--al-fg-muted);
+  --color-border: var(--al-border);
+  --color-control-border: var(--al-control-border);
+  --color-accent: var(--al-accent);
+  --color-focus: var(--al-focus);
+
+  --color-edge: var(--al-edge);
+  --color-edge-guessed: var(--al-edge-guessed);
+  --color-flow: var(--al-flow);
+  --color-ticket-ring: var(--al-ticket-ring);
+  --color-selected-ring: var(--al-selected-ring);
+
+  --color-diff-existing: var(--al-diff-existing);
+  --color-diff-added: var(--al-diff-added);
+  --color-diff-modified: var(--al-diff-modified);
+  --color-diff-removed: var(--al-diff-removed);
+  --color-diff-renamed: var(--al-diff-renamed);
+  --color-diff-existing-fill: var(--al-diff-existing-fill);
+  --color-diff-added-fill: var(--al-diff-added-fill);
+  --color-diff-modified-fill: var(--al-diff-modified-fill);
+  --color-diff-removed-fill: var(--al-diff-removed-fill);
+  --color-diff-renamed-fill: var(--al-diff-renamed-fill);
+
+  --color-finding-block: var(--al-finding-block);
+  --color-finding-warn: var(--al-finding-warn);
+
+  --opacity-dim: var(--al-dim);
+
+  /* Type: a system stack (the binary works offline, so no web font), and mono for node IDs.
+     The scale is in rem so the reader's font-size setting is respected. */
+  --font-sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial,
+    sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+  --text-*: initial;
+  --text-xs: 0.75rem;
+  --text-xs--line-height: 1rem;
+  --text-sm: 0.8125rem;
+  --text-sm--line-height: 1.125rem;
+  --text-base: 0.875rem;
+  --text-base--line-height: 1.25rem;
+  --text-lg: 1rem;
+  --text-lg--line-height: 1.5rem;
+  --text-xl: 1.25rem;
+  --text-xl--line-height: 1.75rem;
+
+  /* Spacing: a 4px base. The UI uses steps 1, 2, 3, 4, 6, 8 and 12 (4px to 48px). */
+  --spacing: 0.25rem;
+  --radius-sm: 0.25rem;
+  --radius-md: 0.5rem;
+}

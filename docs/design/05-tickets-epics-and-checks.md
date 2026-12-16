@@ -31,7 +31,8 @@
 - **Unmerged children are included.** ArchLens scans local and remote-tracking refs for ticket
   records; unfetched branches are not visible.
 - Two visual dimensions: **colour** = what changed (gray existing, green added, amber modified,
-  red removed); **fill** = delivery state (solid merged, hatched not yet merged).
+  red removed, blue renamed; every change also has a glyph, see 06 · Shades and UI); **fill** =
+  delivery state (solid merged, hatched not yet merged).
 - Tickets are labels, not a separate view. Selecting tickets changes highlights and filters only.
 
 ## Plan-vs-PR check

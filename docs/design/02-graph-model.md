@@ -22,8 +22,8 @@ the whole graph. This is what lets ArchLens handle repositories of 50k+ source f
 | 2 Components | Classes and their grouping (e.g. Java packages); IaC resources declared by agents | Skeleton (classes), meaning (annotations) |
 | 3 Code and contracts | Methods, functions, constructors, endpoints, schemas, test suites | Skeleton, plus planned nodes from ticket records |
 
-**Proposed:** for Java, Level 2 is a class grouped visually by package; Level 3 is a method or
-constructor. Fields are not nodes in v0.1 (decided, decision log 17).
+For Java, Level 2 is a class grouped visually by package (decided, decision log 26); Level 3 is a
+method or constructor. Fields are not nodes in v0.1 (decided, decision log 17).
 
 ## Joining the layers
 
@@ -92,8 +92,8 @@ Rust and TypeScript schemes are defined with their language packs.
 spec. Flows are meaning-layer data: ordered steps `from → to` with labels, ticket links and tags.
 They are what records links tree-sitter cannot see (events, DI by string token, callbacks).
 
-**Proposed:** a flow step pointing at a node that does not exist is an error in `validate` and is
-drawn as a red dashed placeholder on the canvas.
+A flow step pointing at a node that does not exist is drawn as a red dashed placeholder on the
+canvas (decided, decision log 26). **Proposed:** it is also an error in `validate`.
 
 ## Diff semantics
 
@@ -101,6 +101,6 @@ drawn as a red dashed placeholder on the canvas.
 - **Modified (proposed):** for generated nodes, a change in body hash or signature. For meaning
   data, a change in any field except bookkeeping (approval dates and the like are shown in the
   inspector but do not turn a node amber).
-- **Renames (proposed):** removed + added with an identical body hash are paired as
+- **Renames (decided, decision log 26):** removed + added with an identical body hash are paired as
   renamed/moved.
 - A changed child marks its parent "contains changes" so changes are visible from higher levels.
