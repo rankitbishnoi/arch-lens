@@ -3,6 +3,8 @@
 
 mod support;
 
+use std::path::Path;
+
 use arch_core::extract::conformance::{assert_deterministic, output_digest};
 use arch_lang_java::JavaPack;
 use support::{edges, java_files_under, sample};
@@ -15,7 +17,50 @@ fn inputs() -> Vec<Vec<u8>> {
         }
     }
     out.push(b"package p; class C { void broken( { } void after(String s) { } }".to_vec());
+    // One file over each limit: size, parse steps, open scopes, one id, all ids.
+    let long = "L".repeat(16_000);
+    for source in [
+        format!("class C {{ }} //{}", " ".repeat(4 << 20)),
+        format!("class C {{ void m() {{ {} }} }}", ";".repeat(1 << 20)),
+        format!(
+            "class C {{ void m() {{ {} class L {{ }} {} }} void n() {{ class L {{ }} }} }}",
+            "{".repeat(300),
+            "}".repeat(300)
+        ),
+        format!("class C {{ void m() {{ }} class D{long}{long} {{ void n() {{ }} }} }}"),
+        format!("class {long} {{ {} }}", "void m() { } ".repeat(600)),
+    ] {
+        out.push(source.into_bytes());
+    }
     out
+}
+
+/// The version of `package` in the workspace's `Cargo.lock`.
+fn locked_version(package: &str) -> String {
+    let lock = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock");
+    let lock = std::fs::read_to_string(lock).expect("read Cargo.lock");
+    let name = format!("name = \"{package}\"");
+    let mut lines = lock.lines().skip_while(|line| *line != name).skip(1);
+    let version = lines.next().expect("a version after the name");
+    version
+        .trim_start_matches("version = ")
+        .trim_matches('"')
+        .to_owned()
+}
+
+#[test]
+fn the_parser_is_pinned_to_the_version() {
+    // The parse limit counts the parser's steps, so an upgrade can change which files are
+    // refused even when the digest below stays the same. When this fails, raise
+    // JavaPack::VERSION, then update all three values together.
+    assert_eq!(
+        (
+            JavaPack::VERSION,
+            locked_version("tree-sitter").as_str(),
+            locked_version("tree-sitter-java").as_str()
+        ),
+        (2, "0.27.2", "0.23.5")
+    );
 }
 
 #[test]
@@ -34,6 +79,6 @@ fn output_is_pinned_to_the_version() {
     // then update both values together.
     assert_eq!(
         (JavaPack::VERSION, digest.as_str()),
-        (1, "c8197dc8e8a00d7c")
+        (2, "163bcf81a96549a3")
     );
 }

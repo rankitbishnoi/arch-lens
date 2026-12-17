@@ -1,5 +1,6 @@
-//! The Java pack on input it cannot fully read: it keeps what parses, flags the file, and never
-//! panics or overflows the stack.
+//! The Java pack on input it cannot fully read: it keeps what parses, flags the file, and does not
+//! panic or recurse. This is about the pack's own code: the parser it calls is not bounded yet (see
+//! "Limits" in the crate docs), so nothing here tries to break that.
 
 mod support;
 
@@ -106,7 +107,8 @@ fn many_type_variables_blocks_and_imports_are_not_slow() {
     let chain: Vec<String> = (0..3_000)
         .map(|i| format!("T{i} extends T{}", i + 1))
         .collect();
-    let params: Vec<String> = (0..3_000).map(|i| format!("T0 a{i}")).collect();
+    // As many as fit in one id.
+    let params: Vec<String> = (0..2_000).map(|i| format!("T0 a{i}")).collect();
     let vars = format!(
         "package p; class C {{ <{}, T3000 extends Number> void m({}) {{ }} }}",
         chain.join(", "),
@@ -117,10 +119,17 @@ fn many_type_variables_blocks_and_imports_are_not_slow() {
         "{ ".repeat(20_000),
         "; } ".repeat(20_000)
     );
+    // A record header full of comments, and many compact constructors that each need it.
+    let record = format!(
+        "package p; record R(int a{}) {{ {} }}",
+        "/**/".repeat(20_000),
+        "R { } ".repeat(20_000)
+    );
     let imports: String = (0..20_000).map(|i| format!("import a.b.C{i};\n")).collect();
     let started = std::time::Instant::now();
     assert!(ids(&vars).iter().any(|id| id.contains("m(Number,Number,")));
     assert_eq!(ids(&blocks).len(), 2);
+    assert_eq!(ids(&record), ["java:p.R", "java:p.R#<init>(int)"]);
     assert_eq!(
         ids(&format!("{imports} class C {{ void m(C7 c) {{ }} }}"))[1],
         "java:C#m(a.b.C7)"
@@ -136,6 +145,37 @@ fn syntax_problems_are_capped() {
     let x = extract(source.as_bytes());
     assert!(x.is_flagged());
     assert!(x.problems.len() <= 21, "{} problems", x.problems.len());
+}
+
+#[test]
+fn other_repeated_problems_are_capped() {
+    let outside = format!("class C {{ {} }}", "C { } ".repeat(200));
+    let mut unreadable = b"import a.mod\xE8le.B; class C { ".to_vec();
+    for i in 0..200 {
+        unreadable.extend_from_slice(format!("void m{i}(B b) {{ }} ").as_bytes());
+    }
+    unreadable.push(b'}');
+    for (source, text, more) in [
+        (
+            outside.into_bytes(),
+            "a compact constructor outside a record",
+            "and 180 more compact constructors outside a record",
+        ),
+        (
+            unreadable,
+            "a name could not be read",
+            "and 180 more names that could not be read",
+        ),
+    ] {
+        let x = extract(&source);
+        let kept = x.problems.iter().filter(|p| p.message.contains(text));
+        assert_eq!(kept.count(), 20, "{:?}", x.problems);
+        assert!(
+            x.problems.iter().any(|p| p.message == more),
+            "{:?}",
+            x.problems
+        );
+    }
 }
 
 #[test]
@@ -221,7 +261,10 @@ fn deep_input_does_not_overflow() {
             }
             classes.push_str(&"} ".repeat(depth));
             let x = extract(classes.as_bytes());
-            assert_eq!(x.definitions.len(), depth);
+            // As many as the limit on open scopes allows, and one problem for the rest.
+            assert_eq!(x.definitions.len(), 256);
+            assert_eq!(x.problems.len(), 1);
+            assert!(x.problems[0].message.contains("limit of 256"));
 
             let mut blocks = String::from("package p; class B { void m() { ");
             blocks.push_str(&"{ ".repeat(10_000));
@@ -229,7 +272,10 @@ fn deep_input_does_not_overflow() {
             blocks.push_str(&"} ".repeat(10_000));
             blocks.push_str("} }");
             let x = extract(blocks.as_bytes());
-            assert!(x.definitions.iter().any(|d| d.id == "java:p.B$1Deep"));
+            let got: Vec<&str> = x.definitions.iter().map(|d| d.id.as_str()).collect();
+            assert_eq!(got, ["java:p.B", "java:p.B#m()"]);
+            assert_eq!(x.problems.len(), 1);
+            assert!(x.problems[0].message.contains("limit of 256"));
 
             let parens = format!(
                 "package p; class P {{ int m() {{ return {}1{}; }} }}",
@@ -244,11 +290,10 @@ fn deep_input_does_not_overflow() {
                 segments.join(".")
             );
             let x = extract(qualified.as_bytes());
-            assert!(
-                x.definitions
-                    .iter()
-                    .any(|d| d.id.starts_with("java:p.Q#m(s0.s1."))
-            );
+            let got: Vec<&str> = x.definitions.iter().map(|d| d.id.as_str()).collect();
+            assert_eq!(got, ["java:p.Q"]);
+            assert_eq!(x.problems.len(), 1);
+            assert!(x.problems[0].message.contains("limit of 16384 bytes"));
         })
         .expect("spawn");
     handle.join().expect("no stack overflow or panic");
