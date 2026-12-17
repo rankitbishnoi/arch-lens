@@ -596,8 +596,13 @@ macOS arm64:
   log 13).
 - A tracked `.gitignore` may be up to 1 MiB, because gix keeps about 47 times its size: one at that
   size costs 49 MiB while `WORKTREE` is walked.
-- Parsing costs about 24 times the file, for each file being parsed at that moment, so the parallel
-  indexer has to bound how many bytes it parses at once.
+- Parsing a file over 50 kB usually holds 18 to 36 times its size, and held 172 times for one valid
+  file in the JDK's tests, for each file being parsed at that moment. So the parallel indexer has to
+  bound how many bytes it parses at once.
+- Those figures are for real files. The Java pack bounds its own work (decision log 28), but not
+  yet all of tree-sitter's: a small crafted file can still use far more memory or time than this,
+  or crash the process. See 03 · Extraction and Accuracy, "Limits of
+  the Java pack".
 
 Compared with the original spec: the < 15 MB RAM target and "tree-sitter only on validate" are
 dropped because the full skeleton is generated.

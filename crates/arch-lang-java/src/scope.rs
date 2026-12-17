@@ -5,6 +5,7 @@ use std::rc::Rc;
 
 use tree_sitter::Node;
 
+use crate::limits::{IdText, NoId};
 use crate::tokens::COMMENTS;
 
 /// What kind of scope a [`Scope`] is, which decides what it declares.
@@ -26,7 +27,7 @@ pub(crate) enum ScopeKind {
 }
 
 /// A type variable as rule D writes it: its first bound, erased.
-pub(crate) type Erased = Result<Rc<str>, Unreadable>;
+pub(crate) type Erased = Result<Rc<str>, NoId>;
 
 /// One lexical scope, innermost last in the walker's stack. The maps are only looked up, never
 /// iterated, so their order cannot reach the output.
@@ -53,10 +54,6 @@ impl Scope {
 /// read, so nothing that needs it gets an ID.
 pub(crate) type Imports = HashMap<String, Option<String>>;
 
-/// A name that an ID needs could not be read: it is not valid UTF-8, or it did not parse.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Unreadable;
-
 /// What a simple name refers to.
 enum Found<'a> {
     /// A type variable, already erased.
@@ -75,22 +72,20 @@ pub(crate) struct Resolver<'a> {
     /// The open scopes, innermost last.
     pub(crate) scopes: &'a [Scope],
     pub(crate) imports: &'a Imports,
+    pub(crate) ids: &'a IdText,
 }
 
 /// The text of `node`, if it is valid UTF-8.
-pub(crate) fn text<'b>(bytes: &'b [u8], node: Node<'_>) -> Result<&'b str, Unreadable> {
+pub(crate) fn text<'b>(bytes: &'b [u8], node: Node<'_>) -> Result<&'b str, NoId> {
     bytes
         .get(node.byte_range())
         .and_then(|b| std::str::from_utf8(b).ok())
-        .ok_or(Unreadable)
+        .ok_or(NoId::Unreadable)
 }
 
 /// The type identifiers of a (possibly qualified, possibly generic) type name, in order, leaving
 /// out type arguments and annotations. `Outer<String>.Inner` gives `["Outer", "Inner"]`.
-pub(crate) fn type_segments<'b>(
-    bytes: &'b [u8],
-    node: Node<'_>,
-) -> Result<Vec<&'b str>, Unreadable> {
+pub(crate) fn type_segments<'b>(bytes: &'b [u8], node: Node<'_>) -> Result<Vec<&'b str>, NoId> {
     let mut out = Vec::new();
     let mut cursor = node.walk();
     loop {
@@ -146,8 +141,8 @@ impl<'a> Resolver<'a> {
         }
     }
 
-    /// `type_node` written by rule D, as seen from the innermost scope.
-    pub(crate) fn render(&self, type_node: Node<'_>) -> Result<String, Unreadable> {
+    /// Appends `type_node` to `out`, written by rule D as seen from the innermost scope.
+    pub(crate) fn render(&self, type_node: Node<'_>, out: &mut String) -> Result<(), NoId> {
         let mut node = type_node;
         let mut dims = 0usize;
         loop {
@@ -174,33 +169,50 @@ impl<'a> Resolver<'a> {
             }
         }
         let segments = type_segments(self.bytes, node)?;
-        let mut written = if segments.is_empty() {
+        if segments.is_empty() {
             // A primitive type.
-            text(self.bytes, node)?.split_whitespace().collect()
+            for word in text(self.bytes, node)?.split_whitespace() {
+                self.ids.push(out, word)?;
+            }
         } else {
-            self.name(&segments)?
-        };
-        for _ in 0..dims {
-            written.push_str("[]");
+            self.name(&segments, out)?;
         }
-        Ok(written)
+        self.brackets(dims, out)
     }
 
-    /// A type name given as its segments.
-    fn name(&self, segments: &[&str]) -> Result<String, Unreadable> {
+    /// Appends `[]` once per array dimension.
+    pub(crate) fn brackets(&self, dims: usize, out: &mut String) -> Result<(), NoId> {
+        for _ in 0..dims {
+            self.ids.push(out, "[]")?;
+        }
+        Ok(())
+    }
+
+    /// Appends a type name given as its segments.
+    fn name(&self, segments: &[&str], out: &mut String) -> Result<(), NoId> {
         let Some((first, rest)) = segments.split_first() else {
-            return Err(Unreadable);
+            return Err(NoId::Unreadable);
         };
         match self.lookup(first) {
-            Found::Var(erased) if rest.is_empty() => erased.clone().map(|e| e.to_string()),
-            Found::Import(Some(full)) => {
-                let mut parts = vec![full];
-                parts.extend(rest);
-                Ok(parts.join("."))
+            Found::Var(erased) if rest.is_empty() => {
+                return self.ids.push(out, erased.as_ref().map_err(|e| *e)?);
             }
-            Found::Import(None) => Err(Unreadable),
-            Found::Var(_) | Found::InFile | Found::Unknown => Ok(segments.join(".")),
+            Found::Import(Some(full)) => self.ids.push(out, full)?,
+            Found::Import(None) => return Err(NoId::Unreadable),
+            Found::Var(_) | Found::InFile | Found::Unknown => self.ids.push(out, first)?,
         }
+        for segment in rest {
+            self.ids.push(out, ".")?;
+            self.ids.push(out, segment)?;
+        }
+        Ok(())
+    }
+
+    /// The bound of a type variable, written by rule D.
+    fn erased(&self, bound: Node<'_>) -> Erased {
+        let mut out = String::new();
+        self.render(bound, &mut out)?;
+        Ok(Rc::from(out))
     }
 
     /// Erases the type variables one declaration declares, given with their first bounds. The
@@ -241,9 +253,9 @@ impl<'a> Resolver<'a> {
                 match segments.as_slice() {
                     [single] => match own.get_key_value(single) {
                         Some((key, _)) => current = key,
-                        None => break self.render(bound).map(Rc::from),
+                        None => break self.erased(bound),
                     },
-                    _ => break self.render(bound).map(Rc::from),
+                    _ => break self.erased(bound),
                 }
             };
             for link in chain {

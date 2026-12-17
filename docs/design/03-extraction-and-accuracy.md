@@ -12,11 +12,13 @@
   blob hash is computed from them, so an unchanged file keeps the hash it has at the ref and is
   not parsed again. A file deleted from disk counts as deleted. Decided 2026-12-11.
 - A file over **4 MiB** is not loaded (decision log 27): it is flagged with its size, and the run
-  goes on. Listing `WORKTREE` still hashes it, in pieces. Of about 174,000 `.java` files in 13 public repositories (four of the lists were cut
-  short), one is larger: a generated 12.6 MB file in Apache Hive. Parsing sets this number, not
-  reading. The Java pack's process grew by about 24 times the file size on valid files of 2.75 and
-  5.5 MB, so one 4 MiB file should take about 96 MiB while it is parsed, and each one parsed at
-  the same time as much again. An `.arch` file may be up to 1 MiB.
+  goes on. Listing `WORKTREE` still hashes it, in pieces. Of 275,093 `.java` files in 13 public repositories,
+  one is larger: a generated 12.6 MB file in Apache Hive. Parsing sets this number, not reading.
+  The parser holds 18 times the file size for a typical file over 50 kB and 36 times at the 99th
+  percentile, but a valid 131 KB file in the JDK's tests reached 172 times. So one 4 MiB file
+  usually takes 70 to 150 MiB while it is parsed, sometimes far more, and each one parsed at the
+  same time adds its own. An `.arch` file may be up to 1 MiB.
+- The Java pack limits what one file may cost (decision log 28). See "Limits of the Java pack".
 - Each parsed file's result is stored in the **on-disk index** keyed by blob content hash, so an
   unchanged file is never parsed twice, across refs and runs. The index also holds the symbol
   table used to resolve call edges, and a full-text table for search.
@@ -28,6 +30,32 @@
   only changed files are parsed. Diffs between refs compare only the files git reports as changed.
 - Extraction sits behind a trait so a more precise source (e.g. SCIP) could be added later
   without rewriting the engine. Not planned.
+
+### Limits of the Java pack
+
+Constants in the pack, checked against the same 275,093 files (2026-12-16):
+
+| What | Limit | Largest in a real file up to 4 MiB | Over it |
+|---|---|---|---|
+| Size of the file | 4 MiB | one file is larger | Refused: a pack error |
+| Parser steps | 4,000,000 | 1,963,000 (`Hbase.java`, generated, 2.75 MB) | Refused: a pack error |
+| Scopes open at once | 256 | 170 (a parser test); the next is 40 | Definitions in deeper scopes are left out: one problem |
+| Length of one ID | 16 KiB | 5,402 bytes | That definition is left out, with everything inside it if it is a type: one problem |
+| ID text of the whole file | 16 MiB | 1.26 MB of IDs and parent IDs | Refused: a pack error |
+
+- The size limit repeats the reader's, for a caller that passes bytes directly. A file the reader
+  refuses is reported as unreadable and never stored. A pack error is stored, and the file is not
+  tried again until the pack's version changes. Raising the reader's limit does not raise the
+  pack's.
+- Every message names its limit, and the run goes on to the next file.
+- The pack's own memory, with core's checks, stayed under 50 MiB on 14 files of about 1 MB with long
+  names, packages, imports and type bounds. The most it was seen to take is on a file packed with
+  the shortest possible definitions: about 240 MiB for 1 MiB, and about 257 MiB for 1.27 MiB, just
+  before the step limit refuses it.
+- **The parser is not bounded yet.** tree-sitter counts its steps, but that count does not cover
+  everything it does. A small crafted file, within every limit above, can still make ArchLens
+  hang, run out of memory or crash. That has to be fixed before the 0.1.0 release. Until
+  then, treat reading a repository you do not trust as something that can take the process down.
 
 ## Language packs
 

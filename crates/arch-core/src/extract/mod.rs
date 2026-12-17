@@ -22,7 +22,11 @@
 //!   whole process, not just the run. Input that cannot be handled is returned as a
 //!   [`PackError`], or as [`Problem`]s next to whatever could be recovered.
 //! - **It bounds its own work.** Walk syntax trees iteratively or with a depth limit, since a
-//!   stack overflow aborts in every build profile, and bound the time a parse may take.
+//!   stack overflow aborts in every build profile, and limit the work a parse may take and the
+//!   size of what comes out. Count that work in something other than time: a time limit would
+//!   give the same bytes different results on different machines. **The Java pack does not fully
+//!   meet this or the rule above yet:** it limits its own work, but not its parser's, so a small
+//!   crafted file can still hang or crash the process. Its crate docs say more, under "Limits".
 //!
 //! # Checks core applies
 //!

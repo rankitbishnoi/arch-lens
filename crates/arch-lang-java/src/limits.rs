@@ -1,0 +1,584 @@
+//! What one file may cost the pack. See "Limits" in the crate docs.
+
+use std::cell::Cell;
+
+/// How many steps the parser takes between two reports of its progress.
+const STEPS_PER_CHECK: usize = 100;
+
+/// The most one file may take. Stored results depend on these values, so a change to one needs a
+/// new [`JavaPack::VERSION`](crate::JavaPack::VERSION).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Limits {
+    /// The size of the file in bytes, a byte order mark included.
+    pub(crate) file_bytes: usize,
+    /// How often the parser may report progress, once per [`STEPS_PER_CHECK`] steps.
+    pub(crate) parse_checks: usize,
+    /// Scopes open at once, the file itself not counted.
+    pub(crate) open_scopes: usize,
+    /// The length of one id in bytes.
+    pub(crate) id_bytes: usize,
+    /// All the id text written for the file in bytes: ids, parent ids, parameter types and
+    /// erased bounds, whether or not they end up in the output.
+    pub(crate) id_text_bytes: usize,
+}
+
+/// The limits the pack runs with.
+pub(crate) const LIMITS: Limits = Limits {
+    file_bytes: 4 << 20,
+    parse_checks: 40_000,
+    open_scopes: 256,
+    id_bytes: 16 << 10,
+    id_text_bytes: 16 << 20,
+};
+
+impl Limits {
+    /// The parse limit in steps.
+    pub(crate) fn parse_steps(&self) -> usize {
+        self.parse_checks.saturating_mul(STEPS_PER_CHECK)
+    }
+}
+
+/// Why a name or an id cannot be written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NoId {
+    /// It is not valid UTF-8, or it did not parse.
+    Unreadable,
+    /// It would take an id over its limit, or the file over its total.
+    TooLong,
+}
+
+/// Writes id text, and counts it. Everything that ends up in an id goes through [`push`], which
+/// checks the limits before it copies anything.
+///
+/// [`push`]: IdText::push
+#[derive(Debug)]
+pub(crate) struct IdText {
+    limits: Limits,
+    written: Cell<usize>,
+}
+
+impl IdText {
+    pub(crate) fn new(limits: Limits) -> Self {
+        Self {
+            limits,
+            written: Cell::new(0),
+        }
+    }
+
+    /// Appends `piece` to `out`, which holds an id or a part of one.
+    pub(crate) fn push(&self, out: &mut String, piece: &str) -> Result<(), NoId> {
+        if out.len().saturating_add(piece.len()) > self.limits.id_bytes {
+            return Err(NoId::TooLong);
+        }
+        self.written
+            .set(self.written.get().saturating_add(piece.len()));
+        if self.is_over() {
+            return Err(NoId::TooLong);
+        }
+        out.push_str(piece);
+        Ok(())
+    }
+
+    /// Whether the file went over its total. Nothing more is written once it has.
+    pub(crate) fn is_over(&self) -> bool {
+        self.written.get() > self.limits.id_text_bytes
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! Where each limit falls, with limits small enough to see. `tests/limits.rs` has the real
+    //! values.
+
+    use arch_core::extract::{Definition, FileExtraction};
+
+    use super::{LIMITS, Limits};
+    use crate::walk;
+
+    fn extract(source: &str, limits: &Limits) -> FileExtraction {
+        walk::extract(source.as_bytes(), limits).expect("within the limits")
+    }
+
+    fn refused(source: &str, limits: &Limits) -> bool {
+        walk::extract(source.as_bytes(), limits).is_err()
+    }
+
+    fn ids(x: &FileExtraction) -> Vec<&str> {
+        let mut ids: Vec<&str> = x.definitions.iter().map(|d| d.id.as_str()).collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    fn problems(x: &FileExtraction) -> Vec<(&str, Option<u32>)> {
+        x.problems
+            .iter()
+            .map(|p| (p.message.as_str(), p.line))
+            .collect()
+    }
+
+    /// The fewest progress checks `source` can be parsed with.
+    fn checks_needed(source: &str) -> usize {
+        let (mut low, mut high) = (0, LIMITS.parse_checks);
+        while low < high {
+            let parse_checks = low.midpoint(high);
+            if refused(
+                source,
+                &Limits {
+                    parse_checks,
+                    ..LIMITS
+                },
+            ) {
+                low = parse_checks + 1;
+            } else {
+                high = parse_checks;
+            }
+        }
+        low
+    }
+
+    fn repeat(n: usize, unit: impl Fn(usize) -> String) -> String {
+        (0..n).map(unit).collect()
+    }
+
+    #[test]
+    fn the_step_count_is_the_same_everywhere() {
+        // CI runs this on Linux x86_64 and macOS arm64. A count that differs between them would
+        // give one file two results. When a count changes because tree-sitter or tree-sitter-java
+        // was upgraded, raise JavaPack::VERSION with it: the limit now falls elsewhere.
+        let statements = repeat(3_000, |i| format!("a{i} = {i};\n"));
+        let methods = repeat(500, |i| {
+            format!(
+                "@A(\"{i}\") public <T extends B<T>> Map<String, T> m{i}(int[] a, T... b) throws E {{ return f(a).g(b); }}\n"
+            )
+        });
+        let concat = format!("\"a\"{}", repeat(2_000, |i| format!(" + \"{i}\"")));
+        let bodies = repeat(300, |i| {
+            format!(
+                "Object o{i} = new O() {{ int k(int x) {{ return switch (x) {{ case 1 -> {{ yield 2; }} default -> h(y -> y + (x < 3 ? 1 : 2)); }}; }} }};\n"
+            )
+        });
+        // An everyday mistake, many times over.
+        let typos = repeat(300, |i| {
+            format!("class C{i} {{ int x = ; void m() {{ }} }}\n")
+        });
+        let counts = [
+            format!("class C {{ void m() {{ {statements} }} }}"),
+            format!("class C {{ {methods} }}"),
+            format!("class C {{ String s = {concat}; }}"),
+            format!("class C {{ {bodies} }}"),
+            typos,
+        ]
+        .map(|source| checks_needed(&source));
+        assert_eq!(counts, [601, 860, 360, 606, 258]);
+    }
+
+    #[test]
+    fn a_parse_can_stop_anywhere() {
+        let source = format!(
+            "class C {{ {} }}",
+            repeat(100, |i| format!("void m{i}(String s) {{ f(s + {i}); }} "))
+        );
+        let needed = checks_needed(&source);
+        assert!(needed > 20, "only {needed} places to stop");
+        let whole = extract(&source, &LIMITS);
+        for parse_checks in 0..needed {
+            let stopped = Limits {
+                parse_checks,
+                ..LIMITS
+            };
+            let error = walk::extract(source.as_bytes(), &stopped).expect_err("stopped");
+            assert_eq!(
+                error.message,
+                format!(
+                    "parsing the file takes more than the limit of {} steps",
+                    parse_checks * 100
+                )
+            );
+            // Nothing of the stopped parse reaches the next file.
+            assert_eq!(ids(&extract("class D { }", &LIMITS)), ["java:D"]);
+        }
+        let enough = Limits {
+            parse_checks: needed,
+            ..LIMITS
+        };
+        assert_eq!(extract(&source, &enough), whole);
+    }
+
+    #[test]
+    fn scopes_past_the_limit_are_left_out() {
+        let limits = Limits {
+            open_scopes: 8,
+            ..LIMITS
+        };
+        let nest = |n: usize, open: &str, inside: &str, close: &str| {
+            format!("{}{inside}{}", open.repeat(n), close.repeat(n))
+        };
+        // The scopes around the innermost one: the class, the method and its body.
+        let blocks = |n| {
+            format!(
+                "class C {{ void m() {{\n{} }}\n void after() {{ }} }}",
+                nest(n, "{ ", "class Deep { }", " }")
+            )
+        };
+        // Each lambda is two scopes, itself and its block.
+        let lambdas = |n| {
+            format!(
+                "class C {{ void m() {{\n{} }}\n void after() {{ }} }}",
+                nest(n, "f(() -> { ", "g();", " });")
+            )
+        };
+        let classes = |n| format!("\n{}", nest(n, "class C { ", "", "}"));
+        let one = [(
+            "scopes are nested past the limit of 8 in 1 place; the definitions there are left out",
+            Some(1),
+        )];
+
+        for n in [3, 4] {
+            let x = extract(&blocks(n), &limits);
+            assert_eq!(
+                ids(&x),
+                ["java:C", "java:C#after()", "java:C#m()", "java:C$1Deep"]
+            );
+            assert!(!x.is_flagged());
+        }
+        for n in [5, 6, 50] {
+            let x = extract(&blocks(n), &limits);
+            assert_eq!(ids(&x), ["java:C", "java:C#after()", "java:C#m()"]);
+            assert_eq!(problems(&x), one);
+        }
+
+        assert!(!extract(&lambdas(2), &limits).is_flagged());
+        let x = extract(&lambdas(3), &limits);
+        assert_eq!(ids(&x), ["java:C", "java:C#after()", "java:C#m()"]);
+        assert_eq!(problems(&x), one);
+
+        for n in [7, 8] {
+            let x = extract(&classes(n), &limits);
+            assert_eq!(x.definitions.len(), n);
+            assert!(!x.is_flagged());
+        }
+        for n in [9, 50] {
+            let x = extract(&classes(n), &limits);
+            assert_eq!(x.definitions.len(), 8);
+            assert_eq!(problems(&x), one);
+        }
+
+        // Two deep places: one problem, at the first.
+        let twice = format!("{}\n{}", blocks(5), blocks(6).replace("class C", "class D"));
+        assert_eq!(
+            problems(&extract(&twice, &limits)),
+            [(
+                "scopes are nested past the limit of 8 in 2 places; the definitions there are left out",
+                Some(1)
+            )]
+        );
+    }
+
+    #[test]
+    fn every_kind_of_scope_counts() {
+        // Each source with its deepest nesting, and what is left one scope short of that.
+        let anonymous = "class C { Object a = new Object() { Object b = new Object() { Object c = new Object() { }; }; }; }";
+        let switches = "class C { void m(int x) { switch (x) { case 1: switch (x) { case 2: switch (x) { case 3: ; } } } } }";
+        let member = "class A { class B { class C { void m() { } } } }";
+        let constructor = "class C { C() { } }";
+        let lambda = "class C { Object f = a -> b -> c -> 1; }";
+        for (source, deepest, kept) in [
+            (anonymous, 4, 1),
+            (switches, 6, 2),
+            (member, 5, 4),
+            (constructor, 3, 2),
+            (lambda, 4, 1),
+        ] {
+            let at = |open_scopes| {
+                extract(
+                    source,
+                    &Limits {
+                        open_scopes,
+                        ..LIMITS
+                    },
+                )
+            };
+            assert!(!at(deepest).is_flagged(), "{source}");
+            let x = at(deepest - 1);
+            assert_eq!(x.problems.len(), 1, "{source}: {:?}", x.problems);
+            assert_eq!(x.definitions.len(), kept, "{source}: {:?}", ids(&x));
+        }
+        // A method past the limit is left out, not only what is inside it.
+        let limits = Limits {
+            open_scopes: 3,
+            ..LIMITS
+        };
+        assert_eq!(
+            ids(&extract(member, &limits)),
+            ["java:A", "java:A$B", "java:A$B$C"]
+        );
+        // A part that did not parse counts too: here it and the block after it are each the
+        // fourth.
+        let broken = extract("class C { void m() {\n R { } } }", &limits);
+        let places = broken
+            .problems
+            .iter()
+            .find(|p| p.message.contains("limit of 3"));
+        assert!(
+            places.is_some_and(|p| p.message.contains("in 2 places")),
+            "{:?}",
+            broken.problems
+        );
+    }
+
+    #[test]
+    fn limits_hold_on_files_that_do_not_parse() {
+        // Every seventh prefix of a few small files, under limits that cut into them. Whatever
+        // comes out must be what comes out with no limit, less some.
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/java-edges/p");
+        for name in ["Kinds", "Locals", "Names", "Overloads", "Shadow"] {
+            let source = std::fs::read(format!("{dir}/{name}.java")).expect("read a fixture");
+            for end in (0..=source.len()).step_by(7) {
+                let part = &source[..end];
+                let whole = walk::extract(part, &LIMITS).expect("within the limits");
+                for (open_scopes, id_bytes) in [(1, 64), (3, 64), (256, 12), (256, 20), (4, 20)] {
+                    let limits = Limits {
+                        open_scopes,
+                        id_bytes,
+                        ..LIMITS
+                    };
+                    let x = walk::extract(part, &limits).expect("within the limits");
+                    let written = |id: &str| whole.definitions.iter().find(|w| w.id == id);
+                    let kept = |id: &str| x.definitions.iter().any(|d| d.id == id);
+                    // The same definition, with the nearest one that was kept as its parent.
+                    let known = |d: &Definition| {
+                        let Some(w) = written(&d.id) else {
+                            return false;
+                        };
+                        let mut parent = w.parent.as_deref();
+                        while let Some(id) = parent.filter(|id| !kept(id)) {
+                            parent = written(id).and_then(|p| p.parent.as_deref());
+                        }
+                        d.lines == w.lines && d.parent.as_deref() == parent
+                    };
+                    assert!(
+                        x.definitions.iter().all(known),
+                        "{name} to {end}, {open_scopes} scopes, {id_bytes} bytes: {:?}",
+                        ids(&x)
+                    );
+                    assert!(
+                        x.definitions.len() == whole.definitions.len()
+                            || x.problems.iter().any(|p| p.message.contains("limit of")),
+                        "{name} to {end}: something is missing and nothing says so"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_change_below_the_scope_limit_changes_the_body_hash() {
+        let limits = Limits {
+            open_scopes: 4,
+            ..LIMITS
+        };
+        let hash = |inside: &str| {
+            let source = format!("class C {{ void m() {{ {{ {{ {{ {inside} }} }} }} }} }}");
+            let x = extract(&source, &limits);
+            assert_eq!(x.problems.len(), 1);
+            let m: Option<&Definition> = x.definitions.iter().find(|d| d.id == "java:C#m()");
+            m.expect("the method is kept").body_hash.expect("a body")
+        };
+        let before = hash("class L { int f() { return 1; } }");
+        assert_eq!(
+            before,
+            hash("class L {  int f() {\n return 1; /* same */ } }")
+        );
+        assert_ne!(before, hash("class L { int f() { return 2; } }"));
+    }
+
+    #[test]
+    fn local_types_below_the_scope_limit_keep_their_numbers() {
+        // Three local types called L belong to C before the last one. The two inside another
+        // class belong to that class, not to C.
+        let source = "class C {
+            void m() { { { {
+                class L { void x() { class L { } } }
+                Object o = new Object() { void y() { class L { } } };
+                { class L { } }
+            } } } }
+            void n() { { { class L { } } } }
+            void after() { class L { } }
+        }";
+        let all = extract(source, &LIMITS);
+        assert!(!all.is_flagged());
+        assert!(ids(&all).contains(&"java:C$4L"));
+        for open_scopes in 3..7 {
+            let limits = Limits {
+                open_scopes,
+                ..LIMITS
+            };
+            let x = extract(source, &limits);
+            assert_eq!(x.problems.len(), 1, "{open_scopes}");
+            let last = x.definitions.iter().find(|d| d.id == "java:C$4L");
+            if open_scopes > 3 {
+                assert_eq!(last.map(|d| d.lines.start), Some(7), "{open_scopes}");
+            }
+            assert!(
+                x.definitions.iter().all(|d| all
+                    .definitions
+                    .iter()
+                    .any(|a| (&a.id, &a.lines) == (&d.id, &d.lines))),
+                "{open_scopes}: {:?}",
+                ids(&x)
+            );
+        }
+    }
+
+    const SHORT_IDS: Limits = Limits {
+        id_bytes: 64,
+        ..LIMITS
+    };
+
+    #[test]
+    fn an_id_over_the_limit_is_left_out() {
+        // Each source is padded so that its longest id has exactly the length asked for.
+        type Source = fn(&str) -> String;
+        let cases: [(&str, usize, Source); 8] = [
+            ("type name", "java:".len(), |pad| {
+                format!("class Keep {{ }}\nclass {pad} {{ }}")
+            }),
+            ("method name", "java:Keep#()".len(), |pad| {
+                format!("class Keep {{\nvoid {pad}() {{ }} }}")
+            }),
+            ("import", "java:Keep#m(a..B)".len(), |pad| {
+                format!("import a.{pad}.B; class Keep {{\nvoid m(B b) {{ }} }}")
+            }),
+            ("imported segment", "java:Keep#m(a..B.C)".len(), |pad| {
+                format!("import a.{pad}.B; class Keep {{\nvoid m(B.C b) {{ }} }}")
+            }),
+            ("method bound", "java:Keep#m(a.)".len(), |pad| {
+                format!("class Keep {{\n<T extends a.{pad}> void m(T t) {{ }} }}")
+            }),
+            ("class bound", "java:Keep#m(a.)".len(), |pad| {
+                format!("class Keep<U extends T, T extends a.{pad}> {{\nvoid m(U t) {{ }} }}")
+            }),
+            (
+                "parameters",
+                "java:Keep#(int,int,long,int,int)".len(),
+                |pad| {
+                    format!(
+                        "class Keep {{\nvoid {pad}(int a, int b, long c, int d, int e) {{ }} }}"
+                    )
+                },
+            ),
+            ("array brackets", "java:Keep#(int[][][][])".len(), |pad| {
+                format!("class Keep {{\nvoid {pad}(int[][]... a[]) {{ }} }}")
+            }),
+        ];
+        for (what, fixed, source) in cases {
+            let at = extract(&source(&"x".repeat(64 - fixed)), &SHORT_IDS);
+            assert_eq!(at.definitions.len(), 2, "{what}: {:?}", ids(&at));
+            assert_eq!(
+                at.definitions.iter().map(|d| d.id.len()).max(),
+                Some(64),
+                "{what}: {:?}",
+                ids(&at)
+            );
+            assert!(!at.is_flagged(), "{what}");
+
+            let over = extract(&source(&"x".repeat(65 - fixed)), &SHORT_IDS);
+            assert_eq!(ids(&over), ["java:Keep"], "{what}");
+            assert_eq!(
+                problems(&over),
+                [(
+                    "an id would be longer than the limit of 64 bytes in 1 place; the definitions that need it are left out, with everything inside a type",
+                    Some(1)
+                )],
+                "{what}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_package_over_the_limit_leaves_nothing() {
+        let source = |len: usize| {
+            format!(
+                "package {}; class C {{ void m() {{ }} }} class D {{ }}",
+                "p".repeat(len)
+            )
+        };
+        // "java:" and ".C" leave room for 57 bytes, and for no method.
+        let x = extract(&source(57), &SHORT_IDS);
+        assert_eq!(x.definitions.len(), 2);
+        assert_eq!(x.problems.len(), 1);
+        for len in [58, 64, 65] {
+            let x = extract(&source(len), &SHORT_IDS);
+            assert!(x.definitions.is_empty(), "{len}: {:?}", ids(&x));
+            assert_eq!(x.problems.len(), 1, "{len}");
+            assert_eq!(x.namespace.is_some(), len <= 64, "{len}");
+        }
+    }
+
+    #[test]
+    fn a_type_over_the_limit_takes_its_members_with_it() {
+        let long = "L".repeat(64);
+        let source = format!(
+            "class Outer {{
+                class {long} {{ void m() {{ class In {{ }} }} class Member {{ void n() {{ }} }} }}
+                void {long}() {{ class Local {{ }} }}
+                void k() {{ Runnable r = () -> {{ class {long} {{ }} }}; }}
+                class Also {{ }}
+            }}"
+        );
+        let x = extract(&source, &SHORT_IDS);
+        // A method that is too long is left out alone: its local types do not carry its name.
+        assert_eq!(
+            ids(&x),
+            [
+                "java:Outer",
+                "java:Outer#k()",
+                "java:Outer$1Local",
+                "java:Outer$Also"
+            ]
+        );
+        assert!(
+            x.definitions
+                .iter()
+                .all(|d| d.parent.as_deref() == (d.id != "java:Outer").then_some("java:Outer"))
+        );
+        // The class and the method. The one in the lambda is not a definition at any length.
+        assert_eq!(
+            problems(&x),
+            [(
+                "an id would be longer than the limit of 64 bytes in 2 places; the definitions that need it are left out, with everything inside a type",
+                Some(1)
+            )]
+        );
+    }
+
+    #[test]
+    fn id_text_is_counted_to_the_byte() {
+        // Ids, parent ids and parameter types, one piece per line of each sum.
+        let method = "class C { void m(int a) { } }";
+        let method_total = "java:C".len() + "int".len() + "java:C#m(int)".len() + "java:C".len();
+        // A record header is worked out once, however many compact constructors use it.
+        let record = "record R(String s) { R { } R { } }";
+        let record_total =
+            "java:R".len() + "String".len() + 2 * ("java:R#<init>(String)".len() + "java:R".len());
+        // A bound is written once for its variable and once for each use.
+        let bound = "class C<T extends Number> { void m(T a, T b) { } }";
+        let bound_total = "java:C".len()
+            + "Number".len()
+            + "Number,Number".len()
+            + "java:C#m(Number,Number)".len()
+            + "java:C".len();
+        for (source, total) in [
+            (method, method_total),
+            (record, record_total),
+            (bound, bound_total),
+        ] {
+            let limits = |id_text_bytes| Limits {
+                id_text_bytes,
+                ..LIMITS
+            };
+            assert!(!extract(source, &limits(total)).is_flagged(), "{source}");
+            assert!(refused(source, &limits(total - 1)), "{source}");
+        }
+    }
+}

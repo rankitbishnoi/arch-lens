@@ -1,20 +1,20 @@
 //! One pass over the syntax tree, in source order, with an explicit stack and no recursion.
 
 use std::collections::{HashMap, HashSet};
-use std::ops::Range;
+use std::ops::{ControlFlow, Range};
+use std::rc::Rc;
 
 use arch_core::extract::{
     BodyHash, Definition, DefinitionKind, FileExtraction, PackError, Problem, Visibility,
 };
-use tree_sitter::{Node, Parser, Tree};
+use tree_sitter::{Node, ParseOptions, ParseState, Parser, Tree};
 
-use crate::scope::{
-    Imports, Resolver, Scope, ScopeKind, Unreadable, dimension_count, text, type_segments,
-};
+use crate::limits::{IdText, Limits, NoId};
+use crate::scope::{Imports, Resolver, Scope, ScopeKind, dimension_count, text, type_segments};
 use crate::tokens::{ATOMIC, Body, COMMENTS, Signature};
 
-/// Syntax problems kept per file; the rest are counted in one more problem.
-const MAX_SYNTAX_PROBLEMS: usize = 20;
+/// Problems of one sort kept per file; the rest are counted in one more problem.
+const MAX_REPEATED_PROBLEMS: usize = 20;
 
 const TYPE_KINDS: [&str; 5] = [
     "class_declaration",
@@ -40,20 +40,60 @@ const MEMBER_PARENTS: [&str; 5] = [
     "annotation_type_body",
 ];
 
-/// Extracts one file.
-pub(crate) fn extract(bytes: &[u8]) -> Result<FileExtraction, PackError> {
+/// Extracts one file, within `limits`.
+pub(crate) fn extract(bytes: &[u8], limits: &Limits) -> Result<FileExtraction, PackError> {
+    if bytes.len() > limits.file_bytes {
+        return Err(PackError::new(format!(
+            "the file is {} bytes, over the limit of {}",
+            bytes.len(),
+            limits.file_bytes
+        )));
+    }
     let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+    let tree = parse(bytes, limits)?;
+    let root = tree.root_node();
+    let mut walker = Walker::new(bytes, root, limits);
+    walker.run(root);
+    if walker.ids.is_over() {
+        return Err(PackError::new(format!(
+            "the ids in the file take more than the limit of {} bytes",
+            limits.id_text_bytes
+        )));
+    }
+    Ok(walker.finish(root))
+}
+
+/// Parses `bytes`, and gives up once the parser has taken more steps than allowed.
+///
+/// The parser is made for this call and dropped with it: one that was stopped would carry on
+/// with the old file on its next parse.
+fn parse(bytes: &[u8], limits: &Limits) -> Result<Tree, PackError> {
     let mut parser = Parser::new();
     parser
         .set_language(&tree_sitter_java::LANGUAGE.into())
         .map_err(|e| PackError::new(format!("the Java grammar cannot be loaded: {e}")))?;
-    let tree: Tree = parser
-        .parse(bytes, None)
-        .ok_or_else(|| PackError::new("the parser returned no syntax tree"))?;
-    let root = tree.root_node();
-    let mut walker = Walker::new(bytes, root);
-    walker.run(root);
-    Ok(walker.finish(root))
+    let mut checks = 0usize;
+    let mut progress = |_: &ParseState| {
+        checks = checks.saturating_add(1);
+        if checks > limits.parse_checks {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    };
+    let tree = parser.parse_with_options(
+        &mut |at, _| bytes.get(at..).unwrap_or_default(),
+        None,
+        Some(ParseOptions::new().progress_callback(&mut progress)),
+    );
+    match tree {
+        Some(tree) => Ok(tree),
+        None if checks > limits.parse_checks => Err(PackError::new(format!(
+            "parsing the file takes more than the limit of {} steps",
+            limits.parse_steps()
+        ))),
+        None => Err(PackError::new("the parser returned no syntax tree")),
+    }
 }
 
 /// A definition being built while the walk is inside it.
@@ -102,14 +142,50 @@ struct Frame<'t> {
     broken: bool,
     class_like: Option<ClassLike<'t>>,
     def: Option<Pending>,
+    /// The one frame past the limit on open scopes. Nothing below it opens a frame.
+    sealed: bool,
+    /// For a record: its header's parameter types, worked out at its first compact constructor.
+    header: Option<Result<Rc<str>, NoId>>,
     /// The index of the innermost class-like frame, this one included.
     class_at: Option<usize>,
     /// The index of the innermost frame with a definition, this one included.
     def_at: Option<usize>,
 }
 
+/// How often one limit was passed, and the first line where it was.
+#[derive(Default)]
+struct Passed {
+    places: usize,
+    line: Option<u32>,
+}
+
+impl Passed {
+    fn at(&mut self, node: Node<'_>) {
+        if self.places == 0 {
+            self.line = line_of(node);
+        }
+        self.places = self.places.saturating_add(1);
+    }
+
+    /// The problem to report, if the limit was passed at all.
+    fn problem(&self, message: impl FnOnce(&str) -> String) -> Option<Problem> {
+        let places = match self.places {
+            0 => return None,
+            1 => "1 place".to_owned(),
+            n => format!("{n} places"),
+        };
+        let problem = Problem::new(message(&places));
+        Some(match self.line {
+            Some(line) => problem.at_line(line),
+            None => problem,
+        })
+    }
+}
+
 struct Walker<'b, 't> {
     bytes: &'b [u8],
+    limits: Limits,
+    ids: IdText,
     package: Option<String>,
     imports: Imports,
     frames: Vec<Frame<'t>>,
@@ -120,12 +196,21 @@ struct Walker<'b, 't> {
     definitions: Vec<Definition>,
     problems: Vec<Problem>,
     syntax_problems: usize,
+    unreadable_names: usize,
+    stray_constructors: usize,
+    lines_out_of_range: usize,
+    scopes_too_deep: Passed,
+    ids_too_long: Passed,
+    /// Below the scope limit: the outermost class-like node the walk is inside, by node id.
+    class_below_limit: Option<usize>,
 }
 
 impl<'b, 't> Walker<'b, 't> {
-    fn new(bytes: &'b [u8], root: Node<'t>) -> Self {
+    fn new(bytes: &'b [u8], root: Node<'t>, limits: &Limits) -> Self {
         let mut walker = Self {
             bytes,
+            limits: *limits,
+            ids: IdText::new(*limits),
             package: None,
             imports: HashMap::new(),
             frames: Vec::new(),
@@ -134,6 +219,12 @@ impl<'b, 't> Walker<'b, 't> {
             definitions: Vec::new(),
             problems: Vec::new(),
             syntax_problems: 0,
+            unreadable_names: 0,
+            stray_constructors: 0,
+            lines_out_of_range: 0,
+            scopes_too_deep: Passed::default(),
+            ids_too_long: Passed::default(),
+            class_below_limit: None,
         };
         let mut file = Scope::new(ScopeKind::File);
         let mut poisoned = false;
@@ -145,9 +236,14 @@ impl<'b, 't> Walker<'b, 't> {
                         walker.unreadable(child);
                         poisoned = true;
                     }
+                    // Every id holds the package, so none of them would fit.
+                    Ok(name) if name.len() > limits.id_bytes => {
+                        walker.ids_too_long.at(child);
+                        poisoned = true;
+                    }
                     Ok(name) if !name.is_empty() => walker.package = Some(name),
                     Ok(_) => {}
-                    Err(Unreadable) => {
+                    Err(_) => {
                         walker.unreadable(child);
                         poisoned = true;
                     }
@@ -170,6 +266,8 @@ impl<'b, 't> Walker<'b, 't> {
             excluded: false,
             poisoned,
             broken: false,
+            sealed: false,
+            header: None,
             class_like: None,
             def: None,
             class_at: None,
@@ -180,7 +278,7 @@ impl<'b, 't> Walker<'b, 't> {
     }
 
     /// The identifiers under `node`, joined with dots.
-    fn dotted_name(&self, node: Node<'_>) -> Result<String, Unreadable> {
+    fn dotted_name(&self, node: Node<'_>) -> Result<String, NoId> {
         let mut cursor = node.walk();
         let named = node
             .named_children(&mut cursor)
@@ -219,9 +317,10 @@ impl<'b, 't> Walker<'b, 't> {
         self.imports.entry(simple.to_owned()).or_insert(readable);
     }
 
+    /// Walks the tree, or stops early once the id text is over its total.
     fn run(&mut self, root: Node<'t>) {
         let mut cursor = root.walk();
-        loop {
+        while !self.ids.is_over() {
             let node = cursor.node();
             if self.enter(node) && cursor.goto_first_child() {
                 self.kinds.push(node.kind());
@@ -250,7 +349,9 @@ impl<'b, 't> Walker<'b, 't> {
         }
         if node.is_error() {
             self.syntax_problem(node, "syntax error");
-            self.open(node, ScopeKind::Other, false, true, None, None);
+            if !self.past_scope_limit(node) {
+                self.open(node, ScopeKind::Other, false, true, None, None);
+            }
             return true;
         }
         if COMMENTS.contains(&kind) {
@@ -260,7 +361,9 @@ impl<'b, 't> Walker<'b, 't> {
             self.token(node);
             return false;
         }
-        if TYPE_KINDS.contains(&kind) {
+        if (self.is_sealed() || self.opens_scope(kind)) && self.past_scope_limit(node) {
+            self.enter_below_limit(node);
+        } else if TYPE_KINDS.contains(&kind) {
             self.enter_type(node);
         } else if CALLABLE_KINDS.contains(&kind) {
             self.enter_callable(node);
@@ -270,12 +373,7 @@ impl<'b, 't> Walker<'b, 't> {
                     self.open(node, ScopeKind::Block, false, false, None, None);
                 }
                 "lambda_expression" => self.open(node, ScopeKind::Other, true, false, None, None),
-                "class_body"
-                    if matches!(
-                        self.kinds.last(),
-                        Some(&"object_creation_expression" | &"enum_constant")
-                    ) =>
-                {
+                "class_body" if self.is_anonymous_body(kind) => {
                     let mut scope = Scope::new(ScopeKind::Anonymous);
                     scope.types = self.member_type_names(node);
                     let class_like = ClassLike {
@@ -291,8 +389,87 @@ impl<'b, 't> Walker<'b, 't> {
         true
     }
 
+    /// Whether a class body belongs to an anonymous class or an enum constant.
+    fn is_anonymous_body(&self, kind: &str) -> bool {
+        kind == "class_body"
+            && matches!(
+                self.kinds.last(),
+                Some(&"object_creation_expression" | &"enum_constant")
+            )
+    }
+
+    /// Whether a node of this kind, below the current one, opens a scope.
+    fn opens_scope(&self, kind: &str) -> bool {
+        TYPE_KINDS.contains(&kind)
+            || CALLABLE_KINDS.contains(&kind)
+            || matches!(
+                kind,
+                "block" | "constructor_body" | "switch_block_statement_group" | "lambda_expression"
+            )
+            || self.is_anonymous_body(kind)
+    }
+
+    /// Whether the walk is below the limit on open scopes.
+    fn is_sealed(&self) -> bool {
+        self.frames.last().is_some_and(|f| f.sealed)
+    }
+
+    /// Whether `node`, which would open a scope, is past the limit on open scopes. The first one
+    /// past it opens the sealed frame, and nothing opens a frame inside that.
+    fn past_scope_limit(&mut self, node: Node<'t>) -> bool {
+        if self.is_sealed() {
+            return true;
+        }
+        // The file's own frame does not count.
+        if self.frames.len() <= self.limits.open_scopes {
+            return false;
+        }
+        self.scopes_too_deep.at(node);
+        self.open(node, ScopeKind::Other, false, false, None, None);
+        if let Some(frame) = self.frames.last_mut() {
+            frame.sealed = true;
+        }
+        true
+    }
+
+    /// Handles a node below the limit on open scopes. Nothing there is a definition, but a local
+    /// type still takes its number, or a later one of the same name in the same class would get
+    /// the wrong ID.
+    fn enter_below_limit(&mut self, node: Node<'t>) {
+        let kind = node.kind();
+        let is_type = TYPE_KINDS.contains(&kind);
+        if self.class_below_limit.is_some() || !(is_type || self.is_anonymous_body(kind)) {
+            return;
+        }
+        self.class_below_limit = Some(node.id());
+        if is_type
+            && !self.is_member()
+            && let Some(name) = node.child_by_field_name("name")
+            && let Ok(name) = text(self.bytes, name)
+        {
+            self.next_number(name);
+        }
+    }
+
+    /// Whether a type declared at the current node is a member type or a top-level one.
+    fn is_member(&self) -> bool {
+        self.kinds
+            .last()
+            .is_some_and(|k| MEMBER_PARENTS.contains(k))
+    }
+
+    /// The number the next local type called `name` takes in the innermost enclosing class.
+    fn next_number(&mut self, name: &str) -> Option<u32> {
+        let enclosing = self.class_like_index()?;
+        let class = self.frames.get_mut(enclosing)?.class_like.as_mut()?;
+        Some(class.next_number(name))
+    }
+
     /// Closes the frame `node` opened, if any.
     fn leave(&mut self, node: Node<'t>) {
+        if self.class_below_limit == Some(node.id()) {
+            self.class_below_limit = None;
+        }
         if self.frames.last().is_some_and(|f| f.node_id == node.id()) && self.frames.len() > 1 {
             self.scopes.pop();
             if let Some(frame) = self.frames.pop()
@@ -332,6 +509,8 @@ impl<'b, 't> Walker<'b, 't> {
             excluded: excluded || outer.is_some_and(|f| f.excluded),
             poisoned: poisoned || outer.is_some_and(|f| f.poisoned),
             broken: node.has_error() || outer.is_some_and(|f| f.broken),
+            sealed: false,
+            header: None,
             class_at: match class_like {
                 Some(_) => Some(index),
                 None => outer.and_then(|f| f.class_at),
@@ -377,6 +556,7 @@ impl<'b, 't> Walker<'b, 't> {
             bytes: self.bytes,
             scopes: &self.scopes,
             imports: &self.imports,
+            ids: &self.ids,
         }
     }
 
@@ -420,49 +600,53 @@ impl<'b, 't> Walker<'b, 't> {
     }
 
     /// The id of the nearest enclosing definition.
-    fn parent_id(&self) -> Option<String> {
-        let index = self.frames.last().and_then(|f| f.def_at)?;
-        let def = self.frames.get(index)?.def.as_ref()?;
-        Some(def.id.clone())
+    fn parent_id(&self) -> Result<Option<String>, NoId> {
+        let parent = self
+            .frames
+            .last()
+            .and_then(|f| f.def_at)
+            .and_then(|i| self.frames.get(i))
+            .and_then(|f| f.def.as_ref());
+        let Some(parent) = parent else {
+            return Ok(None);
+        };
+        let mut out = String::new();
+        self.ids.push(&mut out, &parent.id)?;
+        Ok(Some(out))
+    }
+
+    /// The id of the type with this binary name, with `member` after it.
+    fn id(&self, binary: &str, member: &[&str]) -> Result<String, NoId> {
+        let mut out = String::new();
+        self.ids.push(&mut out, "java:")?;
+        if let Some(package) = &self.package {
+            self.ids.push(&mut out, package)?;
+            self.ids.push(&mut out, ".")?;
+        }
+        self.ids.push(&mut out, binary)?;
+        for piece in member {
+            self.ids.push(&mut out, piece)?;
+        }
+        Ok(out)
     }
 
     fn enter_type(&mut self, node: Node<'t>) {
         let kind = node.kind();
-        let member = self
-            .kinds
-            .last()
-            .is_some_and(|k| MEMBER_PARENTS.contains(k));
+        let member = self.is_member();
         let name = match node
             .child_by_field_name("name")
             .map(|n| (n, text(self.bytes, n)))
         {
             Some((_, Ok(name))) => Some(name.to_owned()),
-            Some((n, Err(Unreadable))) => {
+            Some((n, Err(_))) => {
                 self.unreadable(n);
                 None
             }
             None => None,
         };
-        let enclosing = self.class_like_index();
-        let enclosing_binary = enclosing
-            .and_then(|i| self.frames.get(i))
-            .and_then(|f| f.class_like.as_ref())
-            .map(|c| c.binary.clone());
-        let enclosing_decl = enclosing
-            .and_then(|i| self.frames.get(i))
-            .and_then(|f| f.class_like.as_ref())
-            .map_or("", |c| c.decl_kind);
-        let binary = match (&name, member) {
-            (None, _) => None,
-            (Some(name), true) => Some(match &enclosing_binary {
-                Some(outer) if !outer.is_empty() => format!("{outer}${name}"),
-                _ => name.clone(),
-            }),
-            (Some(name), false) => {
-                let k = enclosing
-                    .and_then(|i| self.frames.get_mut(i))
-                    .and_then(|f| f.class_like.as_mut())
-                    .map(|c| c.next_number(name));
+        let number = match &name {
+            Some(name) if !member => {
+                let number = self.next_number(name);
                 if let Some(block) = self
                     .scopes
                     .iter_mut()
@@ -471,11 +655,9 @@ impl<'b, 't> Walker<'b, 't> {
                 {
                     block.types.insert(name.clone());
                 }
-                match (k, &enclosing_binary) {
-                    (Some(k), Some(outer)) => Some(format!("{outer}${k}{name}")),
-                    _ => None,
-                }
+                number
             }
+            _ => None,
         };
 
         let mut scope = Scope::new(ScopeKind::Type);
@@ -493,6 +675,23 @@ impl<'b, 't> Walker<'b, 't> {
         // fully parse has an ID that cannot be trusted.
         let unsure_local = !member && self.frames.last().is_some_and(|f| f.broken);
         poisoned |= unsure_local || header_has_error(node);
+        let enclosing = self
+            .class_like_index()
+            .and_then(|i| self.frames.get(i))
+            .and_then(|f| f.class_like.as_ref());
+        let enclosing_decl = enclosing.map_or("", |c| c.decl_kind);
+        // Not worked out where nothing can come out, so a long name there is not reported.
+        let binary = match &name {
+            Some(name) if !excluded && !poisoned => match (member, enclosing, number) {
+                (true, Some(outer), _) if !outer.binary.is_empty() => {
+                    Some(format!("{}${name}", outer.binary))
+                }
+                (true, _, _) => Some(name.clone()),
+                (false, Some(outer), Some(k)) => Some(format!("{}${k}{name}", outer.binary)),
+                (false, _, _) => None,
+            },
+            _ => None,
+        };
         let visibility = self.visibility(node, || {
             if !member {
                 (Visibility::Private, "")
@@ -506,13 +705,25 @@ impl<'b, 't> Walker<'b, 't> {
             }
         });
         let lines = self.lines(node);
-        let def = match (&binary, &name, lines) {
-            (Some(binary), Some(name), Some(lines)) if !excluded && !poisoned => Some(Pending {
-                id: format!("java:{}", self.qualified(binary)),
+        let ids = match &binary {
+            Some(binary) => self
+                .id(binary, &[])
+                .and_then(|id| Ok(Some((id, self.parent_id()?)))),
+            None => Ok(None),
+        };
+        // Without an id of its own, its members would come out under the type around it.
+        poisoned |= binary.is_none() || ids.is_err();
+        if ids.is_err() {
+            self.ids_too_long
+                .at(node.child_by_field_name("name").unwrap_or(node));
+        }
+        let def = match (ids, name, lines) {
+            (Ok(Some((id, parent))), Some(label), Some(lines)) => Some(Pending {
+                id,
                 kind: DefinitionKind::Type,
                 pack_kind: type_pack_kind(kind),
-                label: name.clone(),
-                parent: self.parent_id(),
+                label,
+                parent,
                 lines,
                 visibility: visibility.0,
                 visibility_text: visibility.1,
@@ -523,18 +734,11 @@ impl<'b, 't> Walker<'b, 't> {
             _ => None,
         };
         let class_like = ClassLike {
-            binary: binary.clone().unwrap_or_default(),
+            binary: binary.unwrap_or_default(),
             decl_kind: kind,
             counters: HashMap::new(),
         };
-        self.open_scope(
-            node,
-            scope,
-            false,
-            binary.is_none() || poisoned,
-            Some(class_like),
-            def,
-        );
+        self.open_scope(node, scope, false, poisoned, Some(class_like), def);
     }
 
     fn enter_callable(&mut self, node: Node<'t>) {
@@ -544,18 +748,14 @@ impl<'b, 't> Walker<'b, 't> {
         let decl_kind = type_frame
             .and_then(|f| f.class_like.as_ref())
             .map_or("", |c| c.decl_kind);
-        let type_id = type_frame
-            .and_then(|f| f.class_like.as_ref())
-            .filter(|c| !c.binary.is_empty())
-            .map(|c| format!("java:{}", self.qualified(&c.binary)));
-        let record = type_frame
-            .filter(|_| {
-                kind == "compact_constructor_declaration" && decl_kind == "record_declaration"
-            })
-            .map(|f| f.node);
+        let compact = kind == "compact_constructor_declaration";
         // A compact constructor's parameters are the record header's, which resolve in the
         // record's own scope, not the constructor's.
-        let header_params = record.map(|r| self.parameters(r.child_by_field_name("parameters")));
+        let header = if compact && decl_kind == "record_declaration" {
+            self.record_header(type_index)
+        } else {
+            None
+        };
 
         let mut scope = Scope::new(ScopeKind::Callable);
         scope.vars = self.resolver().erase_all(&self.type_vars(node));
@@ -566,7 +766,7 @@ impl<'b, 't> Walker<'b, 't> {
             .map(|n| text(self.bytes, n))
         {
             Some(Ok(name)) => Some(name.to_owned()),
-            Some(Err(Unreadable)) => {
+            Some(Err(_)) => {
                 if let Some(n) = node.child_by_field_name("name") {
                     self.unreadable(n);
                 }
@@ -579,28 +779,23 @@ impl<'b, 't> Walker<'b, 't> {
             _ => label.clone().unwrap_or_default(),
         };
         let params = match kind {
-            "annotation_type_element_declaration" => Ok(Vec::new()),
-            "compact_constructor_declaration" => match header_params {
+            "annotation_type_element_declaration" => Ok(Rc::from("")),
+            "compact_constructor_declaration" => match header {
                 Some(params) => params,
                 None => {
-                    let mut problem =
-                        Problem::new("a compact constructor outside a record; left out");
-                    if let Ok(line) = u32::try_from(node.start_position().row) {
-                        problem = problem.at_line(line);
-                    }
-                    self.problems.push(problem);
+                    note(
+                        &mut self.stray_constructors,
+                        &mut self.problems,
+                        problem_at("a compact constructor outside a record; left out", node),
+                    );
                     return;
                 }
             },
             _ => self.parameters(node.child_by_field_name("parameters")),
         };
-        let params = match params {
-            Ok(p) => Some(p),
-            Err(Unreadable) => {
-                self.unreadable(node);
-                None
-            }
-        };
+        if params == Err(NoId::Unreadable) {
+            self.unreadable(node);
+        }
         let visibility = self.visibility(node, || {
             if matches!(
                 decl_kind,
@@ -618,21 +813,36 @@ impl<'b, 't> Walker<'b, 't> {
             .frames
             .last()
             .map_or((false, false), |f| (f.excluded, f.poisoned));
-        let (Some(type_id), Some(label), Some(params), Some(lines)) =
-            (type_id, label, params, lines)
-        else {
-            return;
-        };
         // With no definition on this frame, its tokens count towards the enclosing one.
         if excluded || poisoned || header_has_error(node) {
             return;
         }
+        let binary = type_index
+            .and_then(|i| self.frames.get(i))
+            .and_then(|f| f.class_like.as_ref())
+            .map(|c| c.binary.as_str())
+            .filter(|b| !b.is_empty());
+        let (Some(binary), Some(label), Some(lines)) = (binary, label, lines) else {
+            return;
+        };
+        let ids = params.and_then(|params| {
+            let id = self.id(binary, &["#", &member, "(", &params, ")"])?;
+            Ok((id, self.parent_id()?))
+        });
+        let (id, parent) = match ids {
+            Ok(ids) => ids,
+            Err(NoId::Unreadable) => return,
+            Err(NoId::TooLong) => {
+                self.ids_too_long.at(node);
+                return;
+            }
+        };
         let def = Pending {
-            id: format!("{type_id}#{member}({})", params.join(",")),
+            id,
             kind: DefinitionKind::Callable,
             pack_kind: callable_pack_kind(kind),
             label,
-            parent: self.parent_id(),
+            parent,
             lines,
             visibility: visibility.0,
             visibility_text: visibility.1,
@@ -647,25 +857,44 @@ impl<'b, 't> Walker<'b, 't> {
         }
     }
 
-    /// The parameter types of `params` (a `formal_parameters` node), by rule D.
-    fn parameters(&self, params: Option<Node<'t>>) -> Result<Vec<String>, Unreadable> {
+    /// The parameter types in the header of the record at frame `index`. Worked out once: a
+    /// record may hold any number of compact constructors, which javac rejects but which parse.
+    fn record_header(&mut self, index: Option<usize>) -> Option<Result<Rc<str>, NoId>> {
+        let record = self.frames.get(index?)?;
+        if let Some(header) = &record.header {
+            return Some(header.clone());
+        }
+        let header = self.parameters(record.node.child_by_field_name("parameters"));
+        self.frames.get_mut(index?)?.header = Some(header.clone());
+        Some(header)
+    }
+
+    /// The parameter types of `params` (a `formal_parameters` node), by rule D, joined with
+    /// commas.
+    fn parameters(&self, params: Option<Node<'t>>) -> Result<Rc<str>, NoId> {
         let Some(params) = params else {
-            return Ok(Vec::new());
+            return Ok(Rc::from(""));
         };
         let resolver = self.resolver();
-        let mut out = Vec::new();
+        let mut out = String::new();
+        let mut first = true;
         let mut cursor = params.walk();
+        let mut separate = |out: &mut String| {
+            if std::mem::take(&mut first) {
+                return Ok(());
+            }
+            self.ids.push(out, ",")
+        };
         for param in params.named_children(&mut cursor) {
             match param.kind() {
                 "formal_parameter" => {
                     let Some(ty) = param.child_by_field_name("type") else {
                         continue;
                     };
-                    let mut written = resolver.render(ty)?;
-                    for _ in 0..dimension_count(param.child_by_field_name("dimensions")) {
-                        written.push_str("[]");
-                    }
-                    out.push(written);
+                    separate(&mut out)?;
+                    resolver.render(ty, &mut out)?;
+                    let dims = dimension_count(param.child_by_field_name("dimensions"));
+                    resolver.brackets(dims, &mut out)?;
                 }
                 "spread_parameter" => {
                     let mut inner = param.walk();
@@ -681,21 +910,19 @@ impl<'b, 't> Walker<'b, 't> {
                     }) else {
                         continue;
                     };
-                    let mut written = resolver.render(*ty)?;
-                    written.push_str("[]");
+                    separate(&mut out)?;
+                    resolver.render(*ty, &mut out)?;
                     let extra = children
                         .iter()
                         .find(|c| c.kind() == "variable_declarator")
                         .and_then(|d| d.child_by_field_name("dimensions"));
-                    for _ in 0..dimension_count(extra) {
-                        written.push_str("[]");
-                    }
-                    out.push(written);
+                    let dims = dimension_count(extra).saturating_add(1);
+                    resolver.brackets(dims, &mut out)?;
                 }
                 _ => {}
             }
         }
-        Ok(out)
+        Ok(Rc::from(out))
     }
 
     /// The visibility as written, or `default` when nothing is written.
@@ -733,19 +960,15 @@ impl<'b, 't> Walker<'b, 't> {
         match (start, end) {
             (Some(start), Some(end)) => Some(start..end),
             _ => {
-                self.problems.push(Problem::new(
-                    "a definition lies past the last line number that can be stored; left out",
-                ));
+                note(
+                    &mut self.lines_out_of_range,
+                    &mut self.problems,
+                    Problem::new(
+                        "a definition lies past the last line number that can be stored; left out",
+                    ),
+                );
                 None
             }
-        }
-    }
-
-    /// `binary` with the package in front.
-    fn qualified(&self, binary: &str) -> String {
-        match &self.package {
-            Some(package) => format!("{package}.{binary}"),
-            None => binary.to_owned(),
         }
     }
 
@@ -780,39 +1003,84 @@ impl<'b, 't> Walker<'b, 't> {
     }
 
     fn syntax_problem(&mut self, node: Node<'_>, message: &str) {
-        self.syntax_problems = self.syntax_problems.saturating_add(1);
-        if self.syntax_problems <= MAX_SYNTAX_PROBLEMS {
-            let mut problem = Problem::new(message);
-            if let Ok(line) = u32::try_from(node.start_position().row) {
-                problem = problem.at_line(line);
-            }
-            self.problems.push(problem);
-        }
+        note(
+            &mut self.syntax_problems,
+            &mut self.problems,
+            problem_at(message, node),
+        );
     }
 
     fn unreadable(&mut self, node: Node<'_>) {
-        let mut problem =
-            Problem::new("a name could not be read; the definitions that need it are left out");
-        if let Ok(line) = u32::try_from(node.start_position().row) {
-            problem = problem.at_line(line);
-        }
-        self.problems.push(problem);
+        note(
+            &mut self.unreadable_names,
+            &mut self.problems,
+            problem_at(
+                "a name could not be read; the definitions that need it are left out",
+                node,
+            ),
+        );
     }
 
     fn finish(mut self, root: Node<'_>) -> FileExtraction {
-        if self.syntax_problems > MAX_SYNTAX_PROBLEMS {
-            let more = self.syntax_problems.saturating_sub(MAX_SYNTAX_PROBLEMS);
-            self.problems
-                .push(Problem::new(format!("and {more} more syntax problems")));
+        for (count, what) in [
+            (self.syntax_problems, "syntax problems"),
+            (self.unreadable_names, "names that could not be read"),
+            (
+                self.stray_constructors,
+                "compact constructors outside a record",
+            ),
+            (
+                self.lines_out_of_range,
+                "definitions past the last line number",
+            ),
+        ] {
+            if count > MAX_REPEATED_PROBLEMS {
+                let more = count.saturating_sub(MAX_REPEATED_PROBLEMS);
+                self.problems
+                    .push(Problem::new(format!("and {more} more {what}")));
+            }
         }
         if root.has_error() && self.syntax_problems == 0 {
             self.problems.push(Problem::new("syntax error"));
         }
+        self.problems.extend(self.scopes_too_deep.problem(|places| {
+            format!(
+                "scopes are nested past the limit of {} in {places}; the definitions there are left out",
+                self.limits.open_scopes
+            )
+        }));
+        self.problems.extend(self.ids_too_long.problem(|places| {
+            format!(
+                "an id would be longer than the limit of {} bytes in {places}; the definitions that need it are left out, with everything inside a type",
+                self.limits.id_bytes
+            )
+        }));
         let mut extraction = FileExtraction::new();
         extraction.namespace = self.package;
         extraction.definitions = self.definitions;
         extraction.problems = self.problems;
         extraction
+    }
+}
+
+/// The 0-based line `node` starts on, if it fits in `u32`.
+fn line_of(node: Node<'_>) -> Option<u32> {
+    u32::try_from(node.start_position().row).ok()
+}
+
+fn problem_at(message: &str, node: Node<'_>) -> Problem {
+    let problem = Problem::new(message);
+    match line_of(node) {
+        Some(line) => problem.at_line(line),
+        None => problem,
+    }
+}
+
+/// Counts a problem that a file can repeat, and keeps it while there are few of its sort.
+fn note(count: &mut usize, problems: &mut Vec<Problem>, problem: Problem) {
+    *count = count.saturating_add(1);
+    if *count <= MAX_REPEATED_PROBLEMS {
+        problems.push(problem);
     }
 }
 

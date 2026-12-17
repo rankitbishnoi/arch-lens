@@ -77,11 +77,40 @@
 //!   not parse, and everything when the package declaration did not parse. The rest is kept.
 //! - The grammar reports an error for some valid Java, such as a statement before `super()`
 //!   (Java 25) and the varargs form above. Those files are flagged and lose local types too.
-//! - The pack does not yet bound its work: not the file size, the time a parse may take, the
-//!   nesting depth or the length of an ID. It has no recursion of its own, so deep input cannot
-//!   overflow the stack, but an ID holds every enclosing name, so output grows with the square
-//!   of the nesting depth and a small hostile file can exhaust memory. Do not register the pack
-//!   until these limits exist.
+//!
+//! # Limits
+//!
+//! **The parser is not bounded yet.** The limits below cover the pack's own work. tree-sitter
+//! counts its steps, but that count does not cover everything it does, so a small crafted file,
+//! well within every limit, can still make ArchLens hang, run out of memory or crash. Until the
+//! parser is bounded too, treat reading a repository you do not trust as something that can take
+//! the process down. Its memory on valid files is not limited either: usually 18 to 36 times the
+//! size of the file, and 172 times for one real file.
+//!
+//! The pack's own limits for one file:
+//!
+//! | What | Limit | Over it |
+//! |---|---|---|
+//! | Size of the file | 4 MiB | The file is refused |
+//! | Parser steps | 4,000,000 | The file is refused |
+//! | Scopes open at once | 256 | Definitions in deeper scopes are left out |
+//! | Length of one ID | 16 KiB | That definition is left out, with everything inside it if it is a type |
+//! | ID text of the whole file | 16 MiB | The file is refused |
+//!
+//! - A refused file is a [`PackError`]. Anything left out is one [`Problem`] per limit, with the
+//!   number of places and the first line. Both name the limit.
+//! - A scope is a type, a method or constructor, a block, a group of `switch` labels, a lambda,
+//!   an anonymous class body, or a part that did not parse. The file itself does not count.
+//!   Tokens below the limit still count towards the body hash of the definition around them, and
+//!   a local type there still takes its number.
+//! - A local type in a method left out for its ID keeps its own, with the nearest definition that
+//!   was kept as its parent.
+//! - ID text is every ID, parent ID, parameter type and erased bound the pack writes, whether or
+//!   not it ends up in the output.
+//! - The limits are fixed, and none of them is a time, so a file gives the same result on every
+//!   machine.
+//!
+//! [`Problem`]: arch_core::extract::Problem
 
 #![forbid(unsafe_code)]
 #![cfg_attr(
@@ -99,6 +128,7 @@
     )
 )]
 
+mod limits;
 mod scope;
 mod tokens;
 mod walk;
@@ -110,8 +140,10 @@ use arch_core::extract::{FileExtraction, LanguagePack, PackError};
 pub struct JavaPack;
 
 impl JavaPack {
-    /// The pack's version. It changes whenever its output for the same bytes can change.
-    pub const VERSION: u32 = 1;
+    /// The pack's version. It changes whenever its output for the same bytes can change: with a
+    /// limit, and with any upgrade of `tree-sitter` or `tree-sitter-java`, since the parse limit
+    /// counts their steps.
+    pub const VERSION: u32 = 2;
 
     /// The Java pack.
     pub fn new() -> Self {
@@ -133,6 +165,6 @@ impl LanguagePack for JavaPack {
     }
 
     fn extract(&self, bytes: &[u8]) -> Result<FileExtraction, PackError> {
-        walk::extract(bytes)
+        walk::extract(bytes, &limits::LIMITS)
     }
 }
