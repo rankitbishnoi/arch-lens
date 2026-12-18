@@ -519,6 +519,51 @@ What the index implementation needs (run here unless marked untested):
 - **Disk budget:** count the `-wal` file in every reported size. The peak during indexing is
   the database plus up to 256 MB of WAL.
 
+### As built (2026-12-18)
+
+The store in `arch_core::index`, as the owner decided it on 2026-12-18 (decision log O9j–O9m):
+
+- **Where:** one folder per repository under the cache root (`~/Library/Caches/arch-lens` on
+  macOS; `$XDG_CACHE_HOME/arch-lens`, or `~/.cache/arch-lens`, on Linux), named by the xxh3-64
+  of the canonical common git directory, so linked worktrees share one index. Folders are created
+  with mode 0700, and a repository's folder that anyone else can read, write or enter is refused,
+  since what is stored there is served as the repository's contents.
+- **Files:** `index-v1.current` holds the number of the live generation; `index-v1-g<N>.sqlite`
+  (with its `-wal` and `-shm`) is generation N. Every call re-reads the pointer and moves to the
+  generation it names. A process holds a shared lock on `index-v1-g<N>.lock` while it has
+  generation N open, so a generation can be deleted only when no process has it. `v1` is the
+  version of the tables, so binaries with different versions never share a file.
+- **One indexer:** an indexing run holds an exclusive lock on `index-v1.indexing.lock` from before its
+  first lookup to its last write; a second run waits, with no time limit, then finds the first
+  one's results. The pointer is written only under that lock, so it never moves during a run, and
+  a generation's file is created before the pointer names it: a pointer that names a missing file
+  is reported as damage.
+- **Tables:** one row per (blob, pack, pack version, format version) holding the namespace,
+  imports, call sites, problems or the pack's error in one encoded column, and the checksum;
+  one row per definition, keyed by `blob_id << 24 | position`, with its parent stored as the
+  parent's position in the file; indexes on id and label; one row per (list, path); and the
+  FTS5 table (`prefix='2 3'`, contentless with delete) over each definition's id and label split
+  into words.
+- **Checksum:** xxh3-64 over the blob row's fields (the blob id included) and every definition
+  row in order, each field with its length, seeded from the first 8 bytes of the blob id.
+  Checked the first time a connection reads the blob; a mismatch is reported as damage. It
+  catches accidental damage, not a deliberate edit (it has no key), and it does not cover the
+  file lists or the text-search table: a search hit is kept only if its checked definition has
+  the words, but a damaged list row can point a path at the wrong stored file unnoticed.
+- **Transactions:** writes use `BEGIN IMMEDIATE` with a 5 s busy timeout, in WAL mode with
+  `synchronous=NORMAL`; the indexing connection's page cache is 32 MiB, a query connection's
+  8 MiB. Each query runs in one read transaction that ends before it returns. A search reads
+  only the first 256 bytes and 16 words of its text.
+- **Not built yet:** the parallel indexer with its 4 MiB parse budget, progress, the WAL policy
+  (O9h) and batched deletes; and the background check, the rebuild and `cache clean` (O9i).
+  Until then indexing runs one file at a time, and no command uses the index. Nothing caps the
+  index's size yet: `commit:` lists stay until dropped.
+- **Known limits:** symbol lookups by id and children lookups return every match, each loading
+  its whole stored file; a repository's folder is named by a 64-bit hash of its path and records
+  nothing else, so two paths that hash alike would share lists; linked worktrees share one list
+  name for refs git keeps per worktree (`refs/bisect/*`, `refs/worktree/*`); and a branch named
+  like a 40-character commit id can give a list that name and another commit's files.
+
 ### Text search (measured 2026-12-13)
 
 **Outcome:** search returns the first 50 matches in FTS order (`ORDER BY fts.rowid LIMIT 50`, after

@@ -84,6 +84,21 @@ impl ReaderHandle {
         }
     }
 
+    /// The full name of the ref `spec` names, such as `refs/heads/main` for `main`, looked up
+    /// the way git looks up a short name. `HEAD` on a branch gives the branch. `None` when
+    /// `spec` names no ref: a hex id, an expression such as `HEAD~1`, or a detached `HEAD`.
+    pub(crate) fn full_ref_name(&self, spec: &str) -> Option<String> {
+        if matches!(spec, "HEAD" | "@") {
+            return match self.head() {
+                Ok(Head::Branch { name, .. }) if name.starts_with("refs/") => Some(name),
+                _ => None,
+            };
+        }
+        let reference = self.repo.try_find_reference(spec).ok()??;
+        let name = reference.name().as_bstr().to_str().ok()?.to_owned();
+        name.starts_with("refs/").then_some(name)
+    }
+
     /// The error for a revision that did not resolve, telling an empty repository and an
     /// unborn `HEAD` apart from a missing ref.
     fn not_found(&self, spec: &str) -> Error {

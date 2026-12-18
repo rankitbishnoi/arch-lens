@@ -23,6 +23,9 @@
 //! On other platforms there is no `flock`, so [`Dir::lock`] fails and nothing is written. The
 //! by-path versions of the other calls exist so the module builds there; they are unproven.
 //!
+//! The index uses [`Dir`] too, for its folder in the user's cache: reading and replacing the
+//! pointer, and opening lock files ([`Dir::open_lock_file`]).
+//!
 //! A directory on the way that git ignores, or that is itself a git repository (`.arch` as a
 //! nested repository), is not detected: writes go into it, while the git reader's working-tree
 //! listing does not see what is there.
@@ -268,6 +271,55 @@ impl Dir {
                 self.path.join(name).display()
             ),
         )
+    }
+
+    /// Opens the regular file `name` for locking with [`std::fs::File::lock`], creating it
+    /// (mode 0600) when missing. A symbolic link or any other kind of file at `name` is refused,
+    /// never followed.
+    #[cfg(unix)]
+    pub(crate) fn open_lock_file(&self, name: &str) -> io::Result<std::fs::File> {
+        use rustix::fs::{FileType, Mode, OFlags, fstat, openat};
+        use rustix::io::Errno;
+
+        check_name(name)?;
+        let flags =
+            OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        let open = || openat(&self.fd, name, flags, Mode::from_raw_mode(0o600));
+        // macOS can fail an `O_CREAT` open with ENOENT while another thread creates the same
+        // name (seen with two indexes opened at once); the name exists by the next try.
+        let opened = match open() {
+            Err(Errno::NOENT) => open().or_else(|_| open()),
+            other => other,
+        };
+        let fd = match opened {
+            Ok(fd) => fd,
+            Err(Errno::LOOP | Errno::NXIO | Errno::OPNOTSUPP) => {
+                return Err(self.not_a_regular_file(name));
+            }
+            Err(e) => return Err(e.into()),
+        };
+        if FileType::from_raw_mode(fstat(&fd)?.st_mode) != FileType::RegularFile {
+            return Err(self.not_a_regular_file(name));
+        }
+        Ok(std::fs::File::from(fd))
+    }
+
+    /// Opens the lock file `name`: the best-effort version.
+    #[cfg(not(unix))]
+    pub(crate) fn open_lock_file(&self, name: &str) -> io::Result<std::fs::File> {
+        check_name(name)?;
+        let path = self.abs.join(name);
+        if let Ok(meta) = std::fs::symlink_metadata(&path)
+            && !meta.file_type().is_file()
+        {
+            return Err(self.not_a_regular_file(name));
+        }
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)
     }
 
     /// Replaces `name` with `bytes` atomically: a temporary sibling, flushed, renamed over

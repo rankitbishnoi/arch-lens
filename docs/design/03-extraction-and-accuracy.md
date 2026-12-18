@@ -56,6 +56,11 @@ Constants in the pack, checked against the same 275,093 files (2026-12-16):
   everything it does. A small crafted file, within every limit above, can still make ArchLens
   hang, run out of memory or crash. That has to be fixed before the 0.1.0 release. Until
   then, treat reading a repository you do not trust as something that can take the process down.
+  The index stores nothing for a file whose parse takes the process down, so the next start
+  parses it again: until the parser is bounded, such a file can make indexing crash or hang
+  every time ArchLens starts on that repository. A hung run holds the repository's indexing lock,
+  so every other ArchLens process waits to index it until the hung one is stopped. Nothing sets
+  the file aside meanwhile (decision log O9m).
 
 ## Language packs
 

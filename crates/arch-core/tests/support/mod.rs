@@ -15,6 +15,9 @@
     reason = "the fixtures, unlike the reader, are built with the git command line"
 )]
 
+pub mod index;
+pub mod toy;
+
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
