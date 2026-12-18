@@ -28,8 +28,9 @@ ui/               React app embedded into arch-cli
 ## React (`ui/`)
 
 React + TypeScript + Vite + Tailwind + Zustand + `cmdk`, `@xyflow/react` with memoised nodes and
-`onlyRenderVisibleElements`, `elkjs` in a Web Worker with a layout cache, `visibilitychange` guard.
-Versions are pinned below.
+`onlyRenderVisibleElements`, `elkjs` 0.12.2 in a Web Worker started by `elk-api.js` with `workerUrl`
+from an `elkjs/lib/elk-worker.min.js?url` import, so the worker ships unmodified (EPL-2.0, decision
+log 31); a layout cache (see 06) and a `visibilitychange` guard. Versions are pinned below.
 
 ## Pinned versions (snapshot as of 2026-12-14)
 
@@ -178,10 +179,73 @@ themselves.
   - The `rmcp` features `server`, `macros` and `transport-io` are the minimum: drop any one and it
     doesn't compile.
   - No `git` child processes, for reads, merge-base and diff.
-  - The `elkjs` worker setup builds under Vite as the blueprint describes (`elk-api.js` with
-    `workerUrl` pointing at `lib/elk-worker.min.js`). So does the alternative,
-    `elk.bundled.js` inside our own module worker.
+  - The `elkjs` worker setup builds and runs under Vite 8 as `elk-api.js` with `workerUrl` from a
+    `?url` import, and the emitted worker is byte for byte the package's (the layout spike,
+    2026-12-18). `elk.bundled.js` inside our own module worker also runs, but Vite rewrites ELK's
+    layout code, so it is not used. In every route tried, Vite minified `elk-api.js` into the app
+    bundle and dropped its licence header, so the canvas build is to copy it as its own
+    unminified file (decision log 31; not built yet). `import ELK from "elkjs"` does not build:
+    it needs the `web-worker` package.
   - `@xyflow/react` 13 keeps `onlyRenderVisibleElements`.
+
+## Canvas layout (measured 2026-12-18)
+
+**Read this first.** These are stress measurements from the layout spike. Most of them are
+synthetic views of 100 to 2,500 classes, far beyond the screens of at most 30 boxes that people
+see (decision log 29): they show how ELK scales, not what a screen costs. The target for the real
+screens is decision log 31's: a screen at the cap laid out in 150 ms p95, limit 300 ms. The
+spike's own design (each package frame laid out on its own, then the frames, up to 300 classes in
+one view, frame positions kept between layouts) was not adopted; the drill-down map replaced it.
+
+**How it was measured.** elkjs 0.12.2 `layered` with `thoroughness` 3, in a Web Worker started by
+`elk-api.js`, in a Vite production build. Chrome 159 and Firefox 162 on a MacBook M3 Pro (18 GB).
+p95 over 90 runs (3 seeds × 30) after 10 warm-ups, from the request to the positions received.
+Edge density was sampled from Spring Framework 7.1.0 (about 4 edges per class in a view); names
+and targets are generated. Figures are Chrome / Firefox; a single figure is Chrome. Every Firefox
+figure comes from the second of two Firefox runs: the first met the rules fixed beforehand but was
+set aside because the machine's load rose to 33 during it, so Firefox passed in one of two runs,
+not cleanly.
+
+Small views (no screen at the cap, with its margin, was timed):
+
+- Level 1, 28 boxes: 20 / 31 ms.
+- Level 3, one class with 19 methods: 9 / 24 ms.
+- A flow of 50 steps: 8 / 15 ms.
+- A fresh tab, worker start plus its first Level 1 layout: 130 ms (Chrome, 10 fresh pages).
+
+Stress views, far larger than any screen:
+
+- Level 1, 100 boxes: 54 / 99 ms.
+- 300 classes: 78 / 117 ms at about 4 edges per class, and 598 / 933 ms at 10. The set-aside
+  Firefox run gave 823 ms (over the spike's 500 ms target for these views) and 1,572 ms (over its
+  1 s limit).
+- 300 classes, base and compare combined with 10% changed: 85 ms (1.09 times one ref), and 639 ms
+  at 10 edges per class.
+- Time grows with edges far more than with nodes: median 70 ms for 300 classes with about 1,140
+  edges, 535 ms with about 2,900, and 1,136 ms for 500 classes with about 4,750. A view of about
+  3,000 class edges costs around 0.5 s on this machine.
+- Level 3, 200 methods with 4 calls each: 208 / 289 ms, over the 150 ms target.
+- 100 packages drawn as boxes with about 600 merged edges: 329 ms. With about 7,300 merged edges
+  the same view timed out (10 s) in every `layered` setup tried.
+- Screening (5 runs a size, up to 2,500 classes): the slowest of the four setups compared timed
+  out (10 s) at 1,000 classes with 10 edges per class, and at 2,500 classes.
+- Positions to painted, 300 classes with every edge: 56 / 114 ms at about 4 edges per class,
+  144 / 235 ms at 10 (p95 over 30 paints, 3 seeds × 10). Painted means every node and edge is in
+  the DOM; GPU raster is not included.
+- Memory with 300 classes laid out: about 33 MB at about 4 edges per class (page 18.5 MB, worker
+  12.5 MB); 56 MB right after a layout at 10, back to 34 MB on the next view; an empty page with a
+  worker, 7.7 MB.
+
+Other results:
+
+- Shades and highlights never laid out or moved anything: 37 states in each theme, 74 in all,
+  0 layout calls, 0 moved nodes. A control that put the diff status into the layout input changed
+  no position and was caught only by the call count, so a canvas test must assert 0 layout calls,
+  not only positions.
+- The same input gave the same positions in a new worker and after a page reload.
+- A hidden tab ran no script, layout or style work. Idle CPU stayed under 0.5% of one core in 1 of
+  2 valid runs.
+- Not run: a screen at the cap with its margin, Safari, real repositories and slower machines.
 
 ## Index store (measured 2026-12-11)
 

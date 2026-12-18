@@ -2,7 +2,8 @@
 
 ## Canvas principles
 
-- One canvas. Structure (levels 0–3, drill-down) or a flow. Everything else is a lens on it.
+- One canvas. Structure (levels 0–3, drill-down with a margin), a review slice or a flow slice;
+  every box in a slice opens on the structure. Everything else is a lens on it.
 - Each view loads only its own slice from the index; Levels 0–1 are summaries. Nothing loads the
   whole graph (repos of 50k+ files).
 - Shades, ticket selection and filters re-colour, badge or dim nodes; they never move them.
@@ -28,8 +29,9 @@
 [ fetchArticle   ]  ▒▒   amber, hatched  changed, not merged yet
 ```
 
-Summary bar: `+4 nodes, ~2 modified, -1 removed, ↔1 renamed`. Toggle "Diff only" vs "Full
-system with diff highlighted".
+Summary bar: `+4 nodes, ~2 modified, -1 removed, ↔1 renamed`. Toggle "Diff only": unchanged
+boxes are dimmed (35%) and nothing moves. The review slice shows the changes with their 8 most
+connected unchanged neighbours.
 
 ### Cues besides colour
 
@@ -46,20 +48,57 @@ Decided 2026-12-15 (decision log 26).
 | Light | `#6b7280` | `#38964d` | `#7d5402` | `#871f41` | `#194f81` |
 | Dark | `#9aa3b0` | `#93deaf` | `#c8800d` | `#ec5b59` | `#4697e4` |
 
-## Levels on the canvas
+## Levels and navigation
 
-- Level 0 shows actors, systems and external systems.
-- Level 1 shows containers and infrastructure.
-- Level 2 shows classes inside package frames.
-- Level 3 shows methods inside a class frame.
+Decided 2026-12-18 (decision log 29 to 31).
+
+- Level 0 shows actors, systems and external systems, when `system.json` has them.
+- Level 1 shows containers and infrastructure, or build units marked "inferred" until agents write
+  containers.
+- Level 2 is one screen per group, any depth, single-child chains folded. Level 3 is one screen per
+  type, showing its members and their calls.
+- **A screen holds at most 30 boxes and the 40 strongest lines.** Past that, the least connected
+  boxes fold into "N more", in an order that never depends on a shade (most connected, then
+  largest, then name), with a change count; "N more" opens a filterable list. Weaker lines show
+  for the selected box, and the note for the hidden ones counts the changed lines among them.
+- Which boxes fold, and where boxes sit, come from every edge of base and compare combined, never
+  from what is drawn. "Hide guessed", "Diff only" and the Ticket / Diff shade change only what is
+  drawn and counted.
+- **The margin.** The open group's outside connections are ports around it, each on the side where
+  that neighbour sat one level up: at most 8 a side and 16 in total. The busiest 16 are shown.
+  When more than 8 of those sit on one side, the extra ones fold into that side's "N more" and the
+  next busiest on another side takes the free place. Every connection not shown folds into
+  "N more" on its side. A followed flow's entry and exit are ports in the flow colour, with step
+  numbers. A click on a port moves inside that
+  module.
+- **Moving around:** double-click opens a box; breadcrumbs show where you are; browser back and
+  forward; a URL per screen (screen, refs, shade, selection); a minimap; search jumps to a screen.
+  Only the zoom step into a box is animated, and labels never shrink below 85%.
+- **Starting point:** with a PR or ticket selected, the change list and the review slice; otherwise
+  the top map.
+- **Review slice:** the changed types and their 8 most connected unchanged neighbours (dimmed),
+  within the 30-box cap, each framed by its full group path. Clicking a box opens it on the map.
+- **Flow slice:** a flow's steps in order, framed the same way. "Follow on the map" opens the first
+  step's screen.
+- **Dependency matrix (v0.1):** for any group, its children as rows and columns and the merged
+  counts in the cells, with reordering and layering rules (as NDepend and Lattix do); opened from a
+  group's screen.
 - A parent with changes inside carries a count badge.
+- Positions are deterministic per (screen, base, compare). A change on one screen never moves
+  another, and only a screen whose own boxes changed is laid out again. Target: a screen at the cap
+  is laid out in 150 ms p95, limit 300 ms (decision log 31).
 
 ## Edges and flows
 
 - Guessed edges are dashed and can be hidden from the toolbar, in v0.1.
+- At Levels 1 and 2, the lines between two boxes are merged into one, thicker with more, with a
+  count; hover gives the split (resolved and guessed calls, imports, agent-written uses). "Hide
+  guessed" also takes guessed calls out of the counts. Individual calls are drawn at Level 3.
 - A selected flow is drawn thicker with numbered steps, and its surroundings are dimmed.
 - A planned node that isn't built has a dotted outline and a "planned" tag.
 - A flow step to a missing node is a red dashed placeholder with a "? missing" tag.
+- A node that is planned and is also a missing flow step is drawn as missing (red dashed), tagged
+  "planned · flow step missing".
 
 ## Design tokens and mockups
 
@@ -76,8 +115,9 @@ Decided 2026-12-15 (decision log 26).
 - **Top bar:** base and compare ref pickers (including `WORKTREE`), shade switcher, ticket/epic
   picker, Cmd+K.
 - **Flow sidebar:** flows by type (user journey, API, event, cron, state machine, cross-cutting).
-- **Canvas:** `@xyflow/react`, ELK layout in a Web Worker, layout cache keyed by
-  (base, compare, level, flow).
+- **Canvas:** `@xyflow/react`, ELK layout in a Web Worker (decision log 31), layout cache keyed by
+  (screen or slice, base, compare, cap, pack versions, elkjs version), hashed with the layout
+  input. Shades, selection and filters never enter it.
 - **Inspector drawer:** files and lines, tests, infra, approvals, ticket and PR links (via `tickets.urlTemplate`), editor deep
   link (VS Code, IntelliJ, Cursor or custom pattern), approve / request changes buttons.
 - **Command palette:** search nodes, routes, tags, tickets through the index's full-text search on
