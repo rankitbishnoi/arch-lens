@@ -10,20 +10,20 @@ The graph is the union of two layers that share node IDs.
 | **Meaning** (agent-written) | AI agents via MCP; approvals by humans | Levels 0–1 (system, actors, containers, infrastructure, external systems), flows, descriptions, tags, lifecycle, links (tickets, PRs, docs), infra bindings, approvals, ticket records with planned nodes | Committed JSON under `.arch/` and module `.arch.json` files | Yes. Guarded by the plan-vs-PR check and `validate` |
 
 The canvas, MCP and diff query the merged graph through the index: a view asks for a slice or a
-summary (Level 0–1 summaries, one container's classes, one ticket's nodes) and nothing ever loads
+summary (Level 0–1 summaries, one group's children, one ticket's nodes) and nothing ever loads
 the whole graph. This is what lets ArchLens handle repositories of 50k+ source files.
 
-## Levels (C4 + arc42 semantic zoom)
+## Levels (C4 + arc42)
 
 | Level | Meaning | Source |
 |---|---|---|
 | 0 System and context | Actors, external systems and SaaS, top-level deployables | Meaning layer (`.arch/system.json`) |
-| 1 Containers and modules | Apps, services, workers, databases, caches, queues, internal domain modules | Meaning layer. Containers claim code paths |
-| 2 Components | Classes and their grouping (e.g. Java packages); IaC resources declared by agents | Skeleton (classes), meaning (annotations) |
+| 1 Containers and modules | Apps, services, workers, databases, caches, queues, internal domain modules. Until agents write them, the repository's build units, marked "inferred" | Meaning layer. Containers claim code paths. Inferred units come from build manifests |
+| 2 Groups and types | Groups (directories under a build unit's source root, any depth, single-child chains folded), and inside them types, components and the free functions of each file; IaC resources declared by agents | Skeleton (core, from paths), meaning (annotations) |
 | 3 Code and contracts | Methods, functions, constructors, endpoints, schemas, test suites | Skeleton, plus planned nodes from ticket records |
 
-For Java, Level 2 is a class grouped visually by package (decided, decision log 26); Level 3 is a
-method or constructor. Fields are not nodes in v0.1 (decided, decision log 17).
+For Java, a group's label is its package, and Level 2 ends at classes. Level 3 is a method or
+constructor. Fields are not nodes in v0.1 (decision log 17).
 
 ## Joining the layers
 
@@ -33,6 +33,30 @@ method or constructor. Fields are not nodes in v0.1 (decided, decision log 17).
 - Meaning entries (descriptions, tags, links, lifecycle) attach to generated IDs.
 - A ticket's planned node uses the ID the code **will** have once built, so plan and reality can
   be matched mechanically.
+
+## Grouping
+
+Groups are worked out by core from paths, never by a pack (decision log 30), because only some
+languages name a group inside the file, and Rust can declare modules inside macros that tree-sitter
+cannot see into.
+
+- **Build unit:** a Maven or Gradle module, a Cargo crate (a package's library or one of its
+  binaries, including one set by `[[bin]] path`), an npm or pnpm workspace package, a Go module
+  or a `.csproj`, read from manifests.
+- **Group:** the directory of a file under its unit's source root (`src/main/java`, the directory
+  of the Rust crate's root file, `src` or the package root). Rust `foo.rs` and `foo/` are one
+  group. A namespace declared in the file is its label. A Java file whose package differs from its
+  directory is reported, and the package wins.
+- **Folding:** a group whose only child is a group is shown as one step
+  (`org.springframework.samples.petclinic`). A build unit keeps its own name.
+- **Members of a group:** types, TypeScript components, and one "file" member per file that has
+  free functions.
+- **Split definitions:** methods written apart from their type join it, and each keeps its own file
+  and span. The join is by name: same module, then the file's imports, then the only type of that
+  name in the unit. An impl that cannot be joined stays where it is written, marked "unattached".
+- **Tests** share their code's group and are marked as tests.
+
+Grouping is visual only and never changes node IDs.
 
 ## Node IDs
 
@@ -79,12 +103,16 @@ Rust and TypeScript schemes are defined with their language packs.
 
 | Kind | Source | Confidence |
 |---|---|---|
-| contains (container → class → method) | Skeleton + `paths` | Exact |
+| contains (container → group → type → method) | Skeleton + `paths` | Exact |
 | imports | Skeleton | Exact |
 | calls | Skeleton | `resolved` or `guessed` (see 03) |
 | uses / reads / writes / publishes / subscribes | Meaning layer | As written by the agent |
 
 `guessed` edges are drawn dashed and can be hidden.
+
+On the canvas, contains is never drawn as a line: it is the nesting itself. At Levels 1 and 2, the
+other kinds between two boxes are merged into one line with a count (decision log 29). Individual
+calls are drawn at Level 3.
 
 ## Flows (six universal types)
 

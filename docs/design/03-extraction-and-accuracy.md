@@ -69,13 +69,26 @@ A language pack is data plus a small amount of code:
 - the tree-sitter grammar crate
 - a definitions query (`.scm`): which syntax nodes are modules, classes, methods (often adapted
   from the grammar's `tags.scm`)
-- module rules: how files map to grouping (Java packages, Rust crates and `mod`, TS folders and
-  `package.json`)
+- grouping facts, from the file's bytes only. Core builds the groups from paths and manifests
+  (decision log 30). A pack supplies:
+  - the namespace or namespaces the file declares, if the language has them (Java package, C#
+    namespace, Go package name), used as a group's label;
+  - for each definition, its enclosing definition and span (already in the extraction);
+  - for definitions written apart from their type, the type's name as written (Rust `impl` self
+    type and trait, Go receiver), so core can join them;
+  - inline module scopes (`mod x { }`), `#[path]` and `#[cfg(test)]`;
+  - re-exports, and a flag when a file only re-exports (`pub use`, `export … from`, an
+    `__init__.py` import list), so core can route edges through it;
+  - test hints (`@Test`, `#[test]`, `describe`/`it`).
+
+  Core works out build units, group paths, folding, test classification by path, and the joins
+  across files.
 - the ID scheme
 - call-edge rules (call expressions resolved through imports and typed fields)
 - a fixture project with the expected graph
 
-Designed so contributors can add a language without touching the core.
+Designed so contributors can add a language without touching the core, unless the language
+brings a build manifest core does not read yet (decision log 30).
 
 | Language | When | Specific edge cases |
 |---|---|---|
