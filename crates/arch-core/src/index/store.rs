@@ -1,0 +1,640 @@
+//! Writing one file's result as a blob row and its definition rows, and reading it back with its
+//! checksum checked.
+
+use std::collections::{HashMap, HashSet};
+
+use rusqlite::types::ValueRef;
+use rusqlite::{Connection, OptionalExtension as _, params};
+
+use crate::extract::{BodyHash, Definition, DefinitionKind, FileExtraction, PackError, Visibility};
+
+use super::encode::{Bad, Extras, Writer, checksum, decode_supertypes, encode_supertypes};
+use super::schema::{MAX_DEFINITIONS, POSITION_BITS};
+use super::{IndexError, StoredOutcome, tokens};
+
+/// Blob ids from this up would push a definition's key range past `i64`.
+const MAX_BLOB_ID: i64 = (1 << (63 - POSITION_BITS)) - 1;
+
+/// What a blob row is stored under (decision log 24).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct BlobKey<'a> {
+    /// The git blob id's 20 bytes.
+    pub(crate) hash: &'a [u8],
+    pub(crate) pack: &'a str,
+    pub(crate) pack_version: u32,
+    pub(crate) format_version: u32,
+}
+
+/// The id of the blob row stored under `key`, if there is one.
+pub(crate) fn lookup(conn: &Connection, key: BlobKey<'_>) -> Result<Option<i64>, IndexError> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT blob_id FROM blobs
+             WHERE hash = ?1 AND pack = ?2 AND pack_version = ?3 AND format_version = ?4",
+        )?
+        .query_row(
+            params![key.hash, key.pack, key.pack_version, key.format_version],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+/// One definition row, as stored.
+struct Row<'a> {
+    id: &'a [u8],
+    kind: i64,
+    pack_kind: &'a [u8],
+    label: &'a [u8],
+    parent_ord: Option<i64>,
+    start: i64,
+    end: i64,
+    signature: &'a [u8],
+    visibility: i64,
+    visibility_text: &'a [u8],
+    body_hash: Option<&'a [u8]>,
+    supertypes: &'a [u8],
+}
+
+/// The bytes the checksum covers: the blob row's fields, then every definition row in order,
+/// each field with its length.
+fn checksum_bytes<'a>(
+    key: BlobKey<'_>,
+    def_count: i64,
+    extras: &[u8],
+    rows: impl Iterator<Item = Row<'a>>,
+) -> Vec<u8> {
+    let mut w = Writer::default();
+    w.bytes(key.hash);
+    w.str(key.pack);
+    w.u32(key.pack_version);
+    w.u32(key.format_version);
+    w.0.extend_from_slice(&def_count.to_le_bytes());
+    w.bytes(extras);
+    for row in rows {
+        w.bytes(row.id);
+        w.0.extend_from_slice(&row.kind.to_le_bytes());
+        w.bytes(row.pack_kind);
+        w.bytes(row.label);
+        match row.parent_ord {
+            Some(p) => {
+                w.u8(1);
+                w.0.extend_from_slice(&p.to_le_bytes());
+            }
+            None => w.u8(0),
+        }
+        w.0.extend_from_slice(&row.start.to_le_bytes());
+        w.0.extend_from_slice(&row.end.to_le_bytes());
+        w.bytes(row.signature);
+        w.0.extend_from_slice(&row.visibility.to_le_bytes());
+        w.bytes(row.visibility_text);
+        w.opt_bytes(row.body_hash);
+        w.bytes(row.supertypes);
+    }
+    w.0
+}
+
+fn kind_code(kind: DefinitionKind) -> i64 {
+    match kind {
+        DefinitionKind::Type => 0,
+        DefinitionKind::Callable => 1,
+    }
+}
+
+fn visibility_code(visibility: Visibility) -> i64 {
+    match visibility {
+        Visibility::Public => 0,
+        Visibility::Restricted => 1,
+        Visibility::Private => 2,
+    }
+}
+
+/// The definitions of an extraction with each parent as a position, or the reason they cannot
+/// be stored.
+fn positions(definitions: &[Definition]) -> Result<Vec<Option<i64>>, PackError> {
+    if definitions.len() >= MAX_DEFINITIONS {
+        return Err(PackError::new(format!(
+            "the file has {} definitions; the index stores at most {}",
+            definitions.len(),
+            MAX_DEFINITIONS - 1
+        )));
+    }
+    let mut seen: HashMap<&str, i64> = HashMap::with_capacity(definitions.len());
+    let mut out = Vec::with_capacity(definitions.len());
+    for (ord, d) in definitions.iter().enumerate() {
+        let parent = match &d.parent {
+            None => None,
+            // Core keeps a parent only when it is an earlier definition of the same file, so
+            // this is not reached from `extract_entry`; refuse rather than lose the link.
+            Some(p) => Some(*seen.get(p.as_str()).ok_or_else(|| {
+                PackError::new(format!(
+                    "definition {:?} names a parent that is not an earlier definition",
+                    d.id
+                ))
+            })?),
+        };
+        out.push(parent);
+        seen.insert(&d.id, ord as i64);
+    }
+    Ok(out)
+}
+
+/// Stores one file's result under `key` and returns the blob row's id. When another run stored
+/// the same key first, its row is kept and its id returned.
+pub(crate) fn insert(
+    conn: &Connection,
+    key: BlobKey<'_>,
+    outcome: Result<&FileExtraction, &PackError>,
+) -> Result<i64, IndexError> {
+    let empty: &[Definition] = &[];
+    let (definitions, parents, extras) = match outcome {
+        Ok(x) => match positions(&x.definitions) {
+            Ok(parents) => (&x.definitions[..], parents, Extras::of(x)),
+            Err(e) => (empty, Vec::new(), Extras::Failed(e)),
+        },
+        Err(e) => (empty, Vec::new(), Extras::Failed(e.clone())),
+    };
+    let extras = extras.encode();
+    let supertypes: Vec<Vec<u8>> = definitions
+        .iter()
+        .map(|d| encode_supertypes(&d.supertypes))
+        .collect();
+    let body_hashes: Vec<Option<String>> = definitions
+        .iter()
+        .map(|d| d.body_hash.map(|h| h.to_string()))
+        .collect();
+    let def_count = definitions.len() as i64;
+    let rows = definitions.iter().enumerate().map(|(i, d)| Row {
+        id: d.id.as_bytes(),
+        kind: kind_code(d.kind),
+        pack_kind: d.pack_kind.as_bytes(),
+        label: d.label.as_bytes(),
+        parent_ord: parents[i],
+        start: i64::from(d.lines.start),
+        end: i64::from(d.lines.end),
+        signature: d.signature.as_bytes(),
+        visibility: visibility_code(d.visibility),
+        visibility_text: d.visibility_text.as_bytes(),
+        body_hash: body_hashes[i].as_deref().map(str::as_bytes),
+        supertypes: &supertypes[i],
+    });
+    let ck = checksum(key.hash, &checksum_bytes(key, def_count, &extras, rows)) as i64;
+
+    let inserted = conn
+        .prepare_cached(
+            "INSERT INTO blobs(hash, pack, pack_version, format_version, def_count, extras, ck)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7) ON CONFLICT DO NOTHING",
+        )?
+        .execute(params![
+            key.hash,
+            key.pack,
+            key.pack_version,
+            key.format_version,
+            def_count,
+            extras,
+            ck
+        ])?;
+    if inserted == 0 {
+        return lookup(conn, key)?.ok_or_else(|| IndexError::Damaged {
+            message: "a blob row was neither inserted nor found".to_owned(),
+        });
+    }
+    let blob_id = conn.last_insert_rowid();
+    if !(0..MAX_BLOB_ID).contains(&blob_id) {
+        return Err(damaged(blob_id, "the id is out of range"));
+    }
+    let mut insert_def = conn.prepare_cached(
+        "INSERT INTO defs(k, id, kind, pack_kind, label, parent_ord, start, end, signature,
+                          visibility, visibility_text, body_hash, supertypes)
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+    )?;
+    let mut insert_fts = conn.prepare_cached("INSERT INTO fts(rowid, tokens) VALUES(?1, ?2)")?;
+    for (i, d) in definitions.iter().enumerate() {
+        let k = (blob_id << POSITION_BITS) | i as i64;
+        insert_def.execute(params![
+            k,
+            d.id,
+            kind_code(d.kind),
+            d.pack_kind,
+            d.label,
+            parents[i],
+            d.lines.start,
+            d.lines.end,
+            d.signature,
+            visibility_code(d.visibility),
+            d.visibility_text,
+            body_hashes[i],
+            supertypes[i],
+        ])?;
+        insert_fts.execute(params![
+            k,
+            tokens::definition_words(&d.id, &d.label).join(" ")
+        ])?;
+    }
+    Ok(blob_id)
+}
+
+/// A blob read back.
+#[derive(Debug, Clone)]
+pub(crate) struct Loaded {
+    pub(crate) hash: Vec<u8>,
+    pub(crate) pack: String,
+    pub(crate) pack_version: u32,
+    pub(crate) outcome: StoredOutcome,
+}
+
+/// The blob ids a connection has checked, so each is checked once per connection.
+#[derive(Debug, Default)]
+pub(crate) struct Checked(HashSet<i64>);
+
+/// The most blob ids remembered; past it the set starts again, so memory stays bounded and a
+/// blob is at worst checked again.
+const CHECKED_CAP: usize = 1 << 20;
+
+impl Checked {
+    fn contains(&self, blob_id: i64) -> bool {
+        self.0.contains(&blob_id)
+    }
+
+    fn insert(&mut self, blob_id: i64) {
+        if self.0.len() >= CHECKED_CAP {
+            self.0.clear();
+        }
+        self.0.insert(blob_id);
+    }
+}
+
+fn damaged(blob_id: i64, what: impl std::fmt::Display) -> IndexError {
+    IndexError::Damaged {
+        message: format!("stored file {blob_id}: {what}"),
+    }
+}
+
+fn bad(blob_id: i64) -> impl Fn(Bad) -> IndexError {
+    move |Bad(what)| damaged(blob_id, what)
+}
+
+fn bytes<'a>(value: ValueRef<'a>, blob_id: i64) -> Result<&'a [u8], IndexError> {
+    match value {
+        ValueRef::Text(b) | ValueRef::Blob(b) => Ok(b),
+        _ => Err(damaged(blob_id, "a text column holds another type")),
+    }
+}
+
+fn opt_bytes<'a>(value: ValueRef<'a>, blob_id: i64) -> Result<Option<&'a [u8]>, IndexError> {
+    match value {
+        ValueRef::Null => Ok(None),
+        other => bytes(other, blob_id).map(Some),
+    }
+}
+
+fn int(value: ValueRef<'_>, blob_id: i64) -> Result<i64, IndexError> {
+    match value {
+        ValueRef::Integer(i) => Ok(i),
+        _ => Err(damaged(blob_id, "an integer column holds another type")),
+    }
+}
+
+fn opt_int(value: ValueRef<'_>, blob_id: i64) -> Result<Option<i64>, IndexError> {
+    match value {
+        ValueRef::Null => Ok(None),
+        other => int(other, blob_id).map(Some),
+    }
+}
+
+fn text(b: &[u8], blob_id: i64) -> Result<String, IndexError> {
+    std::str::from_utf8(b)
+        .map(str::to_owned)
+        .map_err(|_| damaged(blob_id, "text is not UTF-8"))
+}
+
+fn u32_of(v: i64, blob_id: i64) -> Result<u32, IndexError> {
+    u32::try_from(v).map_err(|_| damaged(blob_id, "a number is out of range"))
+}
+
+/// Owned copies of one definition row, read as bytes.
+struct OwnedRow {
+    k: i64,
+    id: Vec<u8>,
+    kind: i64,
+    pack_kind: Vec<u8>,
+    label: Vec<u8>,
+    parent_ord: Option<i64>,
+    start: i64,
+    end: i64,
+    signature: Vec<u8>,
+    visibility: i64,
+    visibility_text: Vec<u8>,
+    body_hash: Option<Vec<u8>>,
+    supertypes: Vec<u8>,
+}
+
+impl OwnedRow {
+    fn row(&self) -> Row<'_> {
+        Row {
+            id: &self.id,
+            kind: self.kind,
+            pack_kind: &self.pack_kind,
+            label: &self.label,
+            parent_ord: self.parent_ord,
+            start: self.start,
+            end: self.end,
+            signature: &self.signature,
+            visibility: self.visibility,
+            visibility_text: &self.visibility_text,
+            body_hash: self.body_hash.as_deref(),
+            supertypes: &self.supertypes,
+        }
+    }
+}
+
+/// Reads blob `blob_id` and its definitions. The checksum is checked when `checked` does not
+/// hold the blob yet; a mismatch, or rows that do not fit the blob, are
+/// [`IndexError::Damaged`]. `None` when there is no such blob.
+pub(crate) fn load(
+    conn: &Connection,
+    blob_id: i64,
+    checked: &mut Checked,
+) -> Result<Option<Loaded>, IndexError> {
+    if !(0..MAX_BLOB_ID).contains(&blob_id) {
+        return Err(damaged(blob_id, "the id is out of range"));
+    }
+    let mut blob_stmt = conn.prepare_cached(
+        "SELECT hash, pack, pack_version, format_version, def_count, extras, ck
+         FROM blobs WHERE blob_id = ?1",
+    )?;
+    let mut blob_rows = blob_stmt.query([blob_id])?;
+    let Some(row) = blob_rows.next()? else {
+        return Ok(None);
+    };
+    let hash = bytes(row.get_ref(0)?, blob_id)?.to_vec();
+    let pack_bytes = bytes(row.get_ref(1)?, blob_id)?.to_vec();
+    let pack_version = int(row.get_ref(2)?, blob_id)?;
+    let format_version = int(row.get_ref(3)?, blob_id)?;
+    let def_count = int(row.get_ref(4)?, blob_id)?;
+    let extras = bytes(row.get_ref(5)?, blob_id)?.to_vec();
+    let ck = int(row.get_ref(6)?, blob_id)?;
+    drop(blob_rows);
+
+    if !(0..MAX_DEFINITIONS as i64).contains(&def_count) {
+        return Err(damaged(blob_id, "the definition count is out of range"));
+    }
+    let low = blob_id << POSITION_BITS;
+    let mut defs_stmt = conn.prepare_cached(
+        "SELECT k, id, kind, pack_kind, label, parent_ord, start, end, signature, visibility,
+                visibility_text, body_hash, supertypes
+         FROM defs WHERE k >= ?1 AND k < ?2 ORDER BY k",
+    )?;
+    let mut rows = Vec::new();
+    let mut found = defs_stmt.query(params![low, low + (1 << POSITION_BITS)])?;
+    while let Some(r) = found.next()? {
+        if rows.len() as i64 >= def_count {
+            return Err(damaged(blob_id, "more definition rows than the blob says"));
+        }
+        rows.push(OwnedRow {
+            k: int(r.get_ref(0)?, blob_id)?,
+            id: bytes(r.get_ref(1)?, blob_id)?.to_vec(),
+            kind: int(r.get_ref(2)?, blob_id)?,
+            pack_kind: bytes(r.get_ref(3)?, blob_id)?.to_vec(),
+            label: bytes(r.get_ref(4)?, blob_id)?.to_vec(),
+            parent_ord: opt_int(r.get_ref(5)?, blob_id)?,
+            start: int(r.get_ref(6)?, blob_id)?,
+            end: int(r.get_ref(7)?, blob_id)?,
+            signature: bytes(r.get_ref(8)?, blob_id)?.to_vec(),
+            visibility: int(r.get_ref(9)?, blob_id)?,
+            visibility_text: bytes(r.get_ref(10)?, blob_id)?.to_vec(),
+            body_hash: opt_bytes(r.get_ref(11)?, blob_id)?.map(<[u8]>::to_vec),
+            supertypes: bytes(r.get_ref(12)?, blob_id)?.to_vec(),
+        });
+    }
+    drop(found);
+    if rows.len() as i64 != def_count {
+        return Err(damaged(blob_id, "fewer definition rows than the blob says"));
+    }
+    if rows.iter().enumerate().any(|(i, r)| r.k != low + i as i64) {
+        return Err(damaged(blob_id, "definition keys are not consecutive"));
+    }
+
+    let pack_version = u32_of(pack_version, blob_id)?;
+    let format_version = u32_of(format_version, blob_id)?;
+    let pack = text(&pack_bytes, blob_id)?;
+    if !checked.contains(blob_id) {
+        let key = BlobKey {
+            hash: &hash,
+            pack: &pack,
+            pack_version,
+            format_version,
+        };
+        let computed = checksum(
+            &hash,
+            &checksum_bytes(key, def_count, &extras, rows.iter().map(OwnedRow::row)),
+        );
+        if computed as i64 != ck {
+            return Err(damaged(blob_id, "the checksum does not match"));
+        }
+        checked.insert(blob_id);
+    }
+
+    let outcome = match Extras::decode(&extras).map_err(bad(blob_id))? {
+        Extras::Failed(error) => {
+            if def_count != 0 {
+                return Err(damaged(blob_id, "a failed file has definitions"));
+            }
+            StoredOutcome::Failed(error)
+        }
+        Extras::Extracted {
+            namespace,
+            imports,
+            calls,
+            problems,
+        } => {
+            let mut definitions: Vec<Definition> = Vec::with_capacity(rows.len());
+            for (ord, r) in rows.iter().enumerate() {
+                let parent = match r.parent_ord {
+                    None => None,
+                    Some(p) if (0..ord as i64).contains(&p) => {
+                        Some(definitions[p as usize].id.clone())
+                    }
+                    Some(_) => {
+                        return Err(damaged(blob_id, "a parent is not an earlier definition"));
+                    }
+                };
+                definitions.push(Definition {
+                    id: text(&r.id, blob_id)?,
+                    kind: match r.kind {
+                        0 => DefinitionKind::Type,
+                        1 => DefinitionKind::Callable,
+                        _ => return Err(damaged(blob_id, "unknown definition kind")),
+                    },
+                    pack_kind: text(&r.pack_kind, blob_id)?,
+                    label: text(&r.label, blob_id)?,
+                    parent,
+                    lines: u32_of(r.start, blob_id)?..u32_of(r.end, blob_id)?,
+                    signature: text(&r.signature, blob_id)?,
+                    visibility: match r.visibility {
+                        0 => Visibility::Public,
+                        1 => Visibility::Restricted,
+                        2 => Visibility::Private,
+                        _ => return Err(damaged(blob_id, "unknown visibility")),
+                    },
+                    visibility_text: text(&r.visibility_text, blob_id)?,
+                    body_hash: match &r.body_hash {
+                        None => None,
+                        Some(b) => Some(
+                            text(b, blob_id)?
+                                .parse::<BodyHash>()
+                                .map_err(|_| damaged(blob_id, "a body hash cannot be read"))?,
+                        ),
+                    },
+                    supertypes: decode_supertypes(&r.supertypes).map_err(bad(blob_id))?,
+                });
+            }
+            StoredOutcome::Extracted(FileExtraction {
+                namespace,
+                definitions,
+                imports,
+                calls,
+                problems,
+            })
+        }
+    };
+    Ok(Some(Loaded {
+        hash,
+        pack,
+        pack_version,
+        outcome,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::extract::FORMAT_VERSION;
+
+    fn scratch(name: &str) -> (std::path::PathBuf, Connection) {
+        let dir = std::env::temp_dir().join(format!(
+            "arch-core-index-store-{name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir = dir.canonicalize().unwrap();
+        let conn = super::super::schema::open(&dir.join("t.sqlite"), true).unwrap();
+        (dir, conn)
+    }
+
+    #[test]
+    fn stored_checksum_is_pinned() {
+        let (dir, conn) = scratch("pin");
+        let hash: Vec<u8> = (1..=20).collect();
+        let key = BlobKey {
+            hash: &hash,
+            pack: "toy",
+            pack_version: 3,
+            format_version: 1,
+        };
+        let mut x = FileExtraction::new().with_namespace("acme");
+        x.definitions.push(
+            Definition::new(
+                "t:A",
+                DefinitionKind::Type,
+                "class",
+                "A",
+                0..9,
+                "class A",
+                Visibility::Public,
+            )
+            .with_supertypes(vec![crate::extract::TypeRef::resolved("B")]),
+        );
+        x.definitions.push(
+            Definition::new(
+                "t:A#m",
+                DefinitionKind::Callable,
+                "method",
+                "m",
+                1..3,
+                "m()",
+                Visibility::Private,
+            )
+            .with_parent("t:A")
+            .with_visibility_text("private")
+            .with_body_hash(BodyHash::of(b"{}")),
+        );
+        let id = insert(&conn, key, Ok(&x)).unwrap();
+        let ck: i64 = conn
+            .query_row("SELECT ck FROM blobs WHERE blob_id = ?1", [id], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        // A regression pin over the whole layout `checksum_bytes` builds: any change to it
+        // makes every stored index read as damaged, so it needs a new schema version.
+        assert_eq!(format!("{:016x}", ck as u64), "e91cae6298fd12ab");
+        let loaded = load(&conn, id, &mut Checked::default()).unwrap().unwrap();
+        assert_eq!(loaded.outcome, StoredOutcome::Extracted(x));
+        drop(conn);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn blob_id_out_of_range_is_damage() {
+        let (dir, conn) = scratch("range");
+        let hash = [9u8; 20];
+        let key = BlobKey {
+            hash: &hash,
+            pack: "toy",
+            pack_version: 1,
+            format_version: 1,
+        };
+        let id = insert(&conn, key, Ok(&FileExtraction::new())).unwrap();
+        // Literal bounds, not the constant, so a wrong constant fails here: the largest key
+        // range, `(id << 24) + 2^24`, must fit in an i64.
+        for far in [(1_i64 << 39) - 1, 1 << 39, i64::MAX, -1] {
+            conn.execute(
+                "UPDATE blobs SET blob_id = ?1 WHERE blob_id = ?2",
+                params![far, id],
+            )
+            .unwrap();
+            let loaded = load(&conn, far, &mut Checked::default());
+            assert!(
+                matches!(loaded, Err(IndexError::Damaged { .. })),
+                "{far}: {loaded:?}"
+            );
+            conn.execute(
+                "UPDATE blobs SET blob_id = ?1 WHERE blob_id = ?2",
+                params![id, far],
+            )
+            .unwrap();
+        }
+        assert!(
+            load(&conn, MAX_BLOB_ID - 1, &mut Checked::default())
+                .unwrap()
+                .is_none()
+        );
+        drop(conn);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn format_version_is_part_of_the_key() {
+        let (dir, conn) = scratch("format");
+        let hash = [7u8; 20];
+        let key = BlobKey {
+            hash: &hash,
+            pack: "toy",
+            pack_version: 1,
+            format_version: FORMAT_VERSION,
+        };
+        let id = insert(&conn, key, Ok(&FileExtraction::new())).unwrap();
+        assert_eq!(lookup(&conn, key).unwrap(), Some(id));
+        let next = BlobKey {
+            format_version: FORMAT_VERSION + 1,
+            ..key
+        };
+        assert_eq!(lookup(&conn, next).unwrap(), None);
+        let other = insert(&conn, next, Ok(&FileExtraction::new())).unwrap();
+        assert_ne!(other, id);
+        // The same key again keeps the first row.
+        assert_eq!(insert(&conn, key, Ok(&FileExtraction::new())).unwrap(), id);
+        drop(conn);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

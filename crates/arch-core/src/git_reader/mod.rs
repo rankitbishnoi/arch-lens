@@ -436,6 +436,12 @@ impl ReaderHandle {
         &self.path
     }
 
+    /// The repository's common git directory: the `.git` directory that every linked worktree
+    /// of the repository shares.
+    pub fn common_dir(&self) -> &Path {
+        self.repo.common_dir()
+    }
+
     /// Lists the files of `source` that pass `filter`, without their content.
     ///
     /// Fails with [`Error::TooLarge`] when the whole source, not only what passes `filter`, is

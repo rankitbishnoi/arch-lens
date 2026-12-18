@@ -59,6 +59,16 @@ All notable changes to ArchLens are recorded here. The format follows
   16 KiB, and flags the file. The limits never depend on time, so a file gives the same result on
   every machine. They don't fully bound the parser yet: a small crafted file can still make
   ArchLens hang, run out of memory or crash.
+- `arch-core` can keep what the language packs extract in an on-disk index in the user's cache
+  directory, one folder per repository, so a file is parsed once per version of its content and
+  of its pack: indexing again parses nothing, a branch that changed 3 files parses those 3, and a
+  new pack version parses only that pack's files. It keeps each branch's, commit's and working
+  tree's list of files, finds definitions by id, by name or by parent, and searches their names
+  by word or prefix. A stored file whose checksum does not match is reported as damaged when a
+  process first reads it. Several ArchLens processes can share one index, and only one of them
+  indexes at a time; the others wait. No command uses the index yet. Until the Java parser is
+  bounded, a crafted Java file can make indexing crash or hang every time it starts on that
+  repository, and a hung run keeps every other process from indexing it until it is stopped.
 - `arch-lens ui` serves the web UI built into the binary on 127.0.0.1, on a free port, and prints
   its URL. The UI is a placeholder page for now.
 - The web UI follows the system's light or dark setting. Its colours, type scale and spacing come
