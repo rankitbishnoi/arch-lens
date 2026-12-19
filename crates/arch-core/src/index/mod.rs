@@ -1,9 +1,7 @@
 //! The on-disk index: what the language packs extracted, stored once per file version, with
 //! each ref's list of files, a symbol table and text search.
 //!
-//! Nothing in ArchLens uses it yet: the indexer here reads one file at a time, with no bound on
-//! the write-ahead log and no batching of deletes. The parallel indexer replaces that loop
-//! behind the same call before any command indexes a repository.
+//! Nothing in ArchLens uses it yet.
 //!
 //! # What is stored
 //!
@@ -11,7 +9,7 @@
 //! ([`default_cache_root`], one folder per repository from [`repo_folder`]):
 //!
 //! - **One row per file version**, keyed by the git blob id, the pack's name and version, and
-//!   the extraction [`FORMAT_VERSION`]: so a file is parsed once per version of its content
+//!   the extraction [`FORMAT_VERSION`](crate::extract::FORMAT_VERSION): so a file is parsed once per version of its content
 //!   and of its pack, and a pack's new version makes only that pack's files parse again. It
 //!   holds what the pack returned: the namespace, imports, call sites and problems, or the
 //!   pack's error, which is stored too, so a file a pack cannot handle is not tried again until
@@ -42,10 +40,46 @@
 //!
 //! Every call reads the pointer first and moves to the generation it names when that has
 //! changed. Only one indexing run per repository happens at a time: a second waits for the
-//! first, with no time limit, and then finds its results stored. The pointer is written only
+//! first, with no time limit, and then finds its results stored. A waiting run says so once
+//! through its progress callback ([`Phase::Waiting`]); [`Index::drop_list`] waits silently. The pointer is written only
 //! under the indexing lock, so it never moves during a run. Every write runs in a `BEGIN IMMEDIATE` transaction,
 //! with a 5 s busy timeout, in WAL mode with `synchronous=NORMAL`; every query runs in one read
 //! transaction that ends before the call returns, so no read is held between calls.
+//!
+//! # Indexing
+//!
+//! [`Index::index_source`] first looks up every claimed file's stored result in one read
+//! transaction. Files with none are deduplicated by content and pack, then read and parsed on
+//! worker threads ([`IndexOptions::with_workers`]; by default the number of CPUs, at most 8,
+//! each with an 8 MiB stack). A worker asks for its file's share of a 4 MiB parse budget
+//! (decision log O9l) before reading it: its size, at least 4 KiB and at most the whole budget,
+//! so a larger file runs alone. Shares are granted strictly in path order, so no file waits
+//! behind later ones, and each is given back only once that file's rows are written. One writer,
+//! on the calling thread, stores the results in path order, so stored files get the same ids,
+//! and searches the same order, as one file at a time would give them.
+//!
+//! Writes are committed by their estimated size in the write-ahead log: at most 16 MiB, or 256
+//! files, per commit, and a file over that on its own. After every commit, a log of 128 MB or
+//! more is checkpointed with `TRUNCATE` and a 2 s busy timeout, which keeps it under 256 MB
+//! (decision log O9h) with two exceptions, each one commit of its own: a crafted file with very
+//! many definitions (decision log O9n), and a path over 4 MiB (see Known limits). A reader that
+//! holds the checkpoint back makes it come back busy, which is counted, not an error, and it is
+//! tried again after the next commit. A file list that changes by more than 10,000 paths, or
+//! 4 MiB of path text, is written under a name no caller sees in commits of at most that much,
+//! then switched in with one small commit; readers see the old list or the new one. Lists that
+//! are gone are renamed out of sight in one commit each and their rows deleted in batches, then
+//! stored files no list uses are deleted in batches under the same policy, and the run ends with
+//! one more `TRUNCATE`. A run that stops part-way leaves nothing a reader sees; the next run clears what
+//! it left.
+//!
+//! Memory: at most 4 MiB of source, from the read until its rows are written, and at most two
+//! files per worker parsed or waiting to be written, with what they extracted. A file can
+//! extract far more than its size, so the bound on results is two per worker times the most
+//! one file may extract under its pack's limits (for Java, 16 MiB of id text). A working-tree
+//! file that grows after it was listed is read up to the 4 MiB file ceiling under its smaller
+//! share, then refused as changed. Besides that, a run holds a few hundred bytes per listed
+//! path, and SQLite its 32 MiB page cache; nothing grows with the number of definitions.
+//! [`Progress`] reports where a run is, at most every 100 ms.
 //!
 //! # Damage
 //!
@@ -61,8 +95,20 @@
 //!
 //! # Known limits
 //!
-//! - [`Index::symbol_by_id`] and [`Index::children`] return every match, and each match loads
-//!   its whole stored file.
+//! - The limit on [`Index::symbol_by_id`], [`Index::symbol_by_label`] and [`Index::children`]
+//!   counts definitions; each is then returned once for every path that holds its file, and
+//!   each match loads its whole stored file.
+//! - One stored file's rows are written in one commit, and deleted in one (decision log O9n).
+//!   A file with very many definitions can make that commit large: 60,000 definitions with
+//!   names spread at random wrote 50 MiB when stored and 174 MiB when deleted, in an index of a
+//!   million definitions, and both grow with the index. So one crafted file can push the
+//!   write-ahead log past 256 MB for a moment, until a cap on definitions per file is built.
+//! - A file list is written in commits of at most 4 MiB of path text, but one path longer than
+//!   that is written in a commit of its own, bounded only by the 64 MiB listing ceiling, so a
+//!   crafted repository can push the write-ahead log past 256 MB for a moment that way too.
+//! - The bound on the write-ahead log is soft while a reader holds a checkpoint back: nothing
+//!   stops the run. Each busy checkpoint is counted in [`Progress`] and the report, and tried
+//!   again after the next commit; the log grows by one commit for each.
 //! - A repository's folder is named by a 64-bit hash of its path and records nothing else, so
 //!   two repositories whose paths hash alike would share lists.
 //! - Linked worktrees share one index, so refs that git keeps per worktree (`refs/bisect/*`,
@@ -82,21 +128,23 @@
 mod encode;
 mod lists;
 mod location;
+mod parallel;
 mod query;
 mod schema;
 mod store;
 mod tokens;
+mod wal;
 
 use std::fmt;
 use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use rusqlite::{Connection, TransactionBehavior};
 
 use crate::extract::{
-    Definition, DefinitionKind, FORMAT_VERSION, FileExtraction, FileOutcome, PackError,
-    PackRegistry, extract_entry, plan_source,
+    Definition, DefinitionKind, FileExtraction, PackError, PackRegistry, SourcePlan, plan_source,
 };
 use crate::git_reader::{self, BlobId, Origin, PathFilter, ReaderHandle, Source};
 use crate::meaning_write::{Dir, Missing};
@@ -108,10 +156,8 @@ use location::{
     INDEXING_LOCK, database_name, generation_lock_name, parse_pointer, pointer_name, pointer_text,
 };
 use schema::{INDEXING_CACHE_KIB, QUERY_CACHE_KIB, set_cache_kib};
-use store::{BlobKey, Checked};
-
-/// How many newly stored files an indexing run writes per commit.
-const FILES_PER_COMMIT: usize = 256;
+use store::Checked;
+use wal::Wal;
 
 /// How many times opening follows a pointer that moves while it opens.
 const OPEN_ATTEMPTS: usize = 8;
@@ -204,6 +250,185 @@ pub struct IndexReport {
     /// Files that could not be read. Nothing is stored for them and they are left out of the
     /// list, so the next run tries them again.
     pub unreadable: usize,
+    /// Stored files deleted because no list uses them any more.
+    pub deleted: usize,
+    /// The largest the write-ahead log was seen after a commit, in bytes.
+    pub wal_peak_bytes: u64,
+    /// Checkpoints run because the write-ahead log reached the trigger (decision log O9h).
+    pub trigger_checkpoints: usize,
+    /// How many of those a reader held back. Each is tried again after the next commit.
+    pub busy_checkpoints: usize,
+    /// Whether a reader held back the checkpoint at the end of the run, leaving the log for
+    /// the next checkpoint to empty.
+    pub final_checkpoint_busy: bool,
+}
+
+/// Settings for indexing, given when the index is opened ([`Index::open_with`]). The defaults
+/// are the decided values; only the number of worker threads is meant to be changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct IndexOptions {
+    workers: usize,
+    parse_budget_bytes: u64,
+    wal_trigger_bytes: u64,
+    checkpoint_busy_timeout: Duration,
+    commit_bytes: u64,
+    list_commit_paths: usize,
+}
+
+impl Default for IndexOptions {
+    fn default() -> Self {
+        IndexOptions {
+            workers: std::thread::available_parallelism()
+                .map_or(1, |n| n.get())
+                .min(MAX_DEFAULT_WORKERS),
+            parse_budget_bytes: 4 << 20,
+            wal_trigger_bytes: 128_000_000,
+            checkpoint_busy_timeout: Duration::from_secs(2),
+            commit_bytes: 16 << 20,
+            list_commit_paths: 10_000,
+        }
+    }
+}
+
+/// The most worker threads used by default; with one writer, more add little.
+const MAX_DEFAULT_WORKERS: usize = 8;
+
+/// The most worker threads, each with an 8 MiB stack.
+const MAX_WORKERS: usize = 64;
+
+impl IndexOptions {
+    /// Parses with `workers` threads, from 1 to 64. The default is the number of CPUs, at most
+    /// 8.
+    pub fn with_workers(mut self, workers: usize) -> Self {
+        self.workers = workers.clamp(1, MAX_WORKERS);
+        self
+    }
+
+    /// What one commit of a file list may hold: the paths, and a quarter of a commit's bytes of
+    /// path text, since each path is written twice and a long one on overflow pages.
+    fn list_batch(&self) -> lists::Batch {
+        lists::Batch {
+            paths: self.list_commit_paths,
+            bytes: (self.commit_bytes / 4).max(1),
+        }
+    }
+
+    /// For tests and measurement only: changing it breaks decision log O9l. The most bytes of
+    /// source being parsed at once (at least 1).
+    #[doc(hidden)]
+    pub fn with_parse_budget_bytes(mut self, bytes: u64) -> Self {
+        self.parse_budget_bytes = bytes.max(1);
+        self
+    }
+
+    /// For tests and measurement only: changing it breaks decision log O9h. The write-ahead
+    /// log size from which a checkpoint runs after a commit.
+    #[doc(hidden)]
+    pub fn with_wal_trigger_bytes(mut self, bytes: u64) -> Self {
+        self.wal_trigger_bytes = bytes;
+        self
+    }
+
+    /// For tests and measurement only: changing it breaks decision log O9h. How long a
+    /// checkpoint waits for readers.
+    #[doc(hidden)]
+    pub fn with_checkpoint_busy_timeout(mut self, timeout: Duration) -> Self {
+        self.checkpoint_busy_timeout = timeout;
+        self
+    }
+
+    /// For tests and measurement only: changing it can break decision log O9h. The estimated
+    /// write-ahead log one commit of stored files or deletes may write.
+    #[doc(hidden)]
+    pub fn with_commit_bytes(mut self, bytes: u64) -> Self {
+        self.commit_bytes = bytes.max(1);
+        self
+    }
+
+    /// For tests and measurement only: changing it can break decision log O9h. The most
+    /// changed paths of a file list written in one commit.
+    #[doc(hidden)]
+    pub fn with_list_commit_paths(mut self, paths: usize) -> Self {
+        self.list_commit_paths = paths.max(1);
+        self
+    }
+}
+
+/// Where an indexing run is, passed to the callback of [`Index::index_source_with_progress`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Progress {
+    /// What the run is doing.
+    pub phase: Phase,
+    /// Files a pack claims.
+    pub listed: usize,
+    /// While indexing, and once finished: files whose result is stored or reused, counting
+    /// each path. While deleting: stored files deleted so far.
+    pub done: usize,
+    /// Files parsed so far.
+    pub parsed: usize,
+    /// Checkpoints a reader has held back so far: the write-ahead log is growing past its
+    /// trigger until the reader lets go.
+    pub busy_checkpoints: usize,
+}
+
+/// What an indexing run is doing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Phase {
+    /// Another process (or another [`Index`]) is indexing this repository; this run starts
+    /// when that one ends. There is no time limit.
+    Waiting,
+    /// Parsing and storing files.
+    Indexing,
+    /// Deleting lists that are gone and stored files no list uses.
+    Deleting,
+    /// Done; the counts are final.
+    Finished,
+}
+
+/// How often progress is reported while indexing or deleting.
+const PROGRESS_EVERY: Duration = Duration::from_millis(100);
+
+/// Calls a progress callback at most every [`PROGRESS_EVERY`], and at once on a new phase.
+pub(crate) struct Reporter<'a> {
+    callback: &'a mut dyn FnMut(&Progress),
+    last: Option<Instant>,
+    pub(crate) now: Progress,
+}
+
+impl<'a> Reporter<'a> {
+    fn new(callback: &'a mut dyn FnMut(&Progress)) -> Self {
+        Reporter {
+            callback,
+            last: None,
+            now: Progress {
+                phase: Phase::Indexing,
+                listed: 0,
+                done: 0,
+                parsed: 0,
+                busy_checkpoints: 0,
+            },
+        }
+    }
+
+    fn phase(&mut self, phase: Phase) {
+        self.now.phase = phase;
+        self.tick_now();
+    }
+
+    pub(crate) fn tick_now(&mut self) {
+        // Counted from the start of the call, so a slow callback is called again at once.
+        self.last = Some(Instant::now());
+        (self.callback)(&self.now);
+    }
+
+    pub(crate) fn tick(&mut self) {
+        if self.last.is_none_or(|t| t.elapsed() >= PROGRESS_EVERY) {
+            self.tick_now();
+        }
+    }
 }
 
 /// What is stored for one file.
@@ -274,6 +499,7 @@ pub struct Index {
     folder: PathBuf,
     dir: Dir,
     live: Live,
+    options: IndexOptions,
 }
 
 impl fmt::Debug for Index {
@@ -299,6 +525,11 @@ impl Index {
     /// another user can read or write is refused, since what is stored there is served as the
     /// repository's contents.
     pub fn open(folder: impl AsRef<Path>) -> Result<Self, IndexError> {
+        Self::open_with(folder, IndexOptions::default())
+    }
+
+    /// As [`Index::open`], with other indexing settings for this `Index`'s runs.
+    pub fn open_with(folder: impl AsRef<Path>, options: IndexOptions) -> Result<Self, IndexError> {
         let folder = folder.as_ref().to_path_buf();
         create_private(&folder).map_err(io_error(&folder))?;
         let link = std::fs::symlink_metadata(&folder).map_err(io_error(&folder))?;
@@ -319,14 +550,19 @@ impl Index {
         let generation = match read_pointer(&dir, &folder)? {
             Some(g) => g,
             None => {
-                let lock = lock_indexing(&dir, &folder)?;
+                let lock = lock_indexing(&dir, &folder, None)?;
                 let g = first_pointer(&dir, &folder)?;
                 drop(lock);
                 g
             }
         };
         let live = open_generation(&dir, &folder, generation)?;
-        Ok(Index { folder, dir, live })
+        Ok(Index {
+            folder,
+            dir,
+            live,
+            options,
+        })
     }
 
     /// The folder the index is in.
@@ -368,14 +604,16 @@ impl Index {
     }
 
     /// Indexes the files of `source` that pass `filter` and that a pack in `registry` claims:
-    /// each file whose content and pack have no stored result is read and extracted, one at a
-    /// time, and stored; the rest reuse what is stored. Then the source's file list is replaced,
-    /// lists whose ref or working-tree folder has gone are dropped, and every stored file no
-    /// list uses any more is deleted.
+    /// each file whose content and pack have no stored result is read and extracted, on
+    /// several threads with at most 4 MiB of source being parsed at once, and stored; the rest
+    /// reuse what is stored. Then the source's file list is replaced, lists whose ref or
+    /// working-tree folder has gone are dropped, and every stored file no list uses any more is
+    /// deleted, in small commits, with the write-ahead log kept under decision log O9h's 256 MB
+    /// except for the two cases under Known limits in the [module docs](self).
     ///
     /// Waits while another process (or another `Index` in this one) indexes the same
-    /// repository. Fails only when the source cannot be listed or the index cannot be written; a
-    /// file that cannot be read or extracted is counted in the report.
+    /// repository, with no time limit. Fails only when the source cannot be listed or the index
+    /// cannot be written; a file that cannot be read or extracted is counted in the report.
     pub fn index_source(
         &mut self,
         handle: &ReaderHandle,
@@ -383,43 +621,80 @@ impl Index {
         filter: &PathFilter,
         registry: &PackRegistry,
     ) -> Result<IndexReport, IndexError> {
+        self.index_source_with_progress(handle, source, filter, registry, &mut |_| {})
+    }
+
+    /// As [`Index::index_source`], calling `progress` on the calling thread: once with
+    /// [`Phase::Waiting`] if another run holds the repository, at most every 100 ms while
+    /// indexing and deleting, and once with [`Phase::Finished`].
+    ///
+    /// Except for `Waiting`, `progress` runs while this run holds the repository's indexing lock
+    /// and an open write: keep it quick, since every other indexer of the repository waits
+    /// meanwhile, and never index or drop a list of the same repository from it, which would
+    /// wait for itself.
+    pub fn index_source_with_progress(
+        &mut self,
+        handle: &ReaderHandle,
+        source: &Source,
+        filter: &PathFilter,
+        registry: &PackRegistry,
+        progress: &mut dyn FnMut(&Progress),
+    ) -> Result<IndexReport, IndexError> {
+        let mut reporter = Reporter::new(progress);
         self.refresh()?;
-        let _lock = lock_indexing(&self.dir, &self.folder)?;
+        let _lock = lock_indexing(&self.dir, &self.folder, Some(&mut reporter))?;
         // The pointer may have moved while this waited; it cannot move while the lock is held.
         self.refresh()?;
         let list = list_name(handle, source)?;
         let plan = plan_source(handle, source, filter, registry)?;
-        let commit = match plan.origin {
-            Origin::Commit(c) => Some(c.to_string()),
-            Origin::Worktree => None,
-        };
+        let mut wal = self.wal();
         let conn = &mut self.live.conn;
         set_cache_kib(conn, INDEXING_CACHE_KIB)?;
-        let result = index_plan(conn, handle, registry, &plan.claimed, &list);
-        set_cache_kib(conn, QUERY_CACHE_KIB)?;
-        let (entries, report) = result?;
-
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        lists::replace(&tx, &list, commit.as_deref(), &entries)?;
-        lists::drop_vanished(&tx, handle)?;
-        lists::delete_unused(&tx)?;
-        tx.commit()?;
+        let result = index_run(
+            conn,
+            handle,
+            registry,
+            &plan,
+            list,
+            &self.options,
+            &mut wal,
+            &mut reporter,
+        );
+        let restored = set_cache_kib(conn, QUERY_CACHE_KIB);
+        let report = result?;
+        restored?;
+        reporter.now.busy_checkpoints = report.busy_checkpoints;
+        reporter.now.done = report.listed - report.unreadable;
+        reporter.now.parsed = report.parsed;
+        reporter.phase(Phase::Finished);
         Ok(report)
     }
 
-    /// Removes the file list `list` and every stored file no other list uses. Returns whether
-    /// the list was there. Waits while another process indexes the repository.
+    /// The WAL policy for the live generation.
+    fn wal(&self) -> Wal {
+        Wal::new(
+            self.folder.join(database_name(self.live.generation)),
+            self.options.wal_trigger_bytes,
+            self.options.checkpoint_busy_timeout,
+        )
+    }
+
+    /// Removes the file list `list` and every stored file no other list uses, in small commits,
+    /// then tries to empty the write-ahead log (a reader can hold it back). Returns whether the list was there. Waits, with no
+    /// time limit and no way to report it, while another process indexes the repository.
     pub fn drop_list(&mut self, list: &str) -> Result<bool, IndexError> {
         self.refresh()?;
-        let _lock = lock_indexing(&self.dir, &self.folder)?;
+        let _lock = lock_indexing(&self.dir, &self.folder, None)?;
         self.refresh()?;
-        let tx = self
-            .live
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let dropped = lists::drop_list(&tx, list)?;
-        lists::delete_unused(&tx)?;
-        tx.commit()?;
+        let mut wal = self.wal();
+        let batch = self.options.list_batch();
+        let commit_bytes = self.options.commit_bytes;
+        let conn = &mut self.live.conn;
+        lists::clear_leftovers(conn, &mut wal, batch)?;
+        let dropped = lists::drop_list(conn, &mut wal, list, batch)?;
+        let mut quiet = |_: &Progress| {};
+        lists::delete_unused(conn, &mut wal, commit_bytes, &mut Reporter::new(&mut quiet))?;
+        wal.finish(conn)?;
         Ok(dropped)
     }
 
@@ -433,11 +708,16 @@ impl Index {
         self.read(|conn, checked| query::file(conn, checked, list, path))
     }
 
-    /// The definitions in list `list` with id `id`, one per path that holds one, sorted by
-    /// path. Usually one; the same id can be declared in several files. There is no limit on
-    /// how many are returned.
-    pub fn symbol_by_id(&mut self, list: &str, id: &str) -> Result<Vec<Found>, IndexError> {
-        self.read(|conn, checked| query::symbol_by_id(conn, checked, list, id))
+    /// The definitions in list `list` with id `id`, at most `limit` of them before each is
+    /// paired with the paths that hold it, sorted by path. Usually one; the same id can be
+    /// declared in several files.
+    pub fn symbol_by_id(
+        &mut self,
+        list: &str,
+        id: &str,
+        limit: usize,
+    ) -> Result<Vec<Found>, IndexError> {
+        self.read(|conn, checked| query::symbol_by_id(conn, checked, list, id, limit))
     }
 
     /// The definitions in list `list` labelled `label`, at most `limit` of them before each is
@@ -451,10 +731,16 @@ impl Index {
         self.read(|conn, checked| query::symbol_by_label(conn, checked, list, label, limit))
     }
 
-    /// The definitions in list `list` whose parent has id `id`, sorted by path then id. There
-    /// is no limit on how many are returned.
-    pub fn children(&mut self, list: &str, id: &str) -> Result<Vec<Found>, IndexError> {
-        self.read(|conn, checked| query::children(conn, checked, list, id))
+    /// The definitions in list `list` whose parent has id `id`, sorted by path then id: at
+    /// most `limit` definitions with that id are taken as parents, and at most `limit`
+    /// children in all before each is paired with the paths that hold it.
+    pub fn children(
+        &mut self,
+        list: &str,
+        id: &str,
+        limit: usize,
+    ) -> Result<Vec<Found>, IndexError> {
+        self.read(|conn, checked| query::children(conn, checked, list, id, limit))
     }
 
     /// Text search in list `list`: the definitions whose id or label has a word starting with
@@ -466,73 +752,61 @@ impl Index {
     }
 }
 
-/// Extracts and stores the files of a plan that have no stored result, committing every
-/// [`FILES_PER_COMMIT`] new files. Returns each readable path with its stored file's id, in
-/// path order.
-fn index_plan(
+/// One indexing run under the lock: leftovers cleared, files stored, the list replaced,
+/// vanished lists dropped, unused files deleted, and the final checkpoint.
+#[allow(clippy::too_many_arguments)]
+fn index_run(
     conn: &mut Connection,
     handle: &ReaderHandle,
     registry: &PackRegistry,
-    claimed: &[(git_reader::FileEntry, crate::extract::PackStamp)],
-    list: &str,
-) -> Result<(Vec<(String, i64)>, IndexReport), IndexError> {
+    plan: &SourcePlan,
+    list: String,
+    options: &IndexOptions,
+    wal: &mut Wal,
+    reporter: &mut Reporter<'_>,
+) -> Result<IndexReport, IndexError> {
+    let batch = options.list_batch();
+    lists::clear_leftovers(conn, wal, batch)?;
     let mut report = IndexReport {
-        list: list.to_owned(),
-        listed: claimed.len(),
+        list,
+        listed: plan.claimed.len(),
         parsed: 0,
         reused: 0,
         failed: 0,
         unreadable: 0,
+        deleted: 0,
+        wal_peak_bytes: 0,
+        trigger_checkpoints: 0,
+        busy_checkpoints: 0,
+        final_checkpoint_busy: false,
     };
-    let mut entries = Vec::with_capacity(claimed.len());
-    let mut tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let mut pending = 0;
-    for (entry, stamp) in claimed {
-        let hash = entry.id().to_gix();
-        let key = BlobKey {
-            hash: hash.as_bytes(),
-            pack: stamp.name,
-            pack_version: stamp.version,
-            format_version: FORMAT_VERSION,
-        };
-        if let Some(blob_id) = store::lookup(&tx, key)? {
-            report.reused += 1;
-            entries.push((entry.path().to_owned(), blob_id));
-            continue;
-        }
-        let Some(result) = extract_entry(handle, registry, entry) else {
-            continue;
-        };
-        let outcome = match &result.outcome {
-            FileOutcome::Extracted(x) => Ok(x),
-            FileOutcome::Failed(e) => {
-                report.failed += 1;
-                Err(e)
-            }
-            FileOutcome::Unreadable(_) => {
-                report.unreadable += 1;
-                continue;
-            }
-        };
-        report.parsed += 1;
-        let read = result.blob.to_gix();
-        let key = BlobKey {
-            hash: read.as_bytes(),
-            pack: result.pack.name,
-            pack_version: result.pack.version,
-            ..key
-        };
-        let blob_id = store::insert(&tx, key, outcome)?;
-        entries.push((result.path, blob_id));
-        pending += 1;
-        if pending >= FILES_PER_COMMIT {
-            tx.commit()?;
-            tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            pending = 0;
-        }
-    }
-    tx.commit()?;
-    Ok((entries, report))
+    reporter.now.listed = report.listed;
+    reporter.now.phase = Phase::Indexing;
+    let entries = parallel::index_files(
+        conn,
+        handle,
+        registry,
+        &plan.claimed,
+        options,
+        wal,
+        &mut report,
+        reporter,
+    )?;
+    let commit = match plan.origin {
+        Origin::Commit(c) => Some(c.to_string()),
+        Origin::Worktree => None,
+    };
+    lists::replace(conn, wal, &report.list, commit.as_deref(), &entries, batch)?;
+    drop(entries);
+    reporter.now.done = 0;
+    reporter.phase(Phase::Deleting);
+    lists::drop_vanished(conn, wal, handle, batch)?;
+    report.deleted = lists::delete_unused(conn, wal, options.commit_bytes, reporter)?;
+    report.final_checkpoint_busy = wal.finish(conn)?;
+    report.wal_peak_bytes = wal.stats.peak_bytes;
+    report.trigger_checkpoints = wal.stats.trigger_checkpoints;
+    report.busy_checkpoints = wal.stats.busy_checkpoints;
+    Ok(report)
 }
 
 /// Refuses a folder that anyone but its owner can read, write or enter.
@@ -599,10 +873,24 @@ fn first_pointer(dir: &Dir, folder: &Path) -> Result<u64, IndexError> {
     Ok(1)
 }
 
-/// Takes the indexing lock, waiting for as long as another run holds it.
-fn lock_indexing(dir: &Dir, folder: &Path) -> Result<File, IndexError> {
+/// Takes the indexing lock, waiting for as long as another run holds it. When it is held,
+/// says so once through `reporter` before waiting.
+fn lock_indexing(
+    dir: &Dir,
+    folder: &Path,
+    reporter: Option<&mut Reporter<'_>>,
+) -> Result<File, IndexError> {
     let path = folder.join(INDEXING_LOCK);
     let file = dir.open_lock_file(INDEXING_LOCK).map_err(io_error(&path))?;
+    match file.try_lock() {
+        Ok(()) => return Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => {
+            if let Some(reporter) = reporter {
+                reporter.phase(Phase::Waiting);
+            }
+        }
+        Err(std::fs::TryLockError::Error(e)) => return Err(io_error(&path)(e)),
+    }
     file.lock().map_err(io_error(&path))?;
     Ok(file)
 }
@@ -641,6 +929,45 @@ fn open_generation(dir: &Dir, folder: &Path, mut generation: u64) -> Result<Live
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_checkpoint_puts_the_busy_timeout_back() {
+        let folder = std::env::temp_dir().join(format!(
+            "arch-core-index-busy-timeout-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&folder);
+        let options =
+            IndexOptions::default().with_checkpoint_busy_timeout(Duration::from_millis(200));
+        let mut index = Index::open_with(&folder, options).unwrap();
+        // Ends with the final checkpoint, under the short timeout.
+        assert!(!index.drop_list("refs/heads/none").unwrap());
+        let ms: i64 = index
+            .live
+            .conn
+            .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ms, 5000);
+        drop(index);
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn options_default_to_the_decided_values() {
+        let o = IndexOptions::default();
+        // Decision log O9l and O9h, and the commit sizes in 09 · Tech Stack and Resource
+        // Budget, "As built".
+        assert_eq!(o.parse_budget_bytes, 4 * 1024 * 1024);
+        assert_eq!(o.wal_trigger_bytes, 128_000_000);
+        assert_eq!(o.checkpoint_busy_timeout, Duration::from_secs(2));
+        assert_eq!(o.commit_bytes, 16 * 1024 * 1024);
+        assert_eq!(o.list_commit_paths, 10_000);
+        assert!((1..=8).contains(&o.workers));
+        let low = IndexOptions::default()
+            .with_workers(0)
+            .with_parse_budget_bytes(0);
+        assert_eq!((low.workers, low.parse_budget_bytes), (1, 1));
+    }
 
     #[test]
     fn pragmas_read_back() {

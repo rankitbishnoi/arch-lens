@@ -618,15 +618,62 @@ The store in `arch_core::index`, as the owner decided it on 2026-12-18 (decision
   `synchronous=NORMAL`; the indexing connection's page cache is 32 MiB, a query connection's
   8 MiB. Each query runs in one read transaction that ends before it returns. A search reads
   only the first 256 bytes and 16 words of its text.
-- **Not built yet:** the parallel indexer with its 4 MiB parse budget, progress, the WAL policy
-  (O9h) and batched deletes; and the background check, the rebuild and `cache clean` (O9i).
-  Until then indexing runs one file at a time, and no command uses the index. Nothing caps the
-  index's size yet: `commit:` lists stay until dropped.
-- **Known limits:** symbol lookups by id and children lookups return every match, each loading
-  its whole stored file; a repository's folder is named by a 64-bit hash of its path and records
-  nothing else, so two paths that hash alike would share lists; linked worktrees share one list
-  name for refs git keeps per worktree (`refs/bisect/*`, `refs/worktree/*`); and a branch named
-  like a 40-character commit id can give a list that name and another commit's files.
+- **Indexing:** files with no stored result are deduplicated by content and pack, then read and
+  parsed on worker threads (by default the number of CPUs, at most 8, each with an 8 MiB
+  stack). A worker takes its file's share of the 4 MiB parse budget (O9l) before reading it:
+  its size, at least 4 KiB and at most the whole budget, so a larger file runs alone. Shares
+  are granted strictly in path order and given back only once the file's rows are written.
+  One writer, on the calling thread, stores results in path order, so stored files get the
+  same ids, and search the same order, as a one-file-at-a-time run. A run reports its
+  progress at most every 100 ms, and says once that it is waiting when another process holds
+  the indexing lock; the wait has no time limit.
+- **WAL policy (O9h):** writes are committed by their estimated WAL size, at most 16 MiB or
+  256 files per commit, and a file over that on its own. After every commit a WAL of 128 MB or
+  more is checkpointed with `TRUNCATE` under a 2 s busy timeout; a checkpoint a reader holds
+  back comes back busy, is counted, and is tried again after the next commit. A file list that
+  changes by more than 10,000 paths, or 4 MiB of path text, is written under a hidden staging
+  name in commits of at most that much, and switched in with one small commit, so readers see
+  the old list or the new one.
+  Lists whose ref or folder is gone are hidden in one commit each and their rows deleted in
+  batches; then stored files no list uses are deleted in batches under the same policy, and
+  the run ends with one more `TRUNCATE`. What a stopped run leaves is cleared by the next one.
+- **What one commit writes (measured 2026-12-18):** into an empty index, about 170 B of WAL
+  per definition with a short id, about 6 KB when the id or label is just over 1,000 bytes
+  (SQLite moves each such index entry to an overflow page of its own), and about 103 B per path
+  of a file list. Into an index that already holds a million definitions, a definition whose
+  name lands far from its neighbours dirties about one more page of the id or label index:
+  up to 3.7 KB each with names spread at random. So the estimate that sizes commits charges a
+  page (4 KiB) per definition and per stored file on top of its text, and a 16 MiB commit holds
+  about 3,900 definitions; with spread names such a commit still wrote up to 21 MiB, since each
+  commit also rewrites inner index and text-search pages. One file's rows are never split (decision log O9n): a crafted file of
+  60,000 definitions with spread names wrote 50 MiB when stored and 174 MiB (182 MB) when
+  deleted, each in one commit, in a million-definition index, and both grow with the index. Such
+  a file can push the WAL past 256 MB for a moment, until a cap on definitions per file is built.
+  The bound also stays soft while a reader holds a checkpoint back: each busy checkpoint lets
+  the WAL grow by one more commit, and nothing stops the run.
+- **At scale (measured 2026-12-18, release build, MacBook M3 Pro):** a cold index of 1,000,000
+  toy definitions with Java-like ids (2,000 files) took 24 s with the decided settings while four
+  reader processes queried the index throughout; the WAL reached the trigger once, peaked at
+  135 MB, was checkpointed without a reader holding it back, and was empty at the end; the
+  database came to 543 MB. On 20,000 Java files the Java
+  pack took 3.0 s with one worker, 1.45 s with four and 1.41 s with eight: past four, the one
+  writer is the limit.
+- **Memory while indexing (measured 2026-12-18):** at most 4 MiB of source from read to write,
+  and at most two files per worker parsed or waiting for the writer, with what they extracted.
+  A crafted file can extract far more than its own size, so results are bounded by two per
+  worker times the most one file may extract under its pack's limits (for Java, 16 MiB of id
+  text). SQLite's own
+  memory levels off at 40 MiB (the 32 MiB page cache plus its working memory) from 8,000 files
+  up, and a cold index of 32,000 toy files of 50 definitions peaked at 72 MB (68 MiB) RSS; what
+  grows with the repository is the listing, about 450 B per path.
+- **Not built yet:** the background check, the rebuild and `cache clean` (O9i). No command uses
+  the index. Nothing caps the index's size yet: `commit:` lists stay until dropped.
+- **Known limits:** the limit on symbol lookups by id, label and parent counts definitions, and
+  each is then returned once per path that holds its file, loading that whole stored file; a
+  repository's folder is named by a 64-bit hash of its path and records nothing else, so two
+  paths that hash alike would share lists; linked worktrees share one list name for refs git
+  keeps per worktree (`refs/bisect/*`, `refs/worktree/*`); and a branch named like a
+  40-character commit id can give a list that name and another commit's files.
 
 ### Text search (measured 2026-12-13)
 

@@ -555,4 +555,31 @@ impl ReaderHandle {
     pub(crate) fn is_shallow(&self) -> bool {
         self.repo.is_shallow().unwrap_or(false)
     }
+
+    /// A reader for the same repository, with the same limits and working tree, that other
+    /// threads can take their own handles from.
+    pub(crate) fn share(&self) -> GitReader {
+        GitReader {
+            repo: self.repo.clone().into_sync(),
+            path: self.path.clone(),
+            worktree: self.worktree_ok.then(|| self.path.clone()),
+            limits: self.limits,
+        }
+    }
+
+    /// The size of a listed file without reading it: its object's header at a ref, its length
+    /// on disk in `WORKTREE`, at most the file ceiling. `None` when it cannot be found, which
+    /// reading it reports better.
+    pub(crate) fn size_of(&self, entry: &FileEntry) -> Option<u64> {
+        let size = match entry.origin {
+            Origin::Commit(_) => self.object_size(entry.id.to_gix()).ok().flatten()?,
+            Origin::Worktree => {
+                let workdir = self.workdir().ok()?;
+                std::fs::symlink_metadata(workdir.join(&entry.path))
+                    .ok()?
+                    .len()
+            }
+        };
+        Some(size.min(self.limits.file_bytes))
+    }
 }

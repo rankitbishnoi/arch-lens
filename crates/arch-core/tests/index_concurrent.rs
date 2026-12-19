@@ -12,8 +12,9 @@ use std::fs::File;
 use std::sync::{Arc, Barrier};
 use std::time::Duration;
 
-use arch_core::index::{Index, IndexError};
-use support::index::{branch, folder, index, many_files, move_pointer, open};
+use arch_core::git_reader::PathFilter;
+use arch_core::index::{Index, IndexError, Phase};
+use support::index::{branch, folder, index, many_files, move_pointer, open, registry};
 use support::{commit_all, init, write};
 
 fn lock_file(at: &std::path::Path, name: &str) -> File {
@@ -137,6 +138,47 @@ fn second_indexer_waits_for_the_lock() {
 }
 
 #[test]
+fn a_waiting_run_says_so() {
+    let dir = init("index-waiting-progress");
+    write(&dir, "a.toy", "type t:A A pub 1\n");
+    commit_all(&dir, "base");
+    let at = folder("waiting-progress");
+    let mut idx = Index::open(&at).unwrap();
+    let held = lock_file(&at, "index-v1.indexing.lock");
+    held.lock().unwrap();
+    let (phase_tx, phase_rx) = std::sync::mpsc::channel();
+    let run = std::thread::spawn(move || {
+        idx.index_source_with_progress(
+            &open(&dir),
+            &branch("main"),
+            &PathFilter::all(),
+            &registry(),
+            &mut |p| {
+                let _ = phase_tx.send(p.phase);
+            },
+        )
+    });
+    // The first thing the run says is that it waits, while the lock is still held.
+    assert_eq!(
+        phase_rx.recv_timeout(Duration::from_secs(10)),
+        Ok(Phase::Waiting)
+    );
+    assert!(
+        phase_rx.recv_timeout(Duration::from_millis(300)).is_err(),
+        "the run went on while the lock was held"
+    );
+    held.unlock().unwrap();
+    let report = run
+        .join()
+        .unwrap()
+        .expect("it finishes once the lock is free");
+    assert_eq!(report.parsed, 1);
+    let rest: Vec<Phase> = phase_rx.try_iter().collect();
+    assert_eq!(rest.last(), Some(&Phase::Finished));
+    assert!(!rest.contains(&Phase::Waiting), "{rest:?}");
+}
+
+#[test]
 fn two_indexers_at_once_parse_each_file_once() {
     let dir = init("index-two-indexers");
     many_files(&dir, "src", 40, "item");
@@ -161,7 +203,7 @@ fn two_indexers_at_once_parse_each_file_once() {
     let mut idx = Index::open(&at).unwrap();
     assert_eq!(idx.search("refs/heads/main", "item").unwrap().len(), 40);
     assert_eq!(
-        idx.symbol_by_id("refs/heads/main", "t:src.item007")
+        idx.symbol_by_id("refs/heads/main", "t:src.item007", 10)
             .unwrap()
             .len(),
         1
