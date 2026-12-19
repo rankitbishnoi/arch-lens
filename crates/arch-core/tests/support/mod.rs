@@ -15,6 +15,7 @@
     reason = "the fixtures, unlike the reader, are built with the git command line"
 )]
 
+pub mod gauge;
 pub mod index;
 pub mod toy;
 

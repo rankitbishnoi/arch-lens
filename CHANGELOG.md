@@ -63,10 +63,15 @@ All notable changes to ArchLens are recorded here. The format follows
   directory, one folder per repository, so a file is parsed once per version of its content and
   of its pack: indexing again parses nothing, a branch that changed 3 files parses those 3, and a
   new pack version parses only that pack's files. It keeps each branch's, commit's and working
-  tree's list of files, finds definitions by id, by name or by parent, and searches their names
-  by word or prefix. A stored file whose checksum does not match is reported as damaged when a
-  process first reads it. Several ArchLens processes can share one index, and only one of them
-  indexes at a time; the others wait. No command uses the index yet. Until the Java parser is
+  tree's list of files, finds definitions by id, by name or by parent, up to a limit the caller
+  sets, and searches their names by word or prefix. It indexes files on several threads with at
+  most 4 MiB of source being parsed at once, reports its progress, keeps its write-ahead log
+  under 256 MB while other processes read the index, and deletes stored files no list uses any
+  more in small commits. Two things can still take the log past 256 MB for a moment, each in a
+  commit of its own: a crafted file with very many definitions, and a path over 4 MiB. A stored file whose checksum does not match is reported as damaged when
+  a process first reads it. Several ArchLens processes can share one index, and only one of
+  them indexes at a time; the others wait, and say that they are waiting. No command uses the
+  index yet. Until the Java parser is
   bounded, a crafted Java file can make indexing crash or hang every time it starts on that
   repository, and a hung run keeps every other process from indexing it until it is stopped.
 - `arch-lens ui` serves the web UI built into the binary on 127.0.0.1, on a free port, and prints

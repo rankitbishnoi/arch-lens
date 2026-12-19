@@ -39,12 +39,12 @@ fn changed_letter_in_an_id_is_reported_as_damage() {
         .execute("UPDATE defs SET id = 't:Alphb' WHERE id = 't:Alpha'", [])
         .unwrap();
     let mut idx = Index::open(&at).unwrap();
-    assert!(is_damage(idx.symbol_by_id(MAIN, "t:Alphb")));
+    assert!(is_damage(idx.symbol_by_id(MAIN, "t:Alphb", 10)));
     assert!(is_damage(idx.search(MAIN, "alpha")));
-    assert!(is_damage(idx.children(MAIN, "t:Alphb")));
+    assert!(is_damage(idx.children(MAIN, "t:Alphb", 10)));
     assert!(is_damage(idx.file(MAIN, "a.toy")));
     // The other file is untouched and still served.
-    assert_eq!(idx.symbol_by_id(MAIN, "t:Beta").unwrap().len(), 1);
+    assert_eq!(idx.symbol_by_id(MAIN, "t:Beta", 10).unwrap().len(), 1);
 }
 
 #[test]
@@ -83,7 +83,7 @@ fn missing_or_extra_rows_are_reported_as_damage() {
         .execute("DELETE FROM defs WHERE id = 't:Alpha#run'", [])
         .unwrap();
     let mut idx = Index::open(&at).unwrap();
-    assert!(is_damage(idx.symbol_by_id(MAIN, "t:Alpha")));
+    assert!(is_damage(idx.symbol_by_id(MAIN, "t:Alpha", 10)));
     assert!(is_damage(idx.file(MAIN, "a.toy")));
 }
 
@@ -114,15 +114,15 @@ fn changed_hash_is_reported_as_damage() {
 fn checked_once_per_connection() {
     let at = indexed("index-damage-once");
     let mut early = Index::open(&at).unwrap();
-    assert_eq!(early.symbol_by_id(MAIN, "t:Beta").unwrap().len(), 1);
+    assert_eq!(early.symbol_by_id(MAIN, "t:Beta", 10).unwrap().len(), 1);
     raw(&at)
         .execute("UPDATE defs SET label = 'Betb' WHERE id = 't:Beta'", [])
         .unwrap();
     // The connection checked this file on its first read and does not hash it again (the
     // window decision log O9i accepts), while a new connection checks it and reports it.
-    let served = early.symbol_by_id(MAIN, "t:Beta").unwrap();
+    let served = early.symbol_by_id(MAIN, "t:Beta", 10).unwrap();
     assert_eq!(served[0].definition.label, "Betb");
     assert!(is_damage(
-        Index::open(&at).unwrap().symbol_by_id(MAIN, "t:Beta")
+        Index::open(&at).unwrap().symbol_by_id(MAIN, "t:Beta", 10)
     ));
 }

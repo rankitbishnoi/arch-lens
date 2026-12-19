@@ -383,7 +383,7 @@ fn truncate_checkpoint_succeeds_between_two_calls() {
     // A call of every kind, then a checkpoint from another connection while `idx` stays open.
     assert_eq!(idx.search("refs/heads/main", "alp").unwrap().len(), 1);
     assert_eq!(
-        idx.symbol_by_id("refs/heads/main", "t:Alpha")
+        idx.symbol_by_id("refs/heads/main", "t:Alpha", 10)
             .unwrap()
             .len(),
         1
@@ -446,7 +446,7 @@ fn a_run_longer_than_one_commit_stores_everything() {
     let again = index(&mut Index::open(&at).unwrap(), &open(&dir), &branch("main"));
     assert_eq!((again.parsed, again.reused), (0, 600));
     let found = idx
-        .symbol_by_id("refs/heads/main", "t:src.item599")
+        .symbol_by_id("refs/heads/main", "t:src.item599", 10)
         .unwrap();
     assert_eq!(found[0].path, "src/f599.toy");
 }
@@ -477,6 +477,101 @@ fn worktree_list_goes_with_its_folder() {
     index(&mut idx, &open(&dir), &branch("main"));
     assert!(!idx.lists().unwrap().contains(&side.list));
     assert_eq!(count(&at, "blobs"), 1);
+}
+
+#[test]
+fn leftover_staging_and_retired_lists_are_cleared() {
+    let dir = init("index-leftovers");
+    write(&dir, "a.toy", "type t:A A pub 1\n");
+    commit_all(&dir, "base");
+    let at = folder("leftovers");
+    let mut idx = Index::open(&at).unwrap();
+    index(&mut idx, &open(&dir), &branch("main"));
+    // What a run that stopped part-way leaves: a list being written and one being deleted,
+    // each pointing at a stored file.
+    let conn = raw(&at);
+    let blob: i64 = conn
+        .query_row("SELECT blob_id FROM blobs", [], |r| r.get(0))
+        .unwrap();
+    conn.execute_batch(&format!(
+        "INSERT INTO refs(ref_id, name, commit_hex, indexed_at) VALUES(98, 'retired:98', NULL, 0);
+         INSERT INTO refs(ref_id, name, commit_hex, indexed_at) VALUES(99, 'staging:99', NULL, 0);
+         INSERT INTO ref_files VALUES(98, 'a.toy', {blob}), (99, 'a.toy', {blob}),
+                                     (99, 'b.toy', {blob});"
+    ))
+    .unwrap();
+    // No caller ever sees them.
+    assert_eq!(idx.lists().unwrap(), ["refs/heads/main"]);
+    // Every read first: dropping a list clears the leftovers.
+    for name in ["staging:99", "retired:98"] {
+        assert!(idx.file(name, "a.toy").unwrap().is_none(), "{name}");
+        assert!(
+            idx.symbol_by_id(name, "t:A", 10).unwrap().is_empty(),
+            "{name}"
+        );
+        assert!(idx.search(name, "a").unwrap().is_empty(), "{name}");
+    }
+    for name in ["staging:99", "retired:98"] {
+        assert!(!idx.drop_list(name).unwrap(), "{name}");
+    }
+    // `drop_list` cleared them, as the next indexing run would.
+    let left: i64 = conn
+        .query_row(
+            "SELECT (SELECT count(*) FROM refs WHERE ref_id IN (98, 99))
+                  + (SELECT count(*) FROM ref_files WHERE ref_id IN (98, 99))",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(left, 0);
+    conn.execute_batch(&format!(
+        "INSERT INTO refs(ref_id, name, commit_hex, indexed_at) VALUES(97, 'staging:97', NULL, 0);
+         INSERT INTO ref_files VALUES(97, 'z.toy', {blob});"
+    ))
+    .unwrap();
+    index(&mut idx, &open(&dir), &branch("main"));
+    assert_eq!(count(&at, "refs"), 1);
+    assert_eq!(count(&at, "ref_files"), 1);
+}
+
+#[test]
+fn a_tree_that_names_a_file_twice_still_switches_a_large_list() {
+    let dir = init("index-repeated-name");
+    write(&dir, "b.toy", "type t:B B pub 1\n");
+    commit_all(&dir, "base");
+    let blob = git(&dir, &["hash-object", "-w", "b.toy"]);
+    // A crafted tree that lists `a.toy` twice; git writes it as given.
+    let tree = support::mktree(
+        &dir,
+        &format!(
+            "100644 blob {blob}\ta.toy\n100644 blob {blob}\ta.toy\n100644 blob {blob}\tb.toy\n"
+        ),
+    );
+    let commit = git(&dir, &["commit-tree", "-m", "repeated", &tree]);
+    git(&dir, &["update-ref", "refs/heads/repeated", &commit]);
+    let at = folder("repeated-name");
+    // One path per list commit, so the list is written under its staging name.
+    let options = arch_core::index::IndexOptions::default().with_list_commit_paths(1);
+    let mut idx = Index::open_with(&at, options).unwrap();
+    let report = idx
+        .index_source(
+            &open(&dir),
+            &branch("repeated"),
+            &PathFilter::all(),
+            &registry(),
+        )
+        .expect("a repeated name does not fail the run");
+    assert!(report.listed >= 2, "{report:?}");
+    for path in ["a.toy", "b.toy"] {
+        assert!(
+            idx.file("refs/heads/repeated", path).unwrap().is_some(),
+            "{path}"
+        );
+    }
+    let rows: i64 = raw(&at)
+        .query_row("SELECT count(*) FROM ref_files", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(rows, 2, "one row per path");
 }
 
 /// Linux allows a folder name that is not UTF-8 (macOS refuses one), so this runs there only.
