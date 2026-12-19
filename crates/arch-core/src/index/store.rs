@@ -39,6 +39,87 @@ pub(crate) fn lookup(conn: &Connection, key: BlobKey<'_>) -> Result<Option<i64>,
         .optional()?)
 }
 
+/// WAL bytes per byte of a definition's text (id, label, signature, pack kind, visibility,
+/// supertypes), as a fraction: the id is stored in the row, in the id index and in the
+/// text-search table. Measured at up to 3.2 for ids of many words.
+pub(crate) const TEXT_FACTOR: (u64, u64) = (13, 4);
+
+/// WAL bytes per definition row on top of its text: one page. In an index that already holds
+/// many definitions, a row whose id and label land far from the last one dirties about a page
+/// of the id or label index (measured 3.7 KB a definition with names spread at random, against
+/// 170 B in an empty index), and SQLite writes every dirtied page whole.
+pub(crate) const ROW_BYTES: u64 = 4096;
+
+/// WAL bytes per blob row on top of its `extras`: one page, for the row and its unique key.
+pub(crate) const BLOB_BYTES: u64 = 4096;
+
+/// An id or label at least this long no longer fits in its index's page with its key, and
+/// SQLite moves the rest to an overflow page of its own: about 4 KiB of WAL more per entry.
+pub(crate) const OVERFLOW_AT: u64 = 900;
+
+/// WAL bytes for one index entry that overflows, on top of its text.
+pub(crate) const OVERFLOW_BYTES: u64 = 4096;
+
+/// What one indexed text column (id or label) adds when it overflows.
+fn overflow(len: u64) -> u64 {
+    if len >= OVERFLOW_AT {
+        OVERFLOW_BYTES + len
+    } else {
+        0
+    }
+}
+
+/// Roughly how many bytes of write-ahead log storing `outcome` writes, from its text and a page
+/// per definition: what commits are sized by. The constants are measured. One file at a time,
+/// stored or deleted, every case wrote less than this. A commit of many small files with names
+/// spread at random through an index of a million definitions wrote up to 1.3 times it (about
+/// 21 MiB for 16 MiB), since each commit also rewrites inner index and text-search pages that
+/// no per-definition charge expresses; far under the 128 MB trigger.
+///
+/// One file's rows are never split across commits (decision log O9n), so a file estimated over
+/// the commit size is still written, and later deleted, in one commit of its own. A crafted
+/// file with very many definitions can then push the write-ahead log past its 256 MB bound for
+/// a moment: 60,000 definitions with spread names wrote 50 MiB when stored and 174 MiB when
+/// deleted, in an index of a million definitions, and both grow with the index. A cap on
+/// definitions per file, not built yet, closes this.
+pub(crate) fn wal_estimate(outcome: Result<&FileExtraction, &PackError>) -> u64 {
+    let x = match outcome {
+        Ok(x) => x,
+        Err(e) => return BLOB_BYTES + e.message.len() as u64,
+    };
+    let mut text = 0u64;
+    let mut overflows = 0u64;
+    for d in &x.definitions {
+        text += (d.id.len() + d.label.len() + d.signature.len() + d.pack_kind.len()) as u64;
+        text += d.visibility_text.len() as u64;
+        text += d
+            .supertypes
+            .iter()
+            .map(|t| t.name.len() as u64 + 8)
+            .sum::<u64>();
+        overflows += overflow(d.id.len() as u64) + overflow(d.label.len() as u64);
+    }
+    let mut extras = x.namespace.as_ref().map_or(0, |n| n.len() as u64);
+    for i in &x.imports {
+        extras += (i.target.len() + i.binds.as_ref().map_or(0, String::len)) as u64 + 16;
+    }
+    for c in &x.calls {
+        extras += (c.name.len() + c.receiver.as_ref().map_or(0, String::len)) as u64 + 24;
+        extras += c
+            .receiver_type
+            .as_ref()
+            .map_or(0, |t| t.name.len() as u64 + 8);
+    }
+    for p in &x.problems {
+        extras += p.message.len() as u64 + 24;
+    }
+    BLOB_BYTES
+        + extras
+        + text * TEXT_FACTOR.0 / TEXT_FACTOR.1
+        + overflows
+        + x.definitions.len() as u64 * ROW_BYTES
+}
+
 /// One definition row, as stored.
 struct Row<'a> {
     id: &'a [u8],

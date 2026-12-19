@@ -46,11 +46,11 @@ fn two_branches(name: &str) -> (std::path::PathBuf, Index) {
 #[test]
 fn symbol_by_id_and_by_label_within_a_list() {
     let (_dir, mut idx) = two_branches("index-symbols");
-    let by_id = idx.symbol_by_id(MAIN, "t:acme.OrderService").unwrap();
+    let by_id = idx.symbol_by_id(MAIN, "t:acme.OrderService", 10).unwrap();
     let paths: Vec<&str> = by_id.iter().map(|f| f.path.as_str()).collect();
     assert_eq!(paths, ["src/copy.toy", "src/order.toy"]);
     let place = idx
-        .symbol_by_id(MAIN, "t:acme.OrderService#placeOrder")
+        .symbol_by_id(MAIN, "t:acme.OrderService#placeOrder", 10)
         .unwrap();
     assert_eq!(place.len(), 1);
     assert_eq!(
@@ -61,15 +61,19 @@ fn symbol_by_id_and_by_label_within_a_list() {
     let ids: Vec<&str> = by_label.iter().map(|f| f.definition.id.as_str()).collect();
     assert_eq!(ids, ["t:acme.Billing"]);
     // Only in the other list.
-    assert!(idx.symbol_by_id(MAIN, "t:acme.Ordinal").unwrap().is_empty());
+    assert!(
+        idx.symbol_by_id(MAIN, "t:acme.Ordinal", 10)
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(
-        idx.symbol_by_id("refs/heads/other", "t:acme.Ordinal")
+        idx.symbol_by_id("refs/heads/other", "t:acme.Ordinal", 10)
             .unwrap()
             .len(),
         1
     );
     assert!(
-        idx.symbol_by_id("refs/heads/none", "t:acme.Ordinal")
+        idx.symbol_by_id("refs/heads/none", "t:acme.Ordinal", 10)
             .unwrap()
             .is_empty()
     );
@@ -78,7 +82,7 @@ fn symbol_by_id_and_by_label_within_a_list() {
 #[test]
 fn children_by_parent_position() {
     let (_dir, mut idx) = two_branches("index-children");
-    let children = idx.children(MAIN, "t:acme.OrderService").unwrap();
+    let children = idx.children(MAIN, "t:acme.OrderService", 10).unwrap();
     let ids: Vec<(&str, &str)> = children
         .iter()
         .map(|f| (f.path.as_str(), f.definition.id.as_str()))
@@ -91,10 +95,44 @@ fn children_by_parent_position() {
         ]
     );
     assert!(
-        idx.children(MAIN, "t:acme.OrderService#cancel")
+        idx.children(MAIN, "t:acme.OrderService#cancel", 10)
             .unwrap()
             .is_empty()
     );
+}
+
+#[test]
+fn symbol_by_id_and_children_stop_at_the_limit() {
+    let dir = init("index-limits");
+    // The same id in five files, each with three children.
+    for f in 0..5 {
+        write(
+            &dir,
+            &format!("src/s{f}.toy"),
+            format!(
+                "type t:acme.Same Same pub 9\n\
+                 fn t:acme.Same#a{f} a pub 2 a() parent=t:acme.Same\n\
+                 fn t:acme.Same#b{f} b pub 3 b() parent=t:acme.Same\n\
+                 fn t:acme.Same#c{f} c pub 4 c() parent=t:acme.Same\n"
+            ),
+        );
+    }
+    commit_all(&dir, "base");
+    let mut idx = Index::open(folder("index-limits")).unwrap();
+    index(&mut idx, &open(&dir), &branch("main"));
+    assert_eq!(idx.symbol_by_id(MAIN, "t:acme.Same", 100).unwrap().len(), 5);
+    assert_eq!(idx.symbol_by_id(MAIN, "t:acme.Same", 2).unwrap().len(), 2);
+    assert!(idx.symbol_by_id(MAIN, "t:acme.Same", 0).unwrap().is_empty());
+    assert_eq!(idx.children(MAIN, "t:acme.Same", 100).unwrap().len(), 15);
+    assert_eq!(idx.children(MAIN, "t:acme.Same", 4).unwrap().len(), 4);
+    // The first parent's children come first.
+    let ids: Vec<String> = idx
+        .children(MAIN, "t:acme.Same", 2)
+        .unwrap()
+        .into_iter()
+        .map(|f| f.definition.id)
+        .collect();
+    assert_eq!(ids, ["t:acme.Same#a0", "t:acme.Same#b0"]);
 }
 
 #[test]
