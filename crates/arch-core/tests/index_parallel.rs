@@ -74,7 +74,13 @@ fn run(
 #[test]
 fn files_are_parsed_on_several_threads_at_once() {
     let dir = init("parallel-threads");
+    // The first two files in path order each wait, inside their parse, for the other. The
+    // second is always admitted while the first is unwritten, so on two or more workers both
+    // are parsing at once whatever the scheduling. Waiting for any overlap with the first was
+    // not enough: if the first file's worker stalls before parsing, the later files can all
+    // finish first, and the window then holds the rest until the first is written.
     write(&dir, "a.toy", file("a", 100, "gauge-hold"));
+    write(&dir, "b.toy", file("b", 100, "gauge-hold"));
     files(&dir, 8, 100, "");
     commit_all(&dir, "base");
     let gauge = Gauge::new(u64::MAX);
@@ -86,7 +92,7 @@ fn files_are_parsed_on_several_threads_at_once() {
         &mut |_| {},
     )
     .unwrap();
-    assert_eq!(report.parsed, 9);
+    assert_eq!(report.parsed, 10);
     let seen = gauge.0.seen();
     assert!(!seen.hold_timed_out, "no second parse ran beside the first");
     assert!(seen.max_running >= 2);

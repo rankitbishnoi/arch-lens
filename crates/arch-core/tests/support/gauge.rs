@@ -3,7 +3,10 @@
 //! lines too:
 //!
 //! - `gauge-sleep <ms>`: the parse takes that long;
-//! - `gauge-hold`: the parse waits until a second one is running (at most 10 s);
+//! - `gauge-hold`: the parse waits until a second parse has reached a `gauge-hold` too. Give it
+//!   to two files and each waits for the other, so the two run at once however the threads
+//!   are scheduled and whatever else parses meanwhile. A hold that waits 30 s gives up, and so
+//!   does every hold after it;
 //! - `gauge-panic`: the parse panics;
 //! - `gauge-count`: once the lines before it have run, records how many parses have started;
 //! - `gauge-expand <n>`: the result gains `n` definitions with 16 KiB ids, so a small file has
@@ -33,6 +36,8 @@ pub struct Seen {
     pub big_overlapped: bool,
     /// A `gauge-hold` parse gave up waiting for a second one.
     pub hold_timed_out: bool,
+    /// Parses that have reached a `gauge-hold`.
+    pub holds_reached: usize,
     /// Parses started when a `gauge-count` line ran.
     pub counted: Option<usize>,
     /// Big parses running now.
@@ -111,15 +116,20 @@ impl LanguagePack for Gauge {
                     std::thread::sleep(Duration::from_millis(ms));
                 }
                 Some("gauge-hold") => {
-                    let seen = self.0.seen();
+                    let mut seen = self.0.seen();
+                    seen.holds_reached += 1;
+                    self.0.changed.notify_all();
                     let (seen, wait) = self
                         .0
                         .changed
-                        .wait_timeout_while(seen, Duration::from_secs(10), |s| s.max_running < 2)
+                        .wait_timeout_while(seen, Duration::from_secs(30), |s| {
+                            s.holds_reached < 2 && !s.hold_timed_out
+                        })
                         .unwrap_or_else(|e| e.into_inner());
                     drop(seen);
                     if wait.timed_out() {
                         self.0.seen().hold_timed_out = true;
+                        self.0.changed.notify_all();
                     }
                 }
                 Some("gauge-panic") => panic!("the gauge was asked to panic"),
