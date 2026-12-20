@@ -5,4 +5,5 @@ pub mod git_reader;
 pub mod index;
 mod meaning_write;
 pub mod schema;
+pub mod scope;
 pub mod tickets;

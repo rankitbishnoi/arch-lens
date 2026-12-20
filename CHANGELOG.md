@@ -74,6 +74,13 @@ All notable changes to ArchLens are recorded here. The format follows
   index yet. Until the Java parser is
   bounded, a crafted Java file can make indexing crash or hang every time it starts on that
   repository, and a hung run keeps every other process from indexing it until it is stopped.
+- `arch-core` can confine what a caller such as an agent or a browser page sends to the one
+  repository a server was started for. It refuses a repository owned by another user unless
+  `safe.directory` allows it, and accepts only plain paths inside the working tree. It checks a
+  request's `Host`, `Origin` and `Sec-Fetch-Site` headers so pages on other sites can't use the
+  local server. Revisions are limited to `HEAD`, branch, tag and remote-branch names and commit
+  ids. Expressions such as `HEAD~1`, `:/text` or `@{1}` are refused everywhere the reader takes a
+  revision. No command uses the scope yet.
 - `arch-lens ui` serves the web UI built into the binary on 127.0.0.1, on a free port, and prints
   its URL. The UI is a placeholder page for now.
 - The web UI follows the system's light or dark setting. Its colours, type scale and spacing come
