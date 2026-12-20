@@ -105,7 +105,7 @@ fn missing_or_extra_rows_are_reported_as_damage() {
 fn another_schema_version_is_damage() {
     let at = indexed("index-damage-schema");
     raw(&at)
-        .execute("UPDATE meta SET value = '2' WHERE key = 'schema'", [])
+        .execute("UPDATE meta SET value = '1' WHERE key = 'schema'", [])
         .unwrap();
     let before = generation(&at);
     // Opening rebuilds it, and the new one works.
@@ -152,4 +152,49 @@ fn checked_once_per_connection() {
         || early.symbol_by_id(MAIN, "t:Beta", 10)
     )));
     assert!(early.symbol_by_id(MAIN, "t:Beta", 10).unwrap().is_empty());
+}
+
+/// The counts and namespace kept beside each file for summaries are damage when changed: a full
+/// read of the file checks their own checksum, and that they agree with its definitions and
+/// extras (the second check alone is tested in `store.rs`, with a matching checksum).
+#[test]
+fn summary_columns_that_disagree_with_the_rows_are_damage() {
+    for (name, change) in [
+        ("types", "UPDATE blobs SET types = types + 1"),
+        ("callables", "UPDATE blobs SET callables = 0"),
+        ("namespace", "UPDATE blobs SET namespace = 'acmf'"),
+        // The columns as written, under a checksum that no longer matches them.
+        ("checksum", "UPDATE blobs SET sck = sck + 1"),
+    ] {
+        let at = indexed(&format!("index-damage-summary-{name}"));
+        raw(&at)
+            .execute(
+                &format!(
+                    "{change} WHERE blob_id = (SELECT blob_id FROM ref_files WHERE path = 'a.toy')"
+                ),
+                [],
+            )
+            .unwrap();
+        let mut idx = Index::open(&at).unwrap();
+        let before = generation(&at);
+        let first = settled(|| idx.file(MAIN, "a.toy"));
+        assert!(is_rebuilt(&first), "{name}: {first:?}");
+        rebuilt_once(&at, &mut idx, before);
+    }
+}
+
+/// A file that says it holds this version of the tables but lacks a column the version added
+/// is damage, so it is rebuilt, rather than failing every query with "no such column".
+#[test]
+fn a_file_without_this_versions_columns_is_damage() {
+    for (name, change) in [
+        ("blobs", "ALTER TABLE blobs DROP COLUMN sck"),
+        ("refs", "ALTER TABLE refs DROP COLUMN version"),
+    ] {
+        let at = indexed(&format!("index-damage-columns-{name}"));
+        raw(&at).execute(change, []).unwrap();
+        let before = generation(&at);
+        let mut idx = settled(|| Index::open(&at)).unwrap();
+        rebuilt_once(&at, &mut idx, before);
+    }
 }

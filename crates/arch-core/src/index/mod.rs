@@ -13,14 +13,20 @@
 //!   and of its pack, and a pack's new version makes only that pack's files parse again. It
 //!   holds what the pack returned: the namespace, imports, call sites and problems, or the
 //!   pack's error, which is stored too, so a file a pack cannot handle is not tried again until
-//!   the pack's version changes. A file that could not be read is never stored.
+//!   the pack's version changes. A file that could not be read is never stored. Beside that it
+//!   holds a summary for list-wide counts: how many of the file's definitions are types and
+//!   how many callables, and its namespace, with a checksum of their own, so a summary reads
+//!   one row per file and none of its definition rows.
 //! - **One row per definition**, keyed by its file's row and its position in the file. A
 //!   definition's parent is stored as the parent's position, which core guarantees is an
 //!   earlier definition of the same file. Indexes on the id and on the label are the symbol
 //!   table.
 //! - **File lists**, one per ref, commit or working tree ([`list_name`]): each path and the file
 //!   version it holds. A list is replaced by the next run on the same source, writing only the
-//!   paths that changed.
+//!   paths that changed. Each list has a version. A commit's list keeps it while its files and
+//!   commit stay the same, and gets a new one whenever either changes. A working-tree list gets
+//!   a new one on every run, since it cannot see edits to files no pack claims, such as `.arch`
+//!   files. Versions restart in a new generation.
 //! - **Text search** over every definition's id and label, split into words
 //!   (`placeOrder` → `place`, `order`), with an FTS5 prefix index for 2 and 3 characters.
 //!   A search returns the first 50 matches in the index's own order within the list, shown
@@ -30,13 +36,13 @@
 //!
 //! `ui` and `mcp` may both have a repository's index open. The folder holds:
 //!
-//! - `index-v1.current`, the pointer: the number of the live generation;
-//! - `index-v1-g<N>.sqlite` (with SQLite's `-wal` and `-shm`), generation N, created before the
-//!   pointer names it. The `v1` is the version of the tables, so binaries with different
-//!   versions never share a file;
-//! - `index-v1-g<N>.lock`, held shared by every process that has generation N open, so a
+//! - `index-v2.current`, the pointer: the number of the live generation;
+//! - `index-v2-g<N>.sqlite` (with SQLite's `-wal` and `-shm`), generation N, created before the
+//!   pointer names it. The `v2` is the version of the tables, so binaries with different
+//!   versions never share a file, and another version's files are left alone;
+//! - `index-v2-g<N>.lock`, held shared by every process that has generation N open, so a
 //!   generation is never deleted under a process using it;
-//! - `index-v1.indexing.lock`, held for a whole indexing run, a rebuild or a clean, and shared
+//! - `index-v2.indexing.lock`, held for a whole indexing run, a rebuild or a clean, and shared
 //!   by a check. It and the folder are never deleted, so a process opening the index never loses
 //!   its way to them.
 //!
@@ -86,7 +92,9 @@
 //! # Damage
 //!
 //! Each file version's row holds an xxh3-64 checksum over its fields and its definition rows,
-//! seeded from the blob id, and a connection checks it the first time it reads that file.
+//! seeded from the blob id, and a connection checks it the first time it reads that file. The
+//! summary columns have a checksum of their own, checked on every summary read, and a full read
+//! of a file also checks that its summary agrees with its rows.
 //! [`Index::check`] runs SQLite's `integrity_check` and the text-search table's own check over
 //! the whole index.
 //!
@@ -102,7 +110,8 @@
 //!   range, a list that points at a missing stored file, a value of the wrong type in a column
 //!   read from the index, or a definition found under an id or label it does not have;
 //! - a pointer that is not a generation number, names a missing generation, is a link, or is
-//!   over 1 MiB; a generation with no tables, or one whose tables have another version;
+//!   over 1 MiB; a generation with no tables, one whose tables have another version, or one
+//!   that says it has this version but lacks a column this version added;
 //! - a failed check.
 //!
 //! A folder at the pointer's name is damage too, but it is never rebuilt: the index does not
@@ -189,6 +198,7 @@ mod parallel;
 mod query;
 mod schema;
 mod store;
+mod summary;
 mod tokens;
 mod wal;
 
@@ -1342,7 +1352,7 @@ mod tests {
         let folder = folder.canonicalize().unwrap();
         let conn = schema::open(&folder.join("t.sqlite"), true).unwrap();
         conn.execute_batch(
-            "INSERT INTO refs(ref_id, name, indexed_at) VALUES(1, 'refs/heads/x', 0);
+            "INSERT INTO refs(ref_id, name, indexed_at, version) VALUES(1, 'refs/heads/x', 0, 1);
              INSERT INTO ref_files(ref_id, path, blob_id) VALUES(1, 'a', 99);",
         )
         .unwrap();

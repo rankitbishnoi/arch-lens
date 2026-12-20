@@ -89,6 +89,11 @@ All notable changes to ArchLens are recorded here. The format follows
 - `arch-lens cache clean` removes the current repository's index from the user's cache
   (`--all`: every repository's), skipping files another ArchLens process has open, and lists what
   it removed and what was in use.
+- `arch-core`'s index keeps each file's type and callable counts and its namespace, and a
+  version for each file list that rises whenever the list changes, so a summary of a whole
+  branch reads one row per file. Its files are now named `index-v2-*`: the first run after
+  upgrading indexes every file again, and `cache clean` leaves the old `index-v1-*` files, which
+  can be deleted by hand.
 - `arch-lens ui` serves the web UI built into the binary on 127.0.0.1, on a free port, and prints
   its URL. The UI is a placeholder page for now.
 - The web UI follows the system's light or dark setting. Its colours, type scale and spacing come

@@ -18,6 +18,8 @@ use support::index::{branch, folder, index, index_with, open, raw, registry};
 use support::toy::{FULL, OTHER, TOY, ToyPack};
 use support::{commit_all, git, init, write};
 
+const MAIN: &str = "refs/heads/main";
+
 fn count(folder: &std::path::Path, table: &str) -> i64 {
     raw(folder)
         .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
@@ -501,8 +503,8 @@ fn leftover_staging_and_retired_lists_are_cleared() {
         .query_row("SELECT blob_id FROM blobs", [], |r| r.get(0))
         .unwrap();
     conn.execute_batch(&format!(
-        "INSERT INTO refs(ref_id, name, commit_hex, indexed_at) VALUES(98, 'retired:98', NULL, 0);
-         INSERT INTO refs(ref_id, name, commit_hex, indexed_at) VALUES(99, 'staging:99', NULL, 0);
+        "INSERT INTO refs(ref_id, name, commit_hex, indexed_at, version) VALUES(98, 'retired:98', NULL, 0, 0);
+         INSERT INTO refs(ref_id, name, commit_hex, indexed_at, version) VALUES(99, 'staging:99', NULL, 0, 0);
          INSERT INTO ref_files VALUES(98, 'a.toy', {blob}), (99, 'a.toy', {blob}),
                                      (99, 'b.toy', {blob});"
     ))
@@ -532,7 +534,7 @@ fn leftover_staging_and_retired_lists_are_cleared() {
         .unwrap();
     assert_eq!(left, 0);
     conn.execute_batch(&format!(
-        "INSERT INTO refs(ref_id, name, commit_hex, indexed_at) VALUES(97, 'staging:97', NULL, 0);
+        "INSERT INTO refs(ref_id, name, commit_hex, indexed_at, version) VALUES(97, 'staging:97', NULL, 0, 0);
          INSERT INTO ref_files VALUES(97, 'z.toy', {blob});"
     ))
     .unwrap();
@@ -596,4 +598,180 @@ fn a_working_tree_path_that_is_not_utf8_cannot_name_a_list() {
     );
     let error = list_name(&open(&parent), &Source::Worktree).unwrap_err();
     assert!(error.to_string().contains("not UTF-8"), "{error}");
+}
+
+/// Each file's row carries its type and callable counts and its namespace, so a summary of a
+/// list reads one row per file and no definition rows.
+#[test]
+fn counts_and_namespace_are_stored() {
+    let dir = init("index-counts");
+    write(
+        &dir,
+        "src/a.toy",
+        "ns acme.orders\ntype t:A A pub 9\nfn t:A#m m pub 3 m() parent=t:A\n\
+         type t:A$In In pub 8 parent=t:A\nfn t:A$In#n n pub 8 n() parent=t:A$In\n\
+         fn t:A#o o priv 9 o() parent=t:A\n",
+    );
+    write(&dir, "src/b.toy", "type t:B B pub 1\n");
+    write(&dir, "src/bad.toy", "boom\n");
+    commit_all(&dir, "base");
+    let at = folder("counts");
+    index(&mut Index::open(&at).unwrap(), &open(&dir), &branch("main"));
+    let rows: Vec<(String, i64, i64, Option<String>)> = raw(&at)
+        .prepare(
+            "SELECT f.path, b.types, b.callables, b.namespace
+             FROM ref_files f JOIN blobs b ON b.blob_id = f.blob_id ORDER BY f.path",
+        )
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(
+        rows,
+        [
+            ("src/a.toy".to_owned(), 2, 3, Some("acme.orders".to_owned())),
+            ("src/b.toy".to_owned(), 1, 0, None),
+            // A file the pack failed on stores nothing to count.
+            ("src/bad.toy".to_owned(), 0, 0, None),
+        ]
+    );
+}
+
+fn list_version(at: &std::path::Path, name: &str) -> i64 {
+    raw(at)
+        .query_row("SELECT version FROM refs WHERE name = ?1", [name], |r| {
+            r.get(0)
+        })
+        .unwrap()
+}
+
+/// A list's version rises whenever its files or its commit change, however close together,
+/// and stays when an indexing run changes nothing: what a cache of the list is keyed on.
+#[test]
+fn list_version_rises_on_every_replace() {
+    let dir = init("index-list-version");
+    write(&dir, "a.toy", "type t:A A pub 1\n");
+    commit_all(&dir, "base");
+    let at = folder("list-version");
+    let mut idx = Index::open(&at).unwrap();
+    index(&mut idx, &open(&dir), &branch("main"));
+    let first = list_version(&at, MAIN);
+
+    // Nothing changed: the same version.
+    index(&mut idx, &open(&dir), &branch("main"));
+    assert_eq!(list_version(&at, MAIN), first);
+
+    // Two changes within the same second each give a new version.
+    write(&dir, "a.toy", "type t:A A pub 1\ntype t:A2 A2 pub 2\n");
+    commit_all(&dir, "second");
+    index(&mut idx, &open(&dir), &branch("main"));
+    let second = list_version(&at, MAIN);
+    write(&dir, "b.toy", "type t:B B pub 1\n");
+    commit_all(&dir, "third");
+    index(&mut idx, &open(&dir), &branch("main"));
+    let third = list_version(&at, MAIN);
+    assert!(first < second && second < third, "{first} {second} {third}");
+
+    // A commit that changes no indexed file still moves the list to a new commit.
+    write(&dir, "notes.txt", "not code\n");
+    commit_all(&dir, "notes");
+    index(&mut idx, &open(&dir), &branch("main"));
+    let fourth = list_version(&at, MAIN);
+    assert!(third < fourth, "{third} {fourth}");
+
+    // A change larger than one list commit is switched in under a staging name, and rises too.
+    let mut small = Index::open_with(
+        &at,
+        arch_core::index::IndexOptions::default().with_list_commit_paths(1),
+    )
+    .unwrap();
+    write(&dir, "c.toy", "type t:C C pub 1\n");
+    write(&dir, "d.toy", "type t:D D pub 1\n");
+    commit_all(&dir, "large");
+    index(&mut small, &open(&dir), &branch("main"));
+    let fifth = list_version(&at, MAIN);
+    assert!(fourth < fifth, "{fourth} {fifth}");
+
+    // Versions are not reused across lists either, nor when a list is dropped and indexed
+    // again.
+    git(&dir, &["branch", "-q", "other"]);
+    index(&mut idx, &open(&dir), &branch("other"));
+    let other = list_version(&at, "refs/heads/other");
+    assert!(other > fifth);
+    assert!(idx.drop_list("refs/heads/other").unwrap());
+    index(&mut idx, &open(&dir), &branch("other"));
+    assert!(list_version(&at, "refs/heads/other") > other);
+}
+
+/// A working-tree list holds only the files a pack claims, so it cannot tell whether anything
+/// else in the tree changed: its version moves on every run.
+#[test]
+fn worktree_list_version_rises_on_every_run() {
+    let dir = init("index-worktree-version");
+    write(&dir, "a.toy", "type t:A A pub 1\n");
+    commit_all(&dir, "base");
+    let at = folder("worktree-version");
+    let mut idx = Index::open(&at).unwrap();
+    let handle = open(&dir);
+    let name = list_name(&handle, &Source::Worktree).unwrap();
+    index(&mut idx, &handle, &Source::Worktree);
+    let first = list_version(&at, &name);
+    write(&dir, ".arch/system.json", "{}\n");
+    index(&mut idx, &open(&dir), &Source::Worktree);
+    let second = list_version(&at, &name);
+    assert!(first < second, "{first} {second}");
+}
+
+/// The counter that hands out list versions is checked against the versions lists hold: one
+/// lost or set back never hands out a version again, and one that is not a number of zero or
+/// more is damage.
+#[test]
+fn list_version_counter_never_goes_back() {
+    let dir = init("index-version-counter");
+    write(&dir, "a.toy", "type t:A A pub 1\n");
+    commit_all(&dir, "base");
+    let at = folder("version-counter");
+    let mut idx = Index::open(&at).unwrap();
+    index(&mut idx, &open(&dir), &branch("main"));
+    let first = list_version(&at, MAIN);
+    for (step, change) in [
+        "DELETE FROM meta WHERE key = 'list_version'",
+        "UPDATE meta SET value = '0' WHERE key = 'list_version'",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let before = list_version(&at, MAIN);
+        raw(&at).execute(change, []).unwrap();
+        write(
+            &dir,
+            "a.toy",
+            format!("type t:A A pub 1\ntype t:S{step} S pub 2\n"),
+        );
+        commit_all(&dir, &format!("step {step}"));
+        index(&mut idx, &open(&dir), &branch("main"));
+        assert!(list_version(&at, MAIN) > before, "{change}");
+    }
+    assert!(list_version(&at, MAIN) > first);
+
+    raw(&at)
+        .execute(
+            "UPDATE meta SET value = '-5' WHERE key = 'list_version'",
+            [],
+        )
+        .unwrap();
+    write(&dir, "b.toy", "type t:B B pub 1\n");
+    commit_all(&dir, "negative");
+    let report = idx
+        .index_source(
+            &open(&dir),
+            &branch("main"),
+            &PathFilter::all(),
+            &registry(),
+        )
+        .unwrap();
+    // Found while writing the list: the index is rebuilt and the run carries on into it.
+    assert!(report.rebuilt, "{report:?}");
+    assert_eq!(list_version(&at, MAIN), 1);
 }

@@ -55,8 +55,8 @@ pub fn index(index: &mut Index, handle: &ReaderHandle, source: &Source) -> Index
 
 /// The live generation's database file in `folder`.
 pub fn live_file(folder: &Path) -> PathBuf {
-    let pointer = std::fs::read_to_string(folder.join("index-v1.current")).expect("a pointer");
-    folder.join(format!("index-v1-g{}.sqlite", pointer.trim()))
+    let pointer = std::fs::read_to_string(folder.join("index-v2.current")).expect("a pointer");
+    folder.join(format!("index-v2-g{}.sqlite", pointer.trim()))
 }
 
 /// A plain connection to the live generation, outside the index's own code.
@@ -69,9 +69,9 @@ pub fn raw(folder: &Path) -> rusqlite::Connection {
 
 /// Moves the pointer to generation `g`, the way a rebuild would: write, then rename.
 pub fn move_pointer(folder: &Path, g: u64) {
-    let tmp = folder.join("index-v1.current.test-tmp");
+    let tmp = folder.join("index-v2.current.test-tmp");
     std::fs::write(&tmp, format!("{g}\n")).unwrap();
-    std::fs::rename(&tmp, folder.join("index-v1.current")).unwrap();
+    std::fs::rename(&tmp, folder.join("index-v2.current")).unwrap();
 }
 
 /// `n` files `f00.toy` … each declaring one type whose id and label hold `word`.
@@ -98,7 +98,7 @@ pub fn make_private(dir: &Path) {
 
 /// The generation the pointer in `folder` names.
 pub fn generation(folder: &Path) -> u64 {
-    std::fs::read_to_string(folder.join("index-v1.current"))
+    std::fs::read_to_string(folder.join("index-v2.current"))
         .expect("a pointer")
         .trim()
         .parse()

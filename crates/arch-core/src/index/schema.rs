@@ -34,6 +34,10 @@ CREATE TABLE blobs(
     def_count INTEGER NOT NULL,
     extras BLOB NOT NULL,
     ck INTEGER NOT NULL,
+    types INTEGER NOT NULL,
+    callables INTEGER NOT NULL,
+    namespace TEXT,
+    sck INTEGER NOT NULL,
     UNIQUE(hash, pack, pack_version, format_version)
 );
 CREATE TABLE defs(
@@ -57,7 +61,8 @@ CREATE TABLE refs(
     ref_id INTEGER PRIMARY KEY,
     name TEXT NOT NULL UNIQUE,
     commit_hex TEXT,
-    indexed_at INTEGER NOT NULL
+    indexed_at INTEGER NOT NULL,
+    version INTEGER NOT NULL
 );
 CREATE TABLE ref_files(
     ref_id INTEGER NOT NULL,
@@ -122,7 +127,10 @@ pub(crate) fn open(path: &Path, create: bool) -> Result<Connection, IndexError> 
         ensure_tables(&conn, path)?;
     } else {
         match schema_version(&conn)? {
-            Some(version) => check_version(&version, path)?,
+            Some(version) => {
+                check_version(&version, path)?;
+                check_columns(&conn, path)?;
+            }
             None => {
                 let tables: i64 =
                     conn.query_row("SELECT count(*) FROM sqlite_schema", [], |r| r.get(0))?;
@@ -166,6 +174,35 @@ fn ensure_tables(conn: &Connection, path: &Path) -> Result<(), IndexError> {
         [SCHEMA_VERSION.to_string()],
     )?;
     tx.commit()?;
+    Ok(())
+}
+
+/// Fails with damage when a file that says it holds this version lacks a column this version
+/// added: a file written under the version's name by other code. Otherwise every query on it
+/// would fail with "no such column", which is reported, never rebuilt.
+fn check_columns(conn: &Connection, path: &Path) -> Result<(), IndexError> {
+    for probe in [
+        "SELECT types, callables, namespace, sck FROM blobs LIMIT 0",
+        "SELECT version FROM refs LIMIT 0",
+    ] {
+        match conn.prepare(probe) {
+            Ok(_) => {}
+            // "No such column" or "no such table"; anything else is sorted as every other
+            // SQLite error is, so a busy or out-of-memory open is not rebuilt.
+            Err(
+                rusqlite::Error::SqliteFailure(e, _)
+                | rusqlite::Error::SqlInputError { error: e, .. },
+            ) if i32::from(e.extended_code) & 0xff == 1 => {
+                return Err(IndexError::Damaged {
+                    message: format!(
+                        "{} says schema version {SCHEMA_VERSION} but lacks its columns",
+                        path.display()
+                    ),
+                });
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
     Ok(())
 }
 

@@ -132,7 +132,7 @@ fn removes_the_current_repositorys_index() {
     // From a subfolder too.
     std::fs::create_dir_all(repo.join("sub")).unwrap();
     let stdout = run_until_removed(&repo.join("sub"), &home, &[]);
-    for name in ["index-v1.current", "index-v1-g1.sqlite", "index-v1-g1.lock"] {
+    for name in ["index-v2.current", "index-v2-g1.sqlite", "index-v2-g1.lock"] {
         let line = format!("removed {} (", folder.join(name).display());
         assert!(stdout.contains(&line), "no {line:?} in:\n{stdout}");
         assert!(!folder.join(name).exists());
@@ -174,19 +174,19 @@ fn all_removes_every_repositorys_index_and_leaves_other_files() {
     let second = index_of(&two, &home);
     assert_ne!(first, second);
     std::fs::write(cache_root(&home).join("notes.txt"), "keep").unwrap();
-    std::fs::write(first.join("index-v2-g1.sqlite"), "another version").unwrap();
+    std::fs::write(first.join("index-v1-g1.sqlite"), "another version").unwrap();
     let stdout = run_until_removed(&base, &home, &["--all"]);
     for folder in [&first, &second] {
-        assert!(!folder.join("index-v1-g1.sqlite").exists(), "{stdout}");
+        assert!(!folder.join("index-v2-g1.sqlite").exists(), "{stdout}");
     }
     assert!(
         stdout.contains(&format!(
-            "left: {} (not an ArchLens v1 file)",
-            first.join("index-v2-g1.sqlite").display()
+            "left: {} (not an ArchLens v2 file)",
+            first.join("index-v1-g1.sqlite").display()
         )),
         "{stdout}"
     );
-    assert!(first.join("index-v2-g1.sqlite").exists());
+    assert!(first.join("index-v1-g1.sqlite").exists());
     assert!(cache_root(&home).join("notes.txt").exists());
 }
 
@@ -218,7 +218,7 @@ fn a_generation_open_in_another_process_is_reported_in_use() {
     assert!(
         stdout.contains(&format!(
             "in use: {}",
-            folder.join("index-v1-g1.sqlite").display()
+            folder.join("index-v2-g1.sqlite").display()
         )),
         "{stdout}"
     );
@@ -226,12 +226,12 @@ fn a_generation_open_in_another_process_is_reported_in_use() {
         stdout.lines().last().unwrap().ends_with("; 1 in use"),
         "{stdout}"
     );
-    assert!(folder.join("index-v1-g1.sqlite").exists());
-    assert!(folder.join("index-v1.current").exists());
+    assert!(folder.join("index-v2-g1.sqlite").exists());
+    assert!(folder.join("index-v2.current").exists());
     drop(child.stdin.take());
     assert!(child.wait().unwrap().success());
     let stdout = run_until_removed(&repo, &home, &[]);
-    assert!(!folder.join("index-v1-g1.sqlite").exists(), "{stdout}");
+    assert!(!folder.join("index-v2-g1.sqlite").exists(), "{stdout}");
 }
 
 #[test]
@@ -244,7 +244,7 @@ fn a_running_index_leaves_the_folder_alone() {
     let held = std::fs::File::options()
         .read(true)
         .write(true)
-        .open(folder.join("index-v1.indexing.lock"))
+        .open(folder.join("index-v2.indexing.lock"))
         .unwrap();
     held.lock().unwrap();
     let (output, stdout) = run(&repo, &home, &[]);
@@ -254,7 +254,7 @@ fn a_running_index_leaves_the_folder_alone() {
         "{stdout}"
     );
     assert!(!stdout.contains("removed /"), "{stdout}");
-    assert!(folder.join("index-v1-g1.sqlite").exists());
+    assert!(folder.join("index-v2-g1.sqlite").exists());
     drop(held);
 }
 
@@ -275,12 +275,12 @@ fn all_carries_on_past_a_folder_it_cannot_clean_and_fails() {
     assert!(
         stdout.contains(&format!(
             "removed {} (",
-            second.join("index-v1-g1.sqlite").display()
+            second.join("index-v2-g1.sqlite").display()
         )),
         "{stdout}"
     );
-    assert!(!second.join("index-v1-g1.sqlite").exists());
-    assert!(first.join("index-v1-g1.sqlite").exists());
+    assert!(!second.join("index-v2-g1.sqlite").exists());
+    assert!(first.join("index-v2-g1.sqlite").exists());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         stderr.contains("error: ") && stderr.contains(&first.display().to_string()),

@@ -49,7 +49,7 @@ fn found_at_open(at: &Path) -> String {
     let held = std::fs::File::options()
         .read(true)
         .write(true)
-        .open(at.join("index-v1.indexing.lock"))
+        .open(at.join("index-v2.indexing.lock"))
         .unwrap();
     held.lock().unwrap();
     let damage = match Index::open(at) {
