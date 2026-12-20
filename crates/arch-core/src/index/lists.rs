@@ -117,6 +117,65 @@ fn now() -> i64 {
         .map_or(0, |d| d.as_secs() as i64)
 }
 
+/// The next list version: one more than any this generation has given out, so a list that is
+/// replaced, however soon after, never shows the same version twice. Versions restart in a new
+/// generation; whoever keys a cache on one keys it on the generation too. The counter is checked
+/// against the versions lists hold, so a counter lost or set back never hands out one again.
+fn next_version(tx: &Connection) -> Result<i64, IndexError> {
+    let last: Option<String> = tx
+        .prepare_cached("SELECT value FROM meta WHERE key = 'list_version'")?
+        .query_row([], |r| r.get(0))
+        .optional()
+        .map_err(super::typed)?;
+    let last = match last {
+        None => 0,
+        Some(v) => {
+            v.parse::<i64>()
+                .ok()
+                .filter(|&n| n >= 0)
+                .ok_or_else(|| IndexError::Damaged {
+                    message: "the last list version is not a number of zero or more".to_owned(),
+                })?
+        }
+    };
+    let held: i64 = tx
+        .prepare_cached("SELECT coalesce(max(version), 0) FROM refs")?
+        .query_row([], |r| r.get(0))
+        .map_err(super::typed)?;
+    let next = last
+        .max(held)
+        .checked_add(1)
+        .ok_or_else(|| IndexError::Damaged {
+            message: "the last list version is the largest there is".to_owned(),
+        })?;
+    tx.prepare_cached(
+        "INSERT INTO meta(key, value) VALUES('list_version', ?1)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+    )?
+    .execute([next.to_string()])?;
+    Ok(next)
+}
+
+/// The version of list `name`: a commit's list gets a new one each time its files or its commit
+/// change, a working-tree list on every run. `None` when the list is not stored.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "read by the query layer, which is built on it next"
+    )
+)]
+pub(crate) fn version(conn: &Connection, name: &str) -> Result<Option<i64>, IndexError> {
+    let Some(ref_id) = find(conn, name)? else {
+        return Ok(None);
+    };
+    let version = conn
+        .prepare_cached("SELECT version FROM refs WHERE ref_id = ?1")?
+        .query_row([ref_id], |r| r.get(0))
+        .map_err(super::typed)?;
+    Ok(Some(version))
+}
+
 /// The rows of list `ref_id`, sorted by path.
 fn rows(conn: &Connection, ref_id: i64) -> Result<Vec<(String, i64)>, IndexError> {
     let rows = conn
@@ -199,6 +258,20 @@ pub(crate) fn replace(
         None => Vec::new(),
     };
     let changed = changes(&old, entries);
+    let old_commit: Option<String> = match old_id {
+        Some(id) => conn
+            .prepare_cached("SELECT commit_hex FROM refs WHERE ref_id = ?1")?
+            .query_row([id], |r| r.get(0))
+            .map_err(super::typed)?,
+        None => None,
+    };
+    // A commit list whose files and commit are unchanged keeps its version. A working-tree list
+    // (no commit) moves on every run: it holds only the files a pack claims, so an edit to
+    // anything else in the tree, such as an `.arch` file, would not show in its files.
+    let moved = commit.is_none()
+        || old_id.is_none()
+        || !changed.is_empty()
+        || old_commit.as_deref() != commit;
     let changed_bytes: u64 = changed
         .iter()
         .map(|c| match *c {
@@ -207,12 +280,19 @@ pub(crate) fn replace(
         .sum();
     if changed.len() <= batch.paths && changed_bytes <= batch.bytes {
         return wal.step(conn, |tx| {
-            tx.prepare_cached(
-                "INSERT INTO refs(name, commit_hex, indexed_at) VALUES(?1, ?2, ?3)
-                 ON CONFLICT(name) DO UPDATE SET commit_hex = excluded.commit_hex,
-                                                 indexed_at = excluded.indexed_at",
-            )?
-            .execute(params![name, commit, now()])?;
+            if moved {
+                let version = next_version(tx)?;
+                tx.prepare_cached(
+                    "INSERT INTO refs(name, commit_hex, indexed_at, version) VALUES(?1, ?2, ?3, ?4)
+                     ON CONFLICT(name) DO UPDATE SET commit_hex = excluded.commit_hex,
+                                                     indexed_at = excluded.indexed_at,
+                                                     version = excluded.version",
+                )?
+                .execute(params![name, commit, now(), version])?;
+            } else {
+                tx.prepare_cached("UPDATE refs SET indexed_at = ?2 WHERE name = ?1")?
+                    .execute(params![name, now()])?;
+            }
             let ref_id = find(tx, name)?.ok_or_else(|| {
                 super::invariant(format!("list {name:?} was written but cannot be found"))
             })?;
@@ -235,8 +315,11 @@ pub(crate) fn replace(
     drop(old);
 
     let staging = wal.step(conn, |tx| {
-        tx.prepare_cached("INSERT INTO refs(name, commit_hex, indexed_at) VALUES(?1, ?2, ?3)")?
-            .execute(params![format!("{STAGING}new"), commit, now()])?;
+        // Version 0 is never seen: the list is hidden until the switch gives it a real one.
+        tx.prepare_cached(
+            "INSERT INTO refs(name, commit_hex, indexed_at, version) VALUES(?1, ?2, ?3, 0)",
+        )?
+        .execute(params![format!("{STAGING}new"), commit, now()])?;
         let id = tx.last_insert_rowid();
         tx.prepare_cached("UPDATE refs SET name = ?1 WHERE ref_id = ?2")?
             .execute(params![format!("{STAGING}{id}"), id])?;
@@ -261,10 +344,12 @@ pub(crate) fn replace(
             tx.prepare_cached("UPDATE refs SET name = ?1 WHERE ref_id = ?2")?
                 .execute(params![format!("{RETIRED}{old}"), old])?;
         }
+        let version = next_version(tx)?;
         tx.prepare_cached(
-            "UPDATE refs SET name = ?1, commit_hex = ?2, indexed_at = ?3 WHERE ref_id = ?4",
+            "UPDATE refs SET name = ?1, commit_hex = ?2, indexed_at = ?3, version = ?4
+             WHERE ref_id = ?5",
         )?
-        .execute(params![name, commit, now(), staging])?;
+        .execute(params![name, commit, now(), version, staging])?;
         Ok(())
     })?;
     if let Some(old) = old_id {
@@ -378,7 +463,7 @@ fn fill_unused(conn: &Connection) -> Result<(), IndexError> {
     )?;
     conn.execute(
         "INSERT INTO temp.unused
-         SELECT b.blob_id, ?1 + length(b.extras) + coalesce((
+         SELECT b.blob_id, ?1 + length(b.extras) + coalesce(length(CAST(b.namespace AS BLOB)), 0) + coalesce((
              SELECT sum((length(CAST(d.id AS BLOB)) + length(CAST(d.label AS BLOB)) + length(CAST(d.signature AS BLOB))
                          + length(CAST(d.pack_kind AS BLOB)) + length(CAST(d.visibility_text AS BLOB))
                          + length(d.supertypes)) * ?2 / ?3 + ?4
@@ -475,7 +560,9 @@ mod tests {
         let conn = super::super::schema::open(&dir.join("t.sqlite"), true).unwrap();
         // 600 characters, 1,800 bytes: over the overflow size in bytes, not in characters.
         let wide = "日".repeat(600);
-        let mut x = FileExtraction::new();
+        // The namespace is stored twice (extras and its column), and both sides count it twice:
+        // long enough that counting it once on either side would be noticed.
+        let mut x = FileExtraction::new().with_namespace("n".repeat(200));
         x.definitions.push(Definition::new(
             format!("t:{wide}"),
             DefinitionKind::Type,

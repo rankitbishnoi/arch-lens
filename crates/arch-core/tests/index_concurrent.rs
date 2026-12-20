@@ -94,10 +94,10 @@ fn open_index_follows_a_moved_pointer() {
     assert!(idx.lists().unwrap().is_empty());
     // It let go of generation 1 and holds generation 2.
     assert!(
-        frees_up(&lock_file(&at, "index-v1-g1.lock")),
+        frees_up(&lock_file(&at, "index-v2-g1.lock")),
         "g1 is still held"
     );
-    assert!(lock_file(&at, "index-v1-g2.lock").try_lock().is_err());
+    assert!(lock_file(&at, "index-v2-g2.lock").try_lock().is_err());
 
     // Indexing now writes to generation 2, where a fresh process finds it.
     index(&mut idx, &open(&dir), &branch("main"));
@@ -118,17 +118,17 @@ fn a_bad_pointer_is_rebuilt() {
         "99999999999999999999\n",
     ] {
         let before = idx.generation();
-        std::fs::write(at.join("index-v1.current"), bad).unwrap();
+        std::fs::write(at.join("index-v2.current"), bad).unwrap();
         let error = settled(|| idx.lists());
         assert!(is_rebuilt(&error), "{bad:?}: {error:?}");
         assert!(generation(&at) > before, "{bad:?}");
         assert!(idx.lists().unwrap().is_empty());
         // Opening a bad pointer rebuilds too.
-        std::fs::write(at.join("index-v1.current"), bad).unwrap();
+        std::fs::write(at.join("index-v2.current"), bad).unwrap();
         let reopened = settled(|| Index::open_with(&at, rebuild_often())).unwrap();
         assert_eq!(reopened.generation(), generation(&at));
         // And so does a check.
-        std::fs::write(at.join("index-v1.current"), bad).unwrap();
+        std::fs::write(at.join("index-v2.current"), bad).unwrap();
         assert!(matches!(idx.check(), Ok(CheckOutcome::Rebuilt { .. })));
         assert_eq!(idx.generation(), generation(&at));
         assert!(idx.lists().unwrap().is_empty());
@@ -138,8 +138,8 @@ fn a_bad_pointer_is_rebuilt() {
         let elsewhere = folder("bad-pointer-target");
         std::fs::create_dir_all(&elsewhere).unwrap();
         std::fs::write(elsewhere.join("p"), "1\n").unwrap();
-        std::fs::remove_file(at.join("index-v1.current")).unwrap();
-        std::os::unix::fs::symlink(elsewhere.join("p"), at.join("index-v1.current")).unwrap();
+        std::fs::remove_file(at.join("index-v2.current")).unwrap();
+        std::os::unix::fs::symlink(elsewhere.join("p"), at.join("index-v2.current")).unwrap();
         // A linked pointer is damage: never followed, and replaced by a rebuild.
         let before = idx.generation();
         assert!(is_rebuilt(&settled(|| idx.lists())));
@@ -153,7 +153,7 @@ fn generation_lock_is_shared_while_open() {
     let at = folder("generation-lock");
     let first = Index::open(&at).unwrap();
     let second = Index::open(&at).unwrap();
-    let lock = lock_file(&at, "index-v1-g1.lock");
+    let lock = lock_file(&at, "index-v2-g1.lock");
     assert!(lock.try_lock().is_err(), "nobody may take it exclusively");
     lock.try_lock_shared().expect("others may share it");
     lock.unlock().unwrap();
@@ -171,7 +171,7 @@ fn second_indexer_waits_for_the_lock() {
     let at = folder("waits");
     let mut idx = Index::open(&at).unwrap();
     // Another indexer holds the lock.
-    let held = lock_file(&at, "index-v1.indexing.lock");
+    let held = lock_file(&at, "index-v2.indexing.lock");
     held.lock().unwrap();
     let (done_tx, done_rx) = std::sync::mpsc::channel();
     let run = std::thread::spawn(move || {
@@ -197,7 +197,7 @@ fn a_waiting_run_says_so() {
     commit_all(&dir, "base");
     let at = folder("waiting-progress");
     let mut idx = Index::open(&at).unwrap();
-    let held = lock_file(&at, "index-v1.indexing.lock");
+    let held = lock_file(&at, "index-v2.indexing.lock");
     held.lock().unwrap();
     let (phase_tx, phase_rx) = std::sync::mpsc::channel();
     let run = std::thread::spawn(move || {
@@ -294,7 +294,7 @@ fn a_pointer_to_a_missing_generation_is_rebuilt() {
     // The next number past every generation the folder has seen.
     assert_eq!(generation(&at), 8);
     assert!(
-        !at.join("index-v1-g7.sqlite").exists(),
+        !at.join("index-v2-g7.sqlite").exists(),
         "the missing generation was made up"
     );
     index(&mut idx, &open(&dir), &branch("main"));
@@ -309,9 +309,9 @@ fn a_pointer_to_a_missing_generation_is_rebuilt() {
 fn a_pointer_removed_by_clean_is_recreated_and_reported_rebuilt() {
     let at = folder("removed-pointer");
     let (_dir, mut idx) = indexed("index-removed-pointer", &at, IndexOptions::default());
-    std::fs::remove_file(at.join("index-v1.current")).unwrap();
+    std::fs::remove_file(at.join("index-v2.current")).unwrap();
     // While another run holds the repository, it says so rather than wait.
-    let held = lock_file(&at, "index-v1.indexing.lock");
+    let held = lock_file(&at, "index-v2.indexing.lock");
     held.lock().unwrap();
     assert!(matches!(
         idx.lists(),
@@ -335,11 +335,11 @@ fn a_rebuild_writes_the_next_generation_and_moves_the_pointer() {
         || fresh.symbol_by_id(MAIN, "t:Alpha", 10)
     )));
     assert_eq!(generation(&at), 2);
-    assert!(at.join("index-v1-g2.sqlite").exists());
+    assert!(at.join("index-v2-g2.sqlite").exists());
     // Its tables are in the database file itself, not only in a write-ahead log.
     drop(fresh);
     let conn = rusqlite::Connection::open_with_flags(
-        at.join("index-v1-g2.sqlite"),
+        at.join("index-v2-g2.sqlite"),
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
     )
     .unwrap();
@@ -362,7 +362,7 @@ fn generation_numbers_are_never_reused() {
     let at = folder("never-reused");
     let (_dir, mut idx) = indexed("index-never-reused", &at, IndexOptions::default());
     // A generation 5 someone still holds, left from before.
-    let stale = lock_file_create(&at, "index-v1-g5.lock");
+    let stale = lock_file_create(&at, "index-v2-g5.lock");
     stale.lock_shared().unwrap();
     damage(&at);
     let mut fresh = Index::open(&at).unwrap();
@@ -377,7 +377,7 @@ fn generation_numbers_are_never_reused() {
     assert!(is_rebuilt(&settled(|| idx.lists())));
     assert_eq!(idx.generation(), 6);
     assert!(
-        at.join("index-v1-g5.lock").exists(),
+        at.join("index-v2-g5.lock").exists(),
         "a held generation is kept"
     );
     drop(stale);
@@ -388,7 +388,7 @@ fn a_generation_number_past_the_pointer_limit_is_refused() {
     let at = folder("number-limit");
     let (_dir, idx) = indexed("index-number-limit", &at, IndexOptions::default());
     drop(idx);
-    let last = lock_file_create(&at, "index-v1-g9999999999999999999.lock");
+    let last = lock_file_create(&at, "index-v2-g9999999999999999999.lock");
     last.lock_shared().unwrap();
     damage(&at);
     let mut fresh = Index::open(&at).unwrap();
@@ -406,7 +406,7 @@ fn a_waiting_indexer_writes_to_the_new_generation() {
     // in another process would.
     let spare = folder("waiting-new-generation-spare");
     drop(Index::open(&spare).unwrap());
-    let held = lock_file(&at, "index-v1.indexing.lock");
+    let held = lock_file(&at, "index-v2.indexing.lock");
     held.lock().unwrap();
     let (done_tx, done_rx) = std::sync::mpsc::channel();
     let run = std::thread::spawn(move || {
@@ -416,8 +416,8 @@ fn a_waiting_indexer_writes_to_the_new_generation() {
     });
     assert!(done_rx.recv_timeout(Duration::from_millis(300)).is_err());
     std::fs::copy(
-        spare.join("index-v1-g1.sqlite"),
-        at.join("index-v1-g2.sqlite"),
+        spare.join("index-v2-g1.sqlite"),
+        at.join("index-v2-g2.sqlite"),
     )
     .unwrap();
     move_pointer(&at, 2);
@@ -432,12 +432,12 @@ fn a_waiting_indexer_writes_to_the_new_generation() {
     // Swept by the run; a moment's hold by another test's `git` child leaves it to the next
     // run's sweep.
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while at.join("index-v1-g1.sqlite").exists() && std::time::Instant::now() < deadline {
+    while at.join("index-v2-g1.sqlite").exists() && std::time::Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(20));
         fresh.drop_list("refs/heads/none").unwrap();
     }
     assert!(
-        !at.join("index-v1-g1.sqlite").exists(),
+        !at.join("index-v2-g1.sqlite").exists(),
         "the old generation was swept"
     );
 }
@@ -457,12 +457,12 @@ fn a_rebuild_sweeps_the_generation_it_replaced() {
         assert!(is_rebuilt(&settled(
             || idx.symbol_by_id(MAIN, "t:Alpha", 10)
         )));
-        assert!(at.join("index-v1-g2.sqlite").exists());
+        assert!(at.join("index-v2-g2.sqlite").exists());
         left = [
-            "index-v1-g1.sqlite",
-            "index-v1-g1.sqlite-wal",
-            "index-v1-g1.sqlite-shm",
-            "index-v1-g1.lock",
+            "index-v2-g1.sqlite",
+            "index-v2-g1.sqlite-wal",
+            "index-v2-g1.sqlite-shm",
+            "index-v2-g1.lock",
         ]
         .into_iter()
         .filter(|name| at.join(name).exists())
@@ -518,7 +518,7 @@ fn damage_found_by_a_query_while_indexing_is_rebuild_waiting() {
     let (_dir, idx) = indexed("index-query-waiting", &at, IndexOptions::default());
     drop(idx);
     damage(&at);
-    let held = lock_file(&at, "index-v1.indexing.lock");
+    let held = lock_file(&at, "index-v2.indexing.lock");
     held.lock().unwrap();
     let (tx, rx) = std::sync::mpsc::channel();
     let at2 = at.clone();
@@ -547,11 +547,11 @@ fn open_on_damage_while_indexing_is_rebuild_waiting() {
     let at = folder("open-waiting");
     drop(Index::open(&at).unwrap());
     // An overwritten header: SQLite no longer sees a database.
-    let file = at.join("index-v1-g1.sqlite");
+    let file = at.join("index-v2-g1.sqlite");
     let mut bytes = std::fs::read(&file).unwrap();
     bytes[..100].fill(0x5a);
     std::fs::write(&file, bytes).unwrap();
-    let held = lock_file(&at, "index-v1.indexing.lock");
+    let held = lock_file(&at, "index-v2.indexing.lock");
     held.lock().unwrap();
     let (tx, rx) = std::sync::mpsc::channel();
     let at2 = at.clone();
@@ -593,7 +593,7 @@ fn a_generation_lock_file_removed_under_a_waiter_is_taken_again() {
     let at = folder("lock-file-removed");
     drop(Index::open(&at).unwrap());
     // A sweep or a clean holds generation 1's lock; an opener waits on it.
-    let sweeper = lock_file(&at, "index-v1-g1.lock");
+    let sweeper = lock_file(&at, "index-v2-g1.lock");
     sweeper.lock().unwrap();
     let (tx, rx) = std::sync::mpsc::channel();
     let at2 = at.clone();
@@ -603,12 +603,12 @@ fn a_generation_lock_file_removed_under_a_waiter_is_taken_again() {
         "it waits"
     );
     // The lock file is removed and the lock let go, as a sweep does.
-    std::fs::remove_file(at.join("index-v1-g1.lock")).unwrap();
+    std::fs::remove_file(at.join("index-v2-g1.lock")).unwrap();
     drop(sweeper);
     let idx = rx.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
     assert_eq!(idx.generation(), 1);
     // It holds the lock file that is there now, not the removed one.
-    let now = lock_file(&at, "index-v1-g1.lock");
+    let now = lock_file(&at, "index-v2-g1.lock");
     assert!(now.try_lock().is_err(), "the lock at the name is not held");
     drop(idx);
 }
@@ -617,7 +617,7 @@ fn a_generation_lock_file_removed_under_a_waiter_is_taken_again() {
 fn a_removed_pointer_after_locking_starts_over() {
     let at = folder("pointer-removed-after-lock");
     drop(Index::open(&at).unwrap());
-    let sweeper = lock_file(&at, "index-v1-g1.lock");
+    let sweeper = lock_file(&at, "index-v2-g1.lock");
     sweeper.lock().unwrap();
     let (tx, rx) = std::sync::mpsc::channel();
     let at2 = at.clone();
@@ -627,7 +627,7 @@ fn a_removed_pointer_after_locking_starts_over() {
         "it waits"
     );
     // A clean removes the pointer while the opener waits for the generation.
-    std::fs::remove_file(at.join("index-v1.current")).unwrap();
+    std::fs::remove_file(at.join("index-v2.current")).unwrap();
     drop(sweeper);
     let idx = rx.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
     assert_eq!(
@@ -658,7 +658,7 @@ fn drop_list_after_another_index_rebuilt_is_rebuilt() {
 fn drop_list_on_a_bad_pointer_rebuilds() {
     let at = folder("drop-bad-pointer");
     let (_dir, mut idx) = indexed("index-drop-bad-pointer", &at, IndexOptions::default());
-    std::fs::write(at.join("index-v1.current"), "nonsense\n").unwrap();
+    std::fs::write(at.join("index-v2.current"), "nonsense\n").unwrap();
     assert!(is_rebuilt(&idx.drop_list(MAIN)));
     assert_eq!(generation(&at), 2);
     assert!(!idx.drop_list(MAIN).unwrap());
@@ -687,7 +687,7 @@ fn drop_list_on_a_damaged_page_rebuilds() {
 fn index_source_on_a_bad_pointer_rebuilds_and_says_so() {
     let at = folder("index-source-bad-pointer");
     let (dir, mut idx) = indexed("index-source-bad-pointer", &at, IndexOptions::default());
-    std::fs::write(at.join("index-v1.current"), "nonsense\n").unwrap();
+    std::fs::write(at.join("index-v2.current"), "nonsense\n").unwrap();
     let report = index(&mut idx, &open(&dir), &branch("main"));
     assert!(report.rebuilt);
     assert_eq!(generation(&at), 2);
@@ -725,7 +725,7 @@ fn a_rebuild_that_fails_does_not_use_up_the_hour() {
     );
     drop(idx);
     // No number is left past this file's, so the first rebuild fails.
-    let last = at.join("index-v1-g9999999999999999999.lock");
+    let last = at.join("index-v2-g9999999999999999999.lock");
     std::fs::write(&last, "").unwrap();
     damage(&at);
     let mut idx = Index::open(&at).unwrap();
@@ -750,7 +750,7 @@ fn a_rebuild_that_fails_leaves_no_files_behind() {
     );
     drop(idx);
     // A folder where SQLite wants generation 2's rollback journal: creating it fails.
-    let journal = at.join("index-v1-g2.sqlite-journal");
+    let journal = at.join("index-v2-g2.sqlite-journal");
     std::fs::create_dir(&journal).unwrap();
     damage(&at);
     let mut idx = Index::open(&at).unwrap();
@@ -762,11 +762,11 @@ fn a_rebuild_that_fails_leaves_no_files_behind() {
         );
         assert_eq!(generation(&at), 1);
         assert!(
-            !at.join("index-v1-g2.sqlite").exists(),
+            !at.join("index-v2-g2.sqlite").exists(),
             "a failed try left its file"
         );
         assert!(
-            !at.join("index-v1-g3.sqlite").exists(),
+            !at.join("index-v2-g3.sqlite").exists(),
             "failed tries pile up"
         );
     }
@@ -781,16 +781,16 @@ fn a_rebuild_that_fails_leaves_no_files_behind() {
 fn a_first_pointer_that_fails_leaves_no_files_behind() {
     let at = folder("failed-first-pointer-no-files");
     drop(Index::open(&at).unwrap());
-    std::fs::remove_file(at.join("index-v1.current")).unwrap();
-    let journal = at.join("index-v1-g2.sqlite-journal");
+    std::fs::remove_file(at.join("index-v2.current")).unwrap();
+    let journal = at.join("index-v2-g2.sqlite-journal");
     std::fs::create_dir(&journal).unwrap();
     for _ in 0..3 {
         assert!(Index::open(&at).is_err());
         assert!(
-            !at.join("index-v1-g2.sqlite").exists(),
+            !at.join("index-v2-g2.sqlite").exists(),
             "a failed try left its file"
         );
-        assert!(!at.join("index-v1.current").exists());
+        assert!(!at.join("index-v2.current").exists());
     }
     std::fs::remove_dir(&journal).unwrap();
     assert_eq!(Index::open(&at).unwrap().generation(), 2);
@@ -816,11 +816,11 @@ fn is_link(at: &std::path::Path, name: &str) -> bool {
 fn a_link_at_a_generation_lock_name_is_stepped_past_by_sweeps() {
     let at = folder("sweep-steps-past-link");
     let (dir, mut idx) = indexed("index-sweep-steps-past-link", &at, IndexOptions::default());
-    let target = plant_link(&at, "index-v1-g5.lock", "sweep");
+    let target = plant_link(&at, "index-v2-g5.lock", "sweep");
     // Every run and drop sweeps first; the link must not stop them.
     index(&mut idx, &open(&dir), &branch("main"));
     assert!(!idx.drop_list("refs/heads/none").unwrap());
-    assert!(is_link(&at, "index-v1-g5.lock"), "the link was removed");
+    assert!(is_link(&at, "index-v2-g5.lock"), "the link was removed");
     assert_eq!(
         std::fs::read_dir(&target).unwrap().count(),
         0,
@@ -838,7 +838,7 @@ fn a_link_at_a_generation_name_does_not_stop_a_rebuild() {
         IndexOptions::default(),
     );
     drop(idx);
-    let target = plant_link(&at, "index-v1-g2.sqlite", "rebuild");
+    let target = plant_link(&at, "index-v2-g2.sqlite", "rebuild");
     damage(&at);
     let mut idx = Index::open(&at).unwrap();
     assert!(is_rebuilt(&settled(
@@ -846,7 +846,7 @@ fn a_link_at_a_generation_name_does_not_stop_a_rebuild() {
     )));
     // The number the link has is not used again; the link stays.
     assert_eq!(generation(&at), 3);
-    assert!(is_link(&at, "index-v1-g2.sqlite"));
+    assert!(is_link(&at, "index-v2-g2.sqlite"));
     assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0);
     index(&mut idx, &open(&dir), &branch("main"));
     assert_eq!(idx.symbol_by_id(MAIN, "t:Alpha", 10).unwrap().len(), 1);
@@ -858,8 +858,8 @@ fn a_pointer_that_is_a_link_is_rebuilt_without_following_it() {
     let at = folder("pointer-link-rebuilt");
     let (dir, idx) = indexed("index-pointer-link-rebuilt", &at, IndexOptions::default());
     drop(idx);
-    std::fs::remove_file(at.join("index-v1.current")).unwrap();
-    let target = plant_link(&at, "index-v1.current", "pointer-open");
+    std::fs::remove_file(at.join("index-v2.current")).unwrap();
+    let target = plant_link(&at, "index-v2.current", "pointer-open");
     std::fs::write(target.join("x"), "1\n").unwrap();
     let mut idx = settled(|| Index::open(&at)).unwrap();
     assert_eq!(idx.generation(), 2);
@@ -877,7 +877,7 @@ fn a_pointer_that_is_a_link_is_rebuilt_without_following_it() {
 fn a_pointer_over_the_size_limit_is_rebuilt() {
     let at = folder("pointer-too-large");
     let (_dir, mut idx) = indexed("index-pointer-too-large", &at, IndexOptions::default());
-    std::fs::write(at.join("index-v1.current"), vec![b'1'; (1 << 20) + 1]).unwrap();
+    std::fs::write(at.join("index-v2.current"), vec![b'1'; (1 << 20) + 1]).unwrap();
     assert!(is_rebuilt(&settled(|| idx.lists())));
     assert_eq!(generation(&at), 2);
 }
@@ -887,8 +887,8 @@ fn a_pointer_over_the_size_limit_is_rebuilt() {
 fn a_check_on_a_pointer_that_is_a_link_rebuilds() {
     let at = folder("check-pointer-link");
     let (_dir, mut idx) = indexed("index-check-pointer-link", &at, IndexOptions::default());
-    std::fs::remove_file(at.join("index-v1.current")).unwrap();
-    plant_link(&at, "index-v1.current", "pointer-check");
+    std::fs::remove_file(at.join("index-v2.current")).unwrap();
+    plant_link(&at, "index-v2.current", "pointer-check");
     let outcome = settled(|| idx.check());
     assert!(
         matches!(outcome, Ok(CheckOutcome::Rebuilt { .. })),
@@ -902,14 +902,14 @@ fn a_pointer_that_is_a_folder_is_left_and_reported() {
     let at = folder("pointer-folder");
     let (_dir, idx) = indexed("index-pointer-folder", &at, IndexOptions::default());
     drop(idx);
-    std::fs::remove_file(at.join("index-v1.current")).unwrap();
-    std::fs::create_dir(at.join("index-v1.current")).unwrap();
+    std::fs::remove_file(at.join("index-v2.current")).unwrap();
+    std::fs::create_dir(at.join("index-v2.current")).unwrap();
     // It cannot be replaced without removing a folder, which the index never does.
     let opened = settled(|| Index::open(&at));
     assert!(matches!(opened, Err(IndexError::Io { .. })), "{opened:?}");
-    assert!(at.join("index-v1.current").is_dir());
+    assert!(at.join("index-v2.current").is_dir());
     assert!(
-        !at.join("index-v1-g2.sqlite").exists(),
+        !at.join("index-v2-g2.sqlite").exists(),
         "a failed try left its file"
     );
 }

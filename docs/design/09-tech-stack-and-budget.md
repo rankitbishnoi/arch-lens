@@ -592,20 +592,28 @@ The store in `arch_core::index`, as the owner decided it on 2026-12-18 (decision
   of the canonical common git directory, so linked worktrees share one index. Folders are created
   with mode 0700, and a repository's folder that anyone else can read, write or enter is refused,
   since what is stored there is served as the repository's contents.
-- **Files:** `index-v1.current` holds the number of the live generation; `index-v1-g<N>.sqlite`
+- **Files:** `index-v2.current` holds the number of the live generation; `index-v2-g<N>.sqlite`
   (with its `-wal` and `-shm`) is generation N. Every call re-reads the pointer and moves to the
-  generation it names. A process holds a shared lock on `index-v1-g<N>.lock` while it has
-  generation N open, so a generation can be deleted only when no process has it. `v1` is the
-  version of the tables, so binaries with different versions never share a file.
-- **One indexer:** an indexing run holds an exclusive lock on `index-v1.indexing.lock` from before its
+  generation it names. A process holds a shared lock on `index-v2-g<N>.lock` while it has
+  generation N open, so a generation can be deleted only when no process has it. `v2` is the
+  version of the tables, so binaries with different versions never share a file. Version 2
+  (2026-12-20) added the summary columns and list versions below; the first run after an
+  upgrade indexes every file again, and `cache clean` leaves the `index-v1-*` files, which can be
+  deleted by hand once no older binary runs.
+- **One indexer:** an indexing run holds an exclusive lock on `index-v2.indexing.lock` from before its
   first lookup to its last write; a second run waits, with no time limit, then finds the first
   one's results. The pointer is written only under that lock, so it never moves during a run, and
   a generation's file is created, with its tables checkpointed into it, before the pointer names
   it: a pointer that names a missing file, or a generation with no tables, is damage.
 - **Tables:** one row per (blob, pack, pack version, format version) holding the namespace,
-  imports, call sites, problems or the pack's error in one encoded column, and the checksum;
+  imports, call sites, problems or the pack's error in one encoded column, and the checksum,
+  plus summary columns (type count, callable count, namespace) with a checksum of their own, so
+  a summary of a list reads one row per file and no definition rows;
   one row per definition, keyed by `blob_id << 24 | position`, with its parent stored as the
-  parent's position in the file; indexes on id and label; one row per (list, path); and the
+  parent's position in the file; indexes on id and label; one row per list, with a version that
+  changes whenever its files or its commit change, and on every run of a working-tree list,
+  which cannot see edits to files no pack claims (from a counter that restarts in a new
+  generation); one row per (list, path); and the
   FTS5 table (`prefix='2 3'`, contentless with delete) over each definition's id and label split
   into words.
 - **Checksum:** xxh3-64 over the blob row's fields (the blob id included) and every definition
@@ -613,7 +621,9 @@ The store in `arch_core::index`, as the owner decided it on 2026-12-18 (decision
   Checked the first time a connection reads the blob; a mismatch is reported as damage. It
   catches accidental damage, not a deliberate edit (it has no key), and it does not cover the
   file lists or the text-search table: a search hit is kept only if its checked definition has
-  the words, but a damaged list row can point a path at the wrong stored file unnoticed.
+  the words, but a damaged list row can point a path at the wrong stored file unnoticed. The
+  summary columns' checksum covers the blob id, both counts and the namespace, and is checked on
+  every summary read; loading a whole file also checks that the summary agrees with its rows.
 - **Transactions:** writes use `BEGIN IMMEDIATE` with a 5 s busy timeout, in WAL mode with
   `synchronous=NORMAL`; the indexing connection's page cache is 32 MiB, a query connection's
   8 MiB. Each query runs in one read transaction that ends before it returns. A search reads

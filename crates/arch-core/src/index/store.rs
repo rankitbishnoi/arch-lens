@@ -13,7 +13,7 @@ use super::schema::{MAX_DEFINITIONS, POSITION_BITS};
 use super::{IndexError, StoredOutcome, tokens};
 
 /// Blob ids from this up would push a definition's key range past `i64`.
-const MAX_BLOB_ID: i64 = (1 << (63 - POSITION_BITS)) - 1;
+pub(crate) const MAX_BLOB_ID: i64 = (1 << (63 - POSITION_BITS)) - 1;
 
 /// What a blob row is stored under (decision log 24).
 #[derive(Debug, Clone, Copy)]
@@ -99,7 +99,8 @@ pub(crate) fn wal_estimate(outcome: Result<&FileExtraction, &PackError>) -> u64 
             .sum::<u64>();
         overflows += overflow(d.id.len() as u64) + overflow(d.label.len() as u64);
     }
-    let mut extras = x.namespace.as_ref().map_or(0, |n| n.len() as u64);
+    // The namespace is stored twice: in the extras and in its summary column.
+    let mut extras = x.namespace.as_ref().map_or(0, |n| 2 * n.len() as u64);
     for i in &x.imports {
         extras += (i.target.len() + i.binds.as_ref().map_or(0, String::len)) as u64 + 16;
     }
@@ -174,6 +175,43 @@ fn checksum_bytes<'a>(
     w.0
 }
 
+/// What a summary of a list reads for one stored file, without its definition rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Counts<'a> {
+    pub(crate) types: i64,
+    pub(crate) callables: i64,
+    pub(crate) namespace: Option<&'a str>,
+}
+
+impl<'a> Counts<'a> {
+    /// The counts of an extraction; a file the pack failed on has none.
+    fn of(definitions: &[Definition], namespace: Option<&'a str>) -> Self {
+        let (mut types, mut callables) = (0, 0);
+        for d in definitions {
+            match d.kind {
+                DefinitionKind::Type => types += 1,
+                DefinitionKind::Callable => callables += 1,
+            }
+        }
+        Counts {
+            types,
+            callables,
+            namespace,
+        }
+    }
+}
+
+/// The checksum of a stored file's summary columns, seeded like its main checksum, so a summary
+/// can be checked without reading the definition rows the main checksum covers.
+pub(crate) fn summary_checksum(hash: &[u8], counts: Counts<'_>) -> i64 {
+    let mut w = Writer::default();
+    w.bytes(hash);
+    w.0.extend_from_slice(&counts.types.to_le_bytes());
+    w.0.extend_from_slice(&counts.callables.to_le_bytes());
+    w.opt_bytes(counts.namespace.map(str::as_bytes));
+    checksum(hash, &w.0) as i64
+}
+
 fn kind_code(kind: DefinitionKind) -> i64 {
     match kind {
         DefinitionKind::Type => 0,
@@ -227,13 +265,20 @@ pub(crate) fn insert(
     outcome: Result<&FileExtraction, &PackError>,
 ) -> Result<i64, IndexError> {
     let empty: &[Definition] = &[];
-    let (definitions, parents, extras) = match outcome {
+    let (definitions, parents, extras, namespace) = match outcome {
         Ok(x) => match positions(&x.definitions) {
-            Ok(parents) => (&x.definitions[..], parents, Extras::of(x)),
-            Err(e) => (empty, Vec::new(), Extras::Failed(e)),
+            Ok(parents) => (
+                &x.definitions[..],
+                parents,
+                Extras::of(x),
+                x.namespace.as_deref(),
+            ),
+            Err(e) => (empty, Vec::new(), Extras::Failed(e), None),
         },
-        Err(e) => (empty, Vec::new(), Extras::Failed(e.clone())),
+        Err(e) => (empty, Vec::new(), Extras::Failed(e.clone()), None),
     };
+    let counts = Counts::of(definitions, namespace);
+    let sck = summary_checksum(key.hash, counts);
     let extras = extras.encode();
     let supertypes: Vec<Vec<u8>> = definitions
         .iter()
@@ -262,8 +307,9 @@ pub(crate) fn insert(
 
     let inserted = conn
         .prepare_cached(
-            "INSERT INTO blobs(hash, pack, pack_version, format_version, def_count, extras, ck)
-             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7) ON CONFLICT DO NOTHING",
+            "INSERT INTO blobs(hash, pack, pack_version, format_version, def_count, extras, ck,
+                               types, callables, namespace, sck)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) ON CONFLICT DO NOTHING",
         )?
         .execute(params![
             key.hash,
@@ -272,7 +318,11 @@ pub(crate) fn insert(
             key.format_version,
             def_count,
             extras,
-            ck
+            ck,
+            counts.types,
+            counts.callables,
+            counts.namespace,
+            sck
         ])?;
     if inserted == 0 {
         return lookup(conn, key)?
@@ -439,7 +489,8 @@ pub(crate) fn load(
         return Err(damaged(blob_id, "the id is out of range"));
     }
     let mut blob_stmt = conn.prepare_cached(
-        "SELECT hash, pack, pack_version, format_version, def_count, extras, ck
+        "SELECT hash, pack, pack_version, format_version, def_count, extras, ck,
+                types, callables, namespace, sck
          FROM blobs WHERE blob_id = ?1",
     )?;
     let mut blob_rows = blob_stmt.query([blob_id])?;
@@ -453,6 +504,12 @@ pub(crate) fn load(
     let def_count = int(row.get_ref(4)?, blob_id)?;
     let extras = bytes(row.get_ref(5)?, blob_id)?.to_vec();
     let ck = int(row.get_ref(6)?, blob_id)?;
+    let types = int(row.get_ref(7)?, blob_id)?;
+    let callables = int(row.get_ref(8)?, blob_id)?;
+    let namespace = opt_bytes(row.get_ref(9)?, blob_id)?
+        .map(|b| text(b, blob_id))
+        .transpose()?;
+    let sck = int(row.get_ref(10)?, blob_id)?;
     drop(blob_rows);
 
     if !(0..MAX_DEFINITIONS as i64).contains(&def_count) {
@@ -510,6 +567,14 @@ pub(crate) fn load(
         );
         if computed as i64 != ck {
             return Err(damaged(blob_id, "the checksum does not match"));
+        }
+        let stored = Counts {
+            types,
+            callables,
+            namespace: namespace.as_deref(),
+        };
+        if summary_checksum(&hash, stored) != sck {
+            return Err(damaged(blob_id, "the summary checksum does not match"));
         }
         checked.insert(blob_id);
     }
@@ -577,6 +642,22 @@ pub(crate) fn load(
             })
         }
     };
+    // The summary columns must say what the rows and extras say: a summary reads them alone.
+    let expected = match &outcome {
+        StoredOutcome::Extracted(x) => Counts::of(&x.definitions, x.namespace.as_deref()),
+        StoredOutcome::Failed(_) => Counts::of(&[], None),
+    };
+    let stored = Counts {
+        types,
+        callables,
+        namespace: namespace.as_deref(),
+    };
+    if stored != expected {
+        return Err(damaged(
+            blob_id,
+            "the summary columns do not match the definitions",
+        ));
+    }
     Ok(Some(Loaded {
         hash,
         pack,
@@ -650,6 +731,63 @@ mod tests {
         assert_eq!(format!("{:016x}", ck as u64), "e91cae6298fd12ab");
         let loaded = load(&conn, id, &mut Checked::default()).unwrap().unwrap();
         assert_eq!(loaded.outcome, StoredOutcome::Extracted(x));
+        drop(conn);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn summary_that_disagrees_with_the_rows_is_damage() {
+        let (dir, conn) = scratch("summary");
+        let hash = [5u8; 20];
+        let key = BlobKey {
+            hash: &hash,
+            pack: "toy",
+            pack_version: 1,
+            format_version: 1,
+        };
+        let mut x = FileExtraction::new().with_namespace("acme");
+        x.definitions.push(Definition::new(
+            "t:A",
+            DefinitionKind::Type,
+            "class",
+            "A",
+            0..2,
+            "class A",
+            Visibility::Public,
+        ));
+        let id = insert(&conn, key, Ok(&x)).unwrap();
+        // Counts changed with a matching summary checksum: only the comparison with the rows
+        // can tell.
+        for counts in [
+            Counts {
+                types: 0,
+                callables: 1,
+                namespace: Some("acme"),
+            },
+            Counts {
+                types: 1,
+                callables: 0,
+                namespace: None,
+            },
+        ] {
+            conn.execute(
+                "UPDATE blobs SET types = ?1, callables = ?2, namespace = ?3, sck = ?4
+                 WHERE blob_id = ?5",
+                params![
+                    counts.types,
+                    counts.callables,
+                    counts.namespace,
+                    summary_checksum(&hash, counts),
+                    id
+                ],
+            )
+            .unwrap();
+            let loaded = load(&conn, id, &mut Checked::default());
+            assert!(
+                matches!(&loaded, Err(IndexError::Damaged { message }) if message.contains("summary columns")),
+                "{counts:?}: {loaded:?}"
+            );
+        }
         drop(conn);
         std::fs::remove_dir_all(&dir).unwrap();
     }
