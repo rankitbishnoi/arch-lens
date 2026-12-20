@@ -120,6 +120,10 @@ fn found(
     Ok(out)
 }
 
+fn sql_limit(limit: usize) -> i64 {
+    i64::try_from(limit).unwrap_or(i64::MAX)
+}
+
 pub(crate) fn file(
     conn: &Connection,
     checked: &mut Checked,
@@ -155,11 +159,12 @@ pub(crate) fn symbol_by_id(
     checked: &mut Checked,
     list: &str,
     id: &str,
+    limit: usize,
 ) -> Result<Vec<Found>, IndexError> {
     let Some(ref_id) = lists::find(conn, list)? else {
         return Ok(Vec::new());
     };
-    let keys = keys_where(conn, "id", ref_id, id, i64::MAX)?;
+    let keys = keys_where(conn, "id", ref_id, id, sql_limit(limit))?;
     let mut blobs = Blobs::new(conn, checked);
     found(conn, &mut blobs, ref_id, &keys)
 }
@@ -174,8 +179,7 @@ pub(crate) fn symbol_by_label(
     let Some(ref_id) = lists::find(conn, list)? else {
         return Ok(Vec::new());
     };
-    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
-    let keys = keys_where(conn, "label", ref_id, label, limit)?;
+    let keys = keys_where(conn, "label", ref_id, label, sql_limit(limit))?;
     let mut blobs = Blobs::new(conn, checked);
     found(conn, &mut blobs, ref_id, &keys)
 }
@@ -185,14 +189,18 @@ pub(crate) fn children(
     checked: &mut Checked,
     list: &str,
     id: &str,
+    limit: usize,
 ) -> Result<Vec<Found>, IndexError> {
     let Some(ref_id) = lists::find(conn, list)? else {
         return Ok(Vec::new());
     };
-    let parents = keys_where(conn, "id", ref_id, id, i64::MAX)?;
+    let parents = keys_where(conn, "id", ref_id, id, sql_limit(limit))?;
     let mut blobs = Blobs::new(conn, checked);
     let mut keys = Vec::new();
     for k in parents {
+        if keys.len() >= limit {
+            break;
+        }
         let blob_id = k >> POSITION_BITS;
         let parent_id = blobs.definition(k)?.id;
         // A parent is stored as its position; the loaded definitions carry its id again.
@@ -201,6 +209,9 @@ pub(crate) fn children(
             StoredOutcome::Failed(_) => continue,
         };
         for (i, d) in definitions.iter().enumerate() {
+            if keys.len() >= limit {
+                break;
+            }
             if d.parent.as_deref() == Some(parent_id.as_str()) {
                 keys.push((blob_id << POSITION_BITS) | i as i64);
             }
