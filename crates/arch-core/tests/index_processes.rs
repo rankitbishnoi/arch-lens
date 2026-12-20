@@ -81,7 +81,7 @@ fn child() {
         }
         // On `go`, checks with a pause, and says when the check started and ended.
         "check-timed" | "check-damaged" => {
-            let options = IndexOptions::default().with_check_pause(Duration::from_millis(800));
+            let options = IndexOptions::default().with_check_pause(Duration::from_millis(1500));
             let mut idx = Index::open_with(&at, options).unwrap();
             say("ready");
             assert!(wait_for_go());
@@ -183,6 +183,28 @@ impl Children {
     }
 }
 
+/// Waits, for up to 30 s, until another holder has the indexing lock in `at`.
+fn wait_for_indexing_lock_holder(at: &Path) {
+    let lock = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .open(at.join("index-v1.indexing.lock"))
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        match lock.try_lock() {
+            Err(std::fs::TryLockError::WouldBlock) => return,
+            Ok(()) => lock.unlock().unwrap(),
+            Err(std::fs::TryLockError::Error(e)) => panic!("{e}"),
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the check never took the lock"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 /// A repository with a `main` branch, indexed into `at`.
 fn indexed(name: &str, at: &Path) -> PathBuf {
     let dir = init(name);
@@ -203,8 +225,9 @@ fn a_check_never_holds_back_an_indexing_checkpoint() {
     commit_all(&dir, "other");
     let mut children = Children(Vec::new());
     let n = children.start(&at, "check-paused");
-    // The check is in its read now, for about two seconds.
-    std::thread::sleep(Duration::from_millis(300));
+    // Wait until the check holds the indexing lock (shared), however slow the child is to get
+    // there; it then pauses two seconds in its read.
+    wait_for_indexing_lock_holder(&at);
     let options = IndexOptions::default()
         .with_wal_trigger_bytes(0)
         .with_checkpoint_busy_timeout(Duration::from_millis(200));
@@ -250,13 +273,11 @@ fn two_checks_run_at_once() {
         .collect();
     children.finish(a);
     children.finish(b);
-    // Each check pauses 800 ms; one that waited for the other's lock takes twice that.
-    for (start, end) in &times {
-        assert!(
-            end - start < 1200,
-            "a check waited for the other: {times:?}"
-        );
-    }
+    // Each check pauses 1.5 s inside its read. Checks that took turns span at least 3 s from
+    // the first start to the last end, however far apart they started.
+    let first = times.iter().map(|t| t.0).min().unwrap();
+    let last = times.iter().map(|t| t.1).max().unwrap();
+    assert!(last - first < 2900, "the checks took turns: {times:?}");
 }
 
 #[test]

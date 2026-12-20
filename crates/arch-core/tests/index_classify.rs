@@ -9,7 +9,6 @@
 mod support;
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use arch_core::index::{CheckOutcome, Index, IndexError};
 use support::index::{
@@ -145,18 +144,23 @@ fn a_list_row_of_the_wrong_type_is_damage() {
 fn busy_is_reported() {
     let at = indexed("index-classify-busy");
     let mut idx = Index::open(&at).unwrap();
+    // Another connection holds SQLite's write lock until the write has returned.
     let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
     let writer_at = at.clone();
     let writer = std::thread::spawn(move || {
         let conn = raw(&writer_at);
         conn.execute_batch("BEGIN IMMEDIATE").unwrap();
         held_tx.send(()).unwrap();
-        std::thread::sleep(Duration::from_secs(7));
+        // Bounded, so a call that never gives up fails the test rather than hanging it.
+        let _ = release_rx.recv_timeout(std::time::Duration::from_secs(120));
         conn.execute_batch("COMMIT").unwrap();
     });
     held_rx.recv().unwrap();
     // A write waits 5 s for SQLite's write lock, then gives up.
-    match idx.drop_list(MAIN) {
+    let dropped = idx.drop_list(MAIN);
+    release_tx.send(()).unwrap();
+    match dropped {
         Err(IndexError::Database { code: Some(c), .. }) => assert_eq!(c & 0xff, 5),
         other => panic!("{other:?}"),
     }

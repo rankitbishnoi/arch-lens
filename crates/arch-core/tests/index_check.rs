@@ -8,8 +8,6 @@
 
 mod support;
 
-use std::time::Duration;
-
 use arch_core::index::{CheckOutcome, Index};
 use support::index::{
     branch, checkpoint, edit_bytes, folder, generation, index, open, raw, settled,
@@ -87,18 +85,23 @@ fn label_index_damage_fails_the_check() {
 fn a_busy_fts_check_is_reported_not_rebuilt() {
     let (_dir, at) = indexed("index-check-busy");
     let mut idx = Index::open(&at).unwrap();
-    // Another connection holds SQLite's write lock past the busy timeout, twice over.
+    // Another connection holds SQLite's write lock until the check has returned, however long
+    // its two busy waits take on a slow machine.
     let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
     let writer_at = at.clone();
     let writer = std::thread::spawn(move || {
         let conn = raw(&writer_at);
         conn.execute_batch("BEGIN IMMEDIATE").unwrap();
         held_tx.send(()).unwrap();
-        std::thread::sleep(Duration::from_secs(12));
+        // Bounded, so a call that never gives up fails the test rather than hanging it.
+        let _ = release_rx.recv_timeout(std::time::Duration::from_secs(120));
         conn.execute_batch("COMMIT").unwrap();
     });
     held_rx.recv().unwrap();
-    let outcome = settled(|| idx.check()).unwrap();
+    let outcome = settled(|| idx.check());
+    release_tx.send(()).unwrap();
+    let outcome = outcome.unwrap();
     assert!(
         matches!(outcome, CheckOutcome::FtsCheckSkipped { .. }),
         "{outcome:?}"
