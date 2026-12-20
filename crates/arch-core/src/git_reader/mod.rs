@@ -86,6 +86,8 @@ pub use error::{Cause, Error, Oversized};
 pub use filter::PathFilter;
 pub use ids::{BlobId, CommitId};
 pub use limits::ReadLimits;
+pub(crate) use refs::check_revision;
+pub(crate) use worktree::is_normal_relative_path;
 
 /// Object cache per handle, as the tech-stack page sets it.
 const OBJECT_CACHE_BYTES: usize = 512 * 1024;
@@ -96,9 +98,10 @@ const DOT_GIT_FILE_BYTES: u64 = 64 << 10;
 /// What to read: a ref or revision, a resolved commit, or the working tree.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Source {
-    /// Any single revision git understands: a branch, tag, remote branch, `HEAD`, or a hex id.
-    /// It is resolved on every call; use [`ReaderHandle::resolve`] and [`Source::Commit`] to pin
-    /// a snapshot across several calls.
+    /// `HEAD`, a branch, tag or remote-branch name, or a commit id, as
+    /// [`ReaderHandle::resolve`] accepts them; revision expressions such as `HEAD~1` are refused
+    /// with [`Error::RevisionNotAllowed`]. It is resolved on every call; use
+    /// [`ReaderHandle::resolve`] and [`Source::Commit`] to pin a snapshot across several calls.
     Ref(String),
     /// A resolved commit.
     Commit(CommitId),
@@ -319,6 +322,39 @@ impl GitReader {
             gix::ThreadSafeRepository::open_opts(path, options),
             limits,
         )
+    }
+
+    /// How far gix trusts the repository: `Full` when the current user owns it (its git
+    /// directory, common directory and working tree) or `safe.directory` in the user's or the
+    /// system's git configuration allows it; `Reduced` otherwise.
+    pub(crate) fn trust(&self) -> gix::sec::Trust {
+        self.repo.to_thread_local().git_dir_trust()
+    }
+
+    /// The canonical working tree, when it belongs to the repository (see `discover`).
+    pub(crate) fn worktree(&self) -> Option<&Path> {
+        self.worktree.as_deref()
+    }
+
+    /// As [`GitReader::discover_with`], with gix's trust in the repository forced to `trust`,
+    /// for tests of what is done with a repository the user does not own.
+    #[cfg(test)]
+    pub(crate) fn discover_with_trust(
+        path: impl AsRef<Path>,
+        limits: ReadLimits,
+        trust: gix::sec::Trust,
+    ) -> Result<Self, Error> {
+        let path = path.as_ref();
+        let opened = gix::ThreadSafeRepository::discover_opts(
+            path,
+            Default::default(),
+            |options, _trust| {
+                options
+                    .config_overrides([limits.config_override()])
+                    .with_enforced_trust(trust)
+            },
+        );
+        open_with(path, opened, limits)
     }
 
     /// A handle for the current thread. Keep it for a batch of reads: it holds the object cache.

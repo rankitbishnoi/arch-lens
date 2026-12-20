@@ -165,7 +165,9 @@ impl ReaderHandle {
     ///
     /// `path` must be repository-relative and normalised (`src/a.java`, no `.`, `..`, leading
     /// `/` or backslashes), outside any `.git` directory, and with no symbolic link among its
-    /// parent directories; otherwise [`Error::InvalidPath`]. Returns `None` when the path is
+    /// parent directories; otherwise [`Error::InvalidPath`]. A segment that HFS+ or NTFS would
+    /// treat as `.git` (such as `git~1`) is refused too, although a full listing of `WORKTREE`
+    /// includes files under such a directory. Returns `None` when the path is
     /// missing, ignored, a symbolic link, inside a nested repository, or otherwise not listed.
     ///
     /// Fails with [`Error::TooLarge`] when any tracked `.gitignore` is over 1 MiB.
@@ -458,27 +460,40 @@ fn name_directly_in<'p>(dir: &[u8], path: &'p [u8]) -> Option<&'p [u8]> {
         .filter(|name| !name.is_empty() && !name.contains(&b'/'))
 }
 
+/// The longest repository-relative path accepted from a caller, in bytes.
+pub(crate) const MAX_PATH_BYTES: usize = 4096;
+
+/// Whether `path` is a normalised repository-relative path, judged from its text alone: not
+/// empty, at most [`MAX_PATH_BYTES`], `/`-separated, with no leading or trailing `/`, no empty,
+/// `.` or `..` segment, no backslash or NUL, and no segment that is `.git` or that HFS+ or NTFS
+/// would treat as `.git` (`.Git`, `.git` with ignorable code points, `git~1`, `.git::$DATA`).
+pub(crate) fn is_normal_relative_path(path: &str) -> bool {
+    // Windows is not supported; switch `protect_windows` on before it is.
+    let options = gix::validate::path::component::Options {
+        protect_windows: false,
+        protect_hfs: true,
+        protect_ntfs: true,
+    };
+    !path.is_empty()
+        && path.len() <= MAX_PATH_BYTES
+        && !path.contains(['\\', '\0'])
+        && path
+            .split('/')
+            .all(|segment| gix::validate::path::component(segment.into(), None, options).is_ok())
+        && Path::new(path)
+            .components()
+            .all(|c| matches!(c, Component::Normal(_)))
+}
+
 /// Rejects anything but a normalised relative path outside `.git` with no symlinked parent.
 fn check_relative_path(workdir: &Path, path: &str) -> Result<(), Error> {
     let invalid = || Error::InvalidPath {
         path: path.to_owned(),
     };
-    if path.is_empty() || path.starts_with('/') || path.contains('\\') || path.ends_with('/') {
+    if !is_normal_relative_path(path) {
         return Err(invalid());
     }
     let parts: Vec<&str> = path.split('/').collect();
-    if parts
-        .iter()
-        .any(|p| p.is_empty() || *p == "." || *p == ".." || p.eq_ignore_ascii_case(".git"))
-    {
-        return Err(invalid());
-    }
-    if Path::new(path)
-        .components()
-        .any(|c| !matches!(c, Component::Normal(_)))
-    {
-        return Err(invalid());
-    }
     let mut dir = PathBuf::from(workdir);
     for part in &parts[..parts.len() - 1] {
         dir.push(part);

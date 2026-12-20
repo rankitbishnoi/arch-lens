@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use arch_core::extract::{FileOutcome, PackError, PackRegistry, run_in_memory};
 use arch_core::git_reader::{GitReader, PathFilter, ReadLimits, Source};
-use arch_core::index::{Index, StoredOutcome, list_name};
+use arch_core::index::{Index, IndexError, StoredOutcome, list_name};
 use support::index::{branch, folder, index, index_with, open, raw, registry};
 use support::toy::{FULL, OTHER, TOY, ToyPack};
 use support::{commit_all, git, init, write};
@@ -323,7 +323,14 @@ fn list_names_follow_the_source() {
     assert_eq!(name(&branch("HEAD")), "refs/heads/main");
     assert_eq!(name(&branch("v1")), "refs/tags/v1");
     assert_eq!(name(&branch(&second)), format!("commit:{second}"));
-    assert_eq!(name(&branch("main~1")), format!("commit:{first}"));
+    assert_eq!(name(&branch(&first[..7])), format!("commit:{first}"));
+    // Revision expressions are refused by the reader, so they name no list.
+    assert!(matches!(
+        list_name(&handle, &branch("main~1")),
+        Err(IndexError::Reader(
+            arch_core::git_reader::Error::RevisionNotAllowed { .. }
+        ))
+    ));
     let commit = handle.resolve("main").unwrap();
     assert_eq!(name(&Source::Commit(commit)), format!("commit:{second}"));
     assert_eq!(

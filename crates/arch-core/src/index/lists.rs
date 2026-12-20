@@ -10,9 +10,9 @@ use super::IndexError;
 
 /// The name the file list of `source` is stored under:
 ///
-/// - a ref, given by any name git accepts for it (`main`, `origin/main`, `v1.0`), by its full
-///   name, such as `refs/heads/main`; `HEAD` on a branch by that branch's full name;
-/// - any other revision (a hex id, `HEAD~1`, a detached `HEAD`) and [`Source::Commit`] as
+/// - a ref, given by any name the reader accepts for it (`main`, `origin/main`, `v1.0`), by its
+///   full name, such as `refs/heads/main`; `HEAD` on a branch by that branch's full name;
+/// - a commit id, a detached `HEAD`, and [`Source::Commit`] as
 ///   `commit:<hex>`, the commit it resolves to now;
 /// - [`Source::Worktree`] as `worktree:<folder>`, the canonical working-tree folder, so each
 ///   linked worktree has its own list.

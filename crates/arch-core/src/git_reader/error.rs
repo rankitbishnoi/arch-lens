@@ -95,6 +95,14 @@ pub enum Error {
     },
     /// A text id was not a full 40-character hexadecimal SHA-1.
     InvalidId(String),
+    /// A revision was not `HEAD`, a branch, tag or remote-branch name, or a commit id: an
+    /// expression such as `HEAD~1`, `:/text`, `@{1}` or `main:path`, a full name outside
+    /// `refs/heads/`, `refs/tags/` and `refs/remotes/` (such as `refs/stash`), or a symbolic ref
+    /// that leads outside them.
+    RevisionNotAllowed {
+        /// The revision as given.
+        revision: String,
+    },
     /// `WORKTREE` cannot be used here: it has no commit (merge-base), or both sides are
     /// `WORKTREE`.
     InvalidSourcePair,
@@ -195,6 +203,17 @@ impl fmt::Display for Error {
                 "unsupported glob {pattern:?}: a leading '!' or a trailing '/' is not allowed; use the exclude list instead"
             ),
             Error::InvalidId(text) => write!(f, "{text:?} is not a full SHA-1 id"),
+            Error::RevisionNotAllowed { revision } => {
+                // The revision comes from a caller and can be long; quote at most 100 characters.
+                let mut shown: String = revision.chars().take(100).collect();
+                if shown.len() < revision.len() {
+                    shown.push('…');
+                }
+                write!(
+                    f,
+                    "{shown:?} is not HEAD or a branch, tag or commit name; revision expressions are not accepted"
+                )
+            }
             Error::InvalidSourcePair => write!(
                 f,
                 "WORKTREE cannot be used here: it has no commit, and cannot be compared with itself"
