@@ -332,12 +332,10 @@ fn a_write_error_ends_the_run_with_an_error() {
         .with_workers(4)
         .with_parse_budget_bytes(96 * KIB as u64);
     let mut idx = Index::open_with(&at, options).unwrap();
-    // The next stored file's id is past the largest the index allows, so the first write
-    // fails.
+    // Every write of a stored file fails, with an error that is not damage.
     raw(&at)
-        .execute(
-            "INSERT INTO sqlite_sequence(name, seq) VALUES('blobs', ?1)",
-            [(1i64 << 39) - 2],
+        .execute_batch(
+            "CREATE TRIGGER refuse BEFORE INSERT ON blobs BEGIN SELECT RAISE(ABORT, 'refused'); END",
         )
         .unwrap();
     let gauge = Gauge::new(u64::MAX);
@@ -355,16 +353,14 @@ fn a_write_error_ends_the_run_with_an_error() {
     });
     let (result, mut idx, dir, gauge) = outcome.expect("the run does not panic");
     assert!(
-        matches!(result, Err(IndexError::Damaged { .. })),
+        matches!(result, Err(IndexError::Database { .. })),
         "{result:?}"
     );
     std::thread::sleep(Duration::from_millis(300));
     let started = state.seen().started.len();
     assert!(started <= 6, "{started} parses started; the budget holds 6");
-    // The index still works: with the planted id gone, the next run stores everything.
-    raw(&at)
-        .execute("DELETE FROM sqlite_sequence WHERE name = 'blobs'", [])
-        .unwrap();
+    // The index still works: with the trigger gone, the next run stores everything.
+    raw(&at).execute_batch("DROP TRIGGER refuse").unwrap();
     let again = idx
         .index_source(
             &open(&dir),

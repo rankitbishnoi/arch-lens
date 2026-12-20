@@ -36,7 +36,9 @@
 //!   versions never share a file;
 //! - `index-v1-g<N>.lock`, held shared by every process that has generation N open, so a
 //!   generation is never deleted under a process using it;
-//! - `index-v1.indexing.lock`, held for a whole indexing run.
+//! - `index-v1.indexing.lock`, held for a whole indexing run, a rebuild or a clean, and shared
+//!   by a check. It and the folder are never deleted, so a process opening the index never loses
+//!   its way to them.
 //!
 //! Every call reads the pointer first and moves to the generation it names when that has
 //! changed. Only one indexing run per repository happens at a time: a second waits for the
@@ -84,9 +86,61 @@
 //! # Damage
 //!
 //! Each file version's row holds an xxh3-64 checksum over its fields and its definition rows,
-//! seeded from the blob id, and a connection checks it the first time it reads that file. A
-//! mismatch, or rows that do not fit together, is [`IndexError::Damaged`]. Nothing is rebuilt
-//! yet: rebuilding a damaged index comes with the background check.
+//! seeded from the blob id, and a connection checks it the first time it reads that file.
+//! [`Index::check`] runs SQLite's `integrity_check` and the text-search table's own check over
+//! the whole index.
+//!
+//! These mean the index file is damaged, and lead to a rebuild:
+//!
+//! - SQLite's `SQLITE_CORRUPT` (11) with any extended code (`CORRUPT_VTAB` 267,
+//!   `CORRUPT_SEQUENCE` 523, `CORRUPT_INDEX` 779), and `SQLITE_NOTADB` (26), from any statement,
+//!   decided on the primary code (the low 8 bits);
+//! - SQLite's "no such table" (`SQLITE_ERROR`, 1) when the open generation, opened afresh, has no
+//!   index tables (its tables dropped under an open connection; a file emptied under one gives
+//!   `SQLITE_CORRUPT`);
+//! - a checksum that does not match, rows that do not fit together, a stored file's id out of
+//!   range, a list that points at a missing stored file, a value of the wrong type in a column
+//!   read from the index, or a definition found under an id or label it does not have;
+//! - a pointer that is not a generation number, names a missing generation, is a link, or is
+//!   over 1 MiB; a generation with no tables, or one whose tables have another version;
+//! - a failed check.
+//!
+//! A folder at the pointer's name is damage too, but it is never rebuilt: the index does not
+//! remove a folder, and a new pointer cannot replace one. Every call returns
+//! [`IndexError::Io`] until it is removed by hand.
+//!
+//! Every other error is reported as it is ([`IndexError::Database`], [`IndexError::Io`]):
+//! `SQLITE_ERROR` otherwise, `INTERNAL`, `PERM`, `ABORT`, `BUSY`, `LOCKED`, `NOMEM`, `READONLY`,
+//! `INTERRUPT`, `IOERR`, `NOTFOUND`, `FULL`, `CANTOPEN`, `PROTOCOL`, `SCHEMA`, `TOOBIG`,
+//! `CONSTRAINT`, `MISMATCH`, `MISUSE`, `NOLFS`, `AUTH` and `RANGE`, all with their extended
+//! codes, errors that are not SQLite's own, and findings that would mean a bug in this code
+//! rather than a damaged file. A rebuild would not help with any of them.
+//!
+//! A rebuild needs the indexing lock. It writes the next generation, empty: its number is one
+//! more than any generation the folder holds a file of, its tables are checkpointed into the
+//! file itself, and only then does the pointer name it. Old generations are deleted once no
+//! process holds them: right away when none does, otherwise at the first indexing run after the
+//! last holder has let go, so for a while the folder can hold two generations. Damage is looked
+//! at again under the lock before rebuilding, so processes that find it together rebuild once.
+//!
+//! What callers see:
+//!
+//! - [`Index::index_source`] rebuilds and carries on its run into the new index;
+//!   [`IndexReport::rebuilt`] says the other sources must be indexed again.
+//! - Every other call returns [`IndexError::Rebuilt`] once: the index is empty, index the
+//!   sources again. Another process's rebuild is returned the same way, once, and
+//!   [`Index::generation`] changes.
+//! - A query, or [`Index::open`], that finds damage while an indexing run or a check holds the
+//!   repository returns [`IndexError::RebuildWaiting`] rather than wait: try again shortly.
+//! - One process rebuilds one repository's index at most once an hour. Damage found within the
+//!   hour is [`IndexError::Damaged`], until the hour is over or the index is removed with
+//!   [`clean`] (`arch-lens cache clean`) once every ArchLens process for the repository has
+//!   stopped.
+//!
+//! The intended order at the start of a server (`ui`, `mcp`): open the index, index the
+//! sources, then call [`Index::check`] on a thread of its own with its own `Index`. On
+//! [`IndexError::Rebuilt`], [`CheckOutcome::Rebuilt`] or a changed [`Index::generation`], index
+//! the sources again on a background thread; meanwhile queries answer from the new, empty index.
 //!
 //! The checksum catches accidental damage, not a deliberate edit: it has no key. It does not
 //! cover the file lists or the text-search table; a search hit is kept only when its checked
@@ -125,7 +179,10 @@
 //! A hung run holds the indexing lock, so every other process waits to index that repository
 //! until the hung one is stopped.
 
+mod check;
+mod clean;
 mod encode;
+mod generations;
 mod lists;
 mod location;
 mod parallel;
@@ -149,17 +206,20 @@ use crate::extract::{
 use crate::git_reader::{self, BlobId, Origin, PathFilter, ReaderHandle, Source};
 use crate::meaning_write::{Dir, Missing};
 
+pub use clean::{CleanReport, clean, clean_all};
 pub use lists::list_name;
 pub use location::{default_cache_root, repo_folder};
 
-use location::{
-    INDEXING_LOCK, database_name, generation_lock_name, parse_pointer, pointer_name, pointer_text,
+use generations::{
+    IndexingLock, Opened, first_pointer, lock_indexing, open_generation, pointer_bytes,
+    try_lock_indexing,
 };
+use location::{database_name, pointer_name};
 use schema::{INDEXING_CACHE_KIB, QUERY_CACHE_KIB, set_cache_kib};
 use store::Checked;
 use wal::Wal;
 
-/// How many times opening follows a pointer that moves while it opens.
+/// How many times opening writes the pointer again when it is removed while it opens.
 const OPEN_ATTEMPTS: usize = 8;
 
 /// Something the index could not do.
@@ -180,13 +240,26 @@ pub enum IndexError {
         /// The error.
         source: Box<dyn std::error::Error + Send + Sync>,
     },
-    /// The index holds something it could not have written: a checksum that does not match,
-    /// rows that do not fit together, a stored file's id out of range, a pointer that is not a
-    /// generation number or names a generation whose file is missing, or a file whose tables
-    /// have another version.
+    /// The index is damaged (see Damage in the [module docs](self)) and was not rebuilt,
+    /// because this process already rebuilt this repository's index within the hour. It stays
+    /// as it is until the hour is over, or until every ArchLens process for the repository has
+    /// stopped and `arch-lens cache clean` has removed it.
     Damaged {
         /// What was found.
         message: String,
+    },
+    /// The index was damaged, or another process replaced or removed it, and it is now a new,
+    /// empty one: index the sources again. Returned once per change; [`Index::generation`]
+    /// tells the same thing to anyone who asks.
+    Rebuilt {
+        /// What was found, or what happened.
+        damage: String,
+    },
+    /// The index is damaged, and will be rebuilt once the indexing run or check that holds the
+    /// repository now has finished: try again shortly.
+    RebuildWaiting {
+        /// What was found.
+        damage: String,
     },
     /// The repository could not be read.
     Reader(git_reader::Error),
@@ -198,6 +271,15 @@ impl fmt::Display for IndexError {
             IndexError::Io { path, source } => write!(f, "{}: {source}", path.display()),
             IndexError::Database { source, .. } => write!(f, "index database: {source}"),
             IndexError::Damaged { message } => write!(f, "the index is damaged: {message}"),
+            IndexError::Rebuilt { damage } => write!(
+                f,
+                "the index was replaced by an empty one ({damage}); index the sources again"
+            ),
+            IndexError::RebuildWaiting { damage } => write!(
+                f,
+                "the index is damaged ({damage}) and will be rebuilt once the running index or \
+                 check ends; try again shortly"
+            ),
             IndexError::Reader(e) => write!(f, "reading the repository: {e}"),
         }
     }
@@ -208,11 +290,21 @@ impl std::error::Error for IndexError {
         match self {
             IndexError::Io { source, .. } => Some(source),
             IndexError::Database { source, .. } => Some(source.as_ref()),
-            IndexError::Damaged { .. } => None,
+            IndexError::Damaged { .. }
+            | IndexError::Rebuilt { .. }
+            | IndexError::RebuildWaiting { .. } => None,
             IndexError::Reader(e) => Some(e),
         }
     }
 }
+
+/// SQLite's primary result codes that mean the file is damaged: `SQLITE_CORRUPT` (11), with any
+/// extended code, and `SQLITE_NOTADB` (26). Every other code is reported as it is.
+pub(crate) const DAMAGE_CODES: [i32; 2] = [11, 26];
+
+/// SQLite's primary code `SQLITE_ERROR`, which is how a table missing under an open connection
+/// shows up (its tables dropped by another connection); the open is tried again to tell.
+pub(crate) const ERROR_CODE: i32 = 1;
 
 impl From<rusqlite::Error> for IndexError {
     fn from(error: rusqlite::Error) -> Self {
@@ -220,10 +312,41 @@ impl From<rusqlite::Error> for IndexError {
             rusqlite::Error::SqliteFailure(e, _) => Some(i32::from(e.extended_code)),
             _ => None,
         };
+        if let Some(code) = code
+            && DAMAGE_CODES.contains(&(code & 0xff))
+        {
+            return IndexError::Damaged {
+                message: format!("SQLite: {error} (code {code})"),
+            };
+        }
         IndexError::Database {
             code,
             source: Box::new(error),
         }
+    }
+}
+
+/// A finding that means a bug in this code rather than a damaged file: reported, never
+/// rebuilt, so a bug cannot wipe the index.
+pub(crate) fn invariant(message: impl Into<String>) -> IndexError {
+    IndexError::Database {
+        code: None,
+        source: message.into().into(),
+    }
+}
+
+/// An error reading a typed column of a row from the index: a value of another type, or one
+/// that does not convert, can only come from a damaged file, since only this code writes it.
+/// Every other error is classified as usual.
+pub(crate) fn typed(error: rusqlite::Error) -> IndexError {
+    match error {
+        rusqlite::Error::InvalidColumnType(..)
+        | rusqlite::Error::FromSqlConversionFailure(..)
+        | rusqlite::Error::IntegralValueOutOfRange(..)
+        | rusqlite::Error::Utf8Error(..) => IndexError::Damaged {
+            message: format!("a stored value has the wrong type: {error}"),
+        },
+        other => other.into(),
     }
 }
 
@@ -261,6 +384,10 @@ pub struct IndexReport {
     /// Whether a reader held back the checkpoint at the end of the run, leaving the log for
     /// the next checkpoint to empty.
     pub final_checkpoint_busy: bool,
+    /// Whether the index was replaced by an empty one before or during this run, because it
+    /// was damaged or another process replaced or removed it. This run's list is complete;
+    /// every other source must be indexed again.
+    pub rebuilt: bool,
 }
 
 /// Settings for indexing, given when the index is opened ([`Index::open_with`]). The defaults
@@ -274,6 +401,8 @@ pub struct IndexOptions {
     checkpoint_busy_timeout: Duration,
     commit_bytes: u64,
     list_commit_paths: usize,
+    rebuild_interval: Duration,
+    check_pause: Duration,
 }
 
 impl Default for IndexOptions {
@@ -287,9 +416,14 @@ impl Default for IndexOptions {
             checkpoint_busy_timeout: Duration::from_secs(2),
             commit_bytes: 16 << 20,
             list_commit_paths: 10_000,
+            rebuild_interval: REBUILD_INTERVAL,
+            check_pause: Duration::ZERO,
         }
     }
 }
+
+/// The shortest time between two rebuilds of one repository's index by one process.
+const REBUILD_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
 /// The most worker threads used by default; with one writer, more add little.
 const MAX_DEFAULT_WORKERS: usize = 8;
@@ -351,6 +485,22 @@ impl IndexOptions {
     #[doc(hidden)]
     pub fn with_list_commit_paths(mut self, paths: usize) -> Self {
         self.list_commit_paths = paths.max(1);
+        self
+    }
+
+    /// For tests only: the shortest time between two rebuilds of the index by this process
+    /// (one hour).
+    #[doc(hidden)]
+    pub fn with_rebuild_interval(mut self, interval: Duration) -> Self {
+        self.rebuild_interval = interval;
+        self
+    }
+
+    /// For tests only: how long [`Index::check`] waits inside its read transaction before
+    /// checking (none).
+    #[doc(hidden)]
+    pub fn with_check_pause(mut self, pause: Duration) -> Self {
+        self.check_pause = pause;
         self
     }
 }
@@ -483,12 +633,12 @@ pub struct SearchHit {
 }
 
 /// The generation a process has open.
-struct Live {
-    generation: u64,
-    conn: Connection,
-    checked: Checked,
+pub(crate) struct Live {
+    pub(crate) generation: u64,
+    pub(crate) conn: Connection,
+    pub(crate) checked: Checked,
     /// Held shared while the generation is open; released when this is dropped.
-    _lock: File,
+    pub(crate) _lock: File,
 }
 
 /// One repository's index, opened from its folder.
@@ -499,6 +649,11 @@ pub struct Index {
     folder: PathBuf,
     dir: Dir,
     live: Live,
+    /// The pointer's bytes when it named the open generation.
+    seen: Vec<u8>,
+    /// A replacement of the index (a rebuild here, or another process's) that no call has
+    /// told the caller about yet.
+    unreported: Option<String>,
     options: IndexOptions,
 }
 
@@ -518,12 +673,81 @@ fn io_error(path: &Path) -> impl Fn(io::Error) -> IndexError + '_ {
     }
 }
 
+/// What [`Index::check`] found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CheckOutcome {
+    /// Both checks passed.
+    Clean,
+    /// SQLite's integrity check passed, but the text-search check could not get the write lock
+    /// it needs, twice, because another connection was writing. Nothing is wrong that is known;
+    /// the next check runs it again.
+    FtsCheckSkipped {
+        /// Why it could not run.
+        reason: String,
+    },
+    /// A check failed, and the index was replaced by an empty one: index the sources again.
+    Rebuilt {
+        /// What the check found.
+        damage: String,
+    },
+}
+
+/// What reading the pointer again found.
+enum Refresh {
+    /// It names the open generation.
+    Same,
+    /// It names another generation, which is now open.
+    Moved,
+    /// It has been removed.
+    Gone,
+}
+
+/// Why an index can be replaced without damage being found here.
+const MOVED: &str = "another process replaced the index";
+const REMOVED: &str = "the index was removed";
+
+/// The damage `error` reports, when it is damage found while opening.
+fn damage_message(error: &IndexError) -> Option<String> {
+    match error {
+        IndexError::Damaged { message } => Some(message.clone()),
+        _ => None,
+    }
+}
+
+/// Opens the live generation, writing the first pointer when there is none (under `held`, or
+/// waiting for the indexing lock).
+fn open_live(
+    dir: &Dir,
+    folder: &Path,
+    held: Option<&IndexingLock>,
+) -> Result<(Live, Vec<u8>), IndexError> {
+    for _ in 0..OPEN_ATTEMPTS {
+        match open_generation(dir, folder)? {
+            Opened::Live(live, bytes) => return Ok((live, bytes)),
+            Opened::NoPointer => match held {
+                Some(lock) => first_pointer(dir, folder, lock)?,
+                None => first_pointer(dir, folder, &lock_indexing(dir, folder, None)?)?,
+            },
+        }
+    }
+    Err(IndexError::Io {
+        path: folder.join(pointer_name()),
+        source: io::Error::other(format!(
+            "the pointer was removed {OPEN_ATTEMPTS} times while the index was being opened"
+        )),
+    })
+}
+
 impl Index {
     /// Opens the index in `folder` (usually from [`repo_folder`]), creating the folder, with
     /// mode 0700 on Unix, and an empty index when there is none. The folder itself must not be
     /// a symbolic link, and on Unix no one but its owner may have any access to it: a folder
     /// another user can read or write is refused, since what is stored there is served as the
     /// repository's contents.
+    ///
+    /// A damaged index is rebuilt here, empty, when no indexing run or check holds the
+    /// repository; when one does, this returns [`IndexError::RebuildWaiting`] rather than wait.
     pub fn open(folder: impl AsRef<Path>) -> Result<Self, IndexError> {
         Self::open_with(folder, IndexOptions::default())
     }
@@ -547,20 +771,42 @@ impl Index {
         let folder = folder.canonicalize().map_err(io_error(&folder))?;
         check_private(&folder).map_err(io_error(&folder))?;
         let dir = Dir::open(&folder, &[], Missing::Fail).map_err(io_error(&folder))?;
-        let generation = match read_pointer(&dir, &folder)? {
-            Some(g) => g,
-            None => {
-                let lock = lock_indexing(&dir, &folder, None)?;
-                let g = first_pointer(&dir, &folder)?;
-                drop(lock);
-                g
+        let (live, seen) = match open_live(&dir, &folder, None) {
+            Ok(opened) => opened,
+            Err(error) => {
+                let Some(damage) = damage_message(&error) else {
+                    return Err(error);
+                };
+                let Some(lock) = try_lock_indexing(&dir, &folder)? else {
+                    return Err(IndexError::RebuildWaiting { damage });
+                };
+                // Again under the lock: another process may have rebuilt it meanwhile.
+                match open_live(&dir, &folder, Some(&lock)) {
+                    Ok(opened) => opened,
+                    Err(error) => {
+                        let Some(damage) = damage_message(&error) else {
+                            return Err(error);
+                        };
+                        let g = generations::rebuild(
+                            &dir,
+                            &folder,
+                            options.rebuild_interval,
+                            &damage,
+                            &lock,
+                        )?;
+                        let opened = open_live(&dir, &folder, Some(&lock))?;
+                        generations::sweep(&dir, &folder, g, &lock)?;
+                        opened
+                    }
+                }
             }
         };
-        let live = open_generation(&dir, &folder, generation)?;
         Ok(Index {
             folder,
             dir,
             live,
+            seen,
+            unreported: None,
             options,
         })
     }
@@ -570,37 +816,156 @@ impl Index {
         &self.folder
     }
 
+    /// The number of the generation this `Index` has open. It changes only when the index is
+    /// replaced (rebuilt, or removed and made again), so a caller that keeps several `Index`
+    /// values can compare it to learn that the sources need indexing again.
+    pub fn generation(&self) -> u64 {
+        self.live.generation
+    }
+
+    /// The damage `error` reports, if it is damage: [`IndexError::Damaged`], or SQLite's
+    /// "no such table" when the open generation, opened afresh, has no tables (its tables were
+    /// dropped under an open connection).
+    fn damage(&self, error: &IndexError) -> Option<String> {
+        match error {
+            IndexError::Damaged { message } => Some(message.clone()),
+            IndexError::Database { code: Some(c), .. } if c & 0xff == ERROR_CODE => {
+                match schema::open(
+                    &self.folder.join(database_name(self.live.generation)),
+                    false,
+                ) {
+                    Err(IndexError::Damaged { message }) => Some(format!("{error}; {message}")),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
     /// Reads the pointer and moves to the generation it names, if that is not the open one.
-    fn refresh(&mut self) -> Result<(), IndexError> {
-        let generation = match read_pointer(&self.dir, &self.folder)? {
-            Some(g) => g,
-            None => {
+    fn refresh(&mut self) -> Result<Refresh, IndexError> {
+        match pointer_bytes(&self.dir, &self.folder)? {
+            None => Ok(Refresh::Gone),
+            Some(bytes) if bytes == self.seen => Ok(Refresh::Same),
+            Some(_) => match open_generation(&self.dir, &self.folder)? {
+                Opened::NoPointer => Ok(Refresh::Gone),
+                Opened::Live(live, bytes) => {
+                    self.live = live;
+                    self.seen = bytes;
+                    Ok(Refresh::Moved)
+                }
+            },
+        }
+    }
+
+    /// As [`Index::refresh`], holding the indexing lock: a removed pointer is written again, to
+    /// a new generation. Returns whether this moved to another generation.
+    fn refresh_held(&mut self, lock: &IndexingLock) -> Result<bool, IndexError> {
+        match self.refresh()? {
+            Refresh::Same => Ok(false),
+            Refresh::Moved => Ok(true),
+            Refresh::Gone => {
+                first_pointer(&self.dir, &self.folder, lock)?;
+                match self.refresh()? {
+                    Refresh::Gone => Err(IndexError::Io {
+                        path: self.folder.join(pointer_name()),
+                        source: io::Error::new(
+                            io::ErrorKind::NotFound,
+                            "the index's pointer was removed while the indexing lock was held",
+                        ),
+                    }),
+                    _ => Ok(true),
+                }
+            }
+        }
+    }
+
+    /// Replaces the damaged live generation with a new, empty one, moves this `Index` to it,
+    /// then deletes the generations no process holds any more. Fails with
+    /// [`IndexError::Damaged`] when this process rebuilt the index within the hour.
+    fn rebuild(&mut self, lock: &IndexingLock, damage: &str) -> Result<(), IndexError> {
+        let g = generations::rebuild(
+            &self.dir,
+            &self.folder,
+            self.options.rebuild_interval,
+            damage,
+            lock,
+        )?;
+        // Move first: this `Index`'s shared lock on the old generation goes with it, so the
+        // sweep can delete it.
+        match open_generation(&self.dir, &self.folder)? {
+            Opened::Live(live, bytes) => {
+                self.live = live;
+                self.seen = bytes;
+            }
+            Opened::NoPointer => {
                 return Err(IndexError::Io {
                     path: self.folder.join(pointer_name()),
-                    source: io::Error::new(
-                        io::ErrorKind::NotFound,
-                        "the index's pointer has been removed",
-                    ),
+                    source: io::Error::other("the pointer vanished during a rebuild"),
                 });
             }
-        };
-        if generation != self.live.generation {
-            self.live = open_generation(&self.dir, &self.folder, generation)?;
         }
-        Ok(())
+        self.unreported = Some(damage.to_owned());
+        generations::sweep(&self.dir, &self.folder, g, lock)
     }
 
     /// Runs `f` in one read transaction on the live generation, ended before returning.
-    fn read<T>(
+    fn read_once<T>(
         &mut self,
-        f: impl FnOnce(&Connection, &mut Checked) -> Result<T, IndexError>,
+        f: &impl Fn(&Connection, &mut Checked) -> Result<T, IndexError>,
     ) -> Result<T, IndexError> {
-        self.refresh()?;
         let Live { conn, checked, .. } = &mut self.live;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
         let out = f(&tx, checked)?;
         tx.commit()?;
         Ok(out)
+    }
+
+    /// Runs a query: on the live generation, in one read transaction. Damage is looked at
+    /// again under the indexing lock, taken only if it is free, and rebuilt if it is still
+    /// there; a replaced index is reported once as [`IndexError::Rebuilt`].
+    fn read<T>(
+        &mut self,
+        f: impl Fn(&Connection, &mut Checked) -> Result<T, IndexError>,
+    ) -> Result<T, IndexError> {
+        if let Some(damage) = self.unreported.take() {
+            return Err(IndexError::Rebuilt { damage });
+        }
+        let damage = match self.refresh() {
+            Ok(Refresh::Same) => match self.read_once(&f) {
+                Ok(out) => return Ok(out),
+                Err(e) => self.damage(&e).ok_or(e)?,
+            },
+            Ok(Refresh::Moved) => {
+                return Err(IndexError::Rebuilt {
+                    damage: MOVED.to_owned(),
+                });
+            }
+            Ok(Refresh::Gone) => REMOVED.to_owned(),
+            Err(e) => self.damage(&e).ok_or(e)?,
+        };
+        let Some(lock) = try_lock_indexing(&self.dir, &self.folder)? else {
+            return Err(IndexError::RebuildWaiting { damage });
+        };
+        let again = match self.refresh_held(&lock) {
+            Ok(true) => return Err(IndexError::Rebuilt { damage }),
+            Ok(false) => self.read_once(&f),
+            Err(e) => Err(e),
+        };
+        match again {
+            Ok(out) => Ok(out),
+            Err(e) => {
+                let damage = self.damage(&e).ok_or(e)?;
+                self.rebuild(&lock, &damage)?;
+                self.unreported = None;
+                Err(IndexError::Rebuilt { damage })
+            }
+        }
+    }
+
+    /// Notes that another process replaced the index, for the caller to be told.
+    fn note_moved(&mut self) {
+        self.unreported.get_or_insert_with(|| MOVED.to_owned());
     }
 
     /// Indexes the files of `source` that pass `filter` and that a pack in `registry` claims:
@@ -611,9 +976,11 @@ impl Index {
     /// deleted, in small commits, with the write-ahead log kept under decision log O9h's 256 MB
     /// except for the two cases under Known limits in the [module docs](self).
     ///
-    /// Waits while another process (or another `Index` in this one) indexes the same
+    /// Waits while another process (or another `Index` in this one) indexes or checks the same
     /// repository, with no time limit. Fails only when the source cannot be listed or the index
     /// cannot be written; a file that cannot be read or extracted is counted in the report.
+    /// Damage found on the way is rebuilt and the run carries on into the new, empty index
+    /// ([`IndexReport::rebuilt`]).
     pub fn index_source(
         &mut self,
         handle: &ReaderHandle,
@@ -641,12 +1008,50 @@ impl Index {
         progress: &mut dyn FnMut(&Progress),
     ) -> Result<IndexReport, IndexError> {
         let mut reporter = Reporter::new(progress);
-        self.refresh()?;
-        let _lock = lock_indexing(&self.dir, &self.folder, Some(&mut reporter))?;
+        // Let go of a replaced generation before waiting, so it can be deleted; anything else
+        // this finds is found again under the lock.
+        if let Ok(Refresh::Moved) = self.refresh() {
+            self.note_moved();
+        }
+        let lock = lock_indexing(&self.dir, &self.folder, Some(&mut reporter))?;
         // The pointer may have moved while this waited; it cannot move while the lock is held.
-        self.refresh()?;
+        match self.refresh_held(&lock) {
+            Ok(true) => self.note_moved(),
+            Ok(false) => {}
+            Err(e) => {
+                let damage = self.damage(&e).ok_or(e)?;
+                self.rebuild(&lock, &damage)?;
+            }
+        }
+        generations::sweep(&self.dir, &self.folder, self.live.generation, &lock)?;
         let list = list_name(handle, source)?;
         let plan = plan_source(handle, source, filter, registry)?;
+        let mut report = match self.run(handle, registry, &plan, list.clone(), &mut reporter) {
+            Ok(report) => report,
+            Err(e) => {
+                let damage = self.damage(&e).ok_or(e)?;
+                self.rebuild(&lock, &damage)?;
+                self.run(handle, registry, &plan, list, &mut reporter)?
+            }
+        };
+        // Told here; if the run had failed, the next call would tell it.
+        report.rebuilt = self.unreported.take().is_some();
+        reporter.now.busy_checkpoints = report.busy_checkpoints;
+        reporter.now.done = report.listed - report.unreadable;
+        reporter.now.parsed = report.parsed;
+        reporter.phase(Phase::Finished);
+        Ok(report)
+    }
+
+    /// One indexing run on the live generation, under the lock, with the indexing page cache.
+    fn run(
+        &mut self,
+        handle: &ReaderHandle,
+        registry: &PackRegistry,
+        plan: &SourcePlan,
+        list: String,
+        reporter: &mut Reporter<'_>,
+    ) -> Result<IndexReport, IndexError> {
         let mut wal = self.wal();
         let conn = &mut self.live.conn;
         set_cache_kib(conn, INDEXING_CACHE_KIB)?;
@@ -654,19 +1059,15 @@ impl Index {
             conn,
             handle,
             registry,
-            &plan,
+            plan,
             list,
             &self.options,
             &mut wal,
-            &mut reporter,
+            reporter,
         );
         let restored = set_cache_kib(conn, QUERY_CACHE_KIB);
         let report = result?;
         restored?;
-        reporter.now.busy_checkpoints = report.busy_checkpoints;
-        reporter.now.done = report.listed - report.unreadable;
-        reporter.now.parsed = report.parsed;
-        reporter.phase(Phase::Finished);
         Ok(report)
     }
 
@@ -680,12 +1081,40 @@ impl Index {
     }
 
     /// Removes the file list `list` and every stored file no other list uses, in small commits,
-    /// then tries to empty the write-ahead log (a reader can hold it back). Returns whether the list was there. Waits, with no
-    /// time limit and no way to report it, while another process indexes the repository.
+    /// then tries to empty the write-ahead log (a reader can hold it back). Returns whether the
+    /// list was there. Waits, with no time limit and no way to report it, while another process
+    /// indexes or checks the repository. When the index was damaged (it is rebuilt) or replaced
+    /// by another process, returns [`IndexError::Rebuilt`] without dropping anything: the new
+    /// index may hold the list again if it was indexed since, so call again to drop it.
     pub fn drop_list(&mut self, list: &str) -> Result<bool, IndexError> {
-        self.refresh()?;
-        let _lock = lock_indexing(&self.dir, &self.folder, None)?;
-        self.refresh()?;
+        if let Ok(Refresh::Moved) = self.refresh() {
+            self.note_moved();
+        }
+        let lock = lock_indexing(&self.dir, &self.folder, None)?;
+        match self.refresh_held(&lock) {
+            Ok(true) => self.note_moved(),
+            Ok(false) => {}
+            Err(e) => {
+                let damage = self.damage(&e).ok_or(e)?;
+                self.rebuild(&lock, &damage)?;
+            }
+        }
+        generations::sweep(&self.dir, &self.folder, self.live.generation, &lock)?;
+        if let Some(damage) = self.unreported.take() {
+            return Err(IndexError::Rebuilt { damage });
+        }
+        match self.drop_once(list) {
+            Ok(dropped) => Ok(dropped),
+            Err(e) => {
+                let damage = self.damage(&e).ok_or(e)?;
+                self.rebuild(&lock, &damage)?;
+                self.unreported = None;
+                Err(IndexError::Rebuilt { damage })
+            }
+        }
+    }
+
+    fn drop_once(&mut self, list: &str) -> Result<bool, IndexError> {
         let mut wal = self.wal();
         let batch = self.options.list_batch();
         let commit_bytes = self.options.commit_bytes;
@@ -779,6 +1208,7 @@ fn index_run(
         trigger_checkpoints: 0,
         busy_checkpoints: 0,
         final_checkpoint_busy: false,
+        rebuilt: false,
     };
     reporter.now.listed = report.listed;
     reporter.now.phase = Phase::Indexing;
@@ -844,88 +1274,6 @@ fn create_private(folder: &Path) -> io::Result<()> {
     builder.create(folder)
 }
 
-/// The live generation the pointer names, or `None` when there is no pointer yet.
-fn read_pointer(dir: &Dir, folder: &Path) -> Result<Option<u64>, IndexError> {
-    let name = pointer_name();
-    let Some(bytes) = dir.read(&name).map_err(io_error(&folder.join(&name)))? else {
-        return Ok(None);
-    };
-    parse_pointer(&bytes)
-        .map(Some)
-        .ok_or_else(|| IndexError::Damaged {
-            message: format!(
-                "{} does not hold a generation number",
-                folder.join(&name).display()
-            ),
-        })
-}
-
-/// Writes the first pointer, if there is still none; call it holding the indexing lock. The
-/// generation's file is created first, so a pointer never names a file that is not there.
-fn first_pointer(dir: &Dir, folder: &Path) -> Result<u64, IndexError> {
-    if let Some(g) = read_pointer(dir, folder)? {
-        return Ok(g);
-    }
-    drop(schema::open(&folder.join(database_name(1)), true)?);
-    let name = pointer_name();
-    dir.replace(&name, pointer_text(1).as_bytes())
-        .map_err(io_error(&folder.join(&name)))?;
-    Ok(1)
-}
-
-/// Takes the indexing lock, waiting for as long as another run holds it. When it is held,
-/// says so once through `reporter` before waiting.
-fn lock_indexing(
-    dir: &Dir,
-    folder: &Path,
-    reporter: Option<&mut Reporter<'_>>,
-) -> Result<File, IndexError> {
-    let path = folder.join(INDEXING_LOCK);
-    let file = dir.open_lock_file(INDEXING_LOCK).map_err(io_error(&path))?;
-    match file.try_lock() {
-        Ok(()) => return Ok(file),
-        Err(std::fs::TryLockError::WouldBlock) => {
-            if let Some(reporter) = reporter {
-                reporter.phase(Phase::Waiting);
-            }
-        }
-        Err(std::fs::TryLockError::Error(e)) => return Err(io_error(&path)(e)),
-    }
-    file.lock().map_err(io_error(&path))?;
-    Ok(file)
-}
-
-/// Opens generation `generation`, holding its lock shared. When the pointer moves while this
-/// waits for the lock, the generation it names now is opened instead.
-fn open_generation(dir: &Dir, folder: &Path, mut generation: u64) -> Result<Live, IndexError> {
-    for _ in 0..OPEN_ATTEMPTS {
-        let name = generation_lock_name(generation);
-        let lock_path = folder.join(&name);
-        let lock = dir.open_lock_file(&name).map_err(io_error(&lock_path))?;
-        lock.lock_shared().map_err(io_error(&lock_path))?;
-        match read_pointer(dir, folder)? {
-            Some(now) if now != generation => {
-                generation = now;
-                continue;
-            }
-            _ => {}
-        }
-        let conn = schema::open(&folder.join(database_name(generation)), false)?;
-        return Ok(Live {
-            generation,
-            conn,
-            checked: Checked::default(),
-            _lock: lock,
-        });
-    }
-    Err(IndexError::Io {
-        path: folder.join(pointer_name()),
-        source: io::Error::other(format!(
-            "the pointer moved {OPEN_ATTEMPTS} times while the index was being opened"
-        )),
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -948,6 +1296,129 @@ mod tests {
             .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
             .unwrap();
         assert_eq!(ms, 5000);
+        drop(index);
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    fn sqlite_error(code: i32) -> IndexError {
+        IndexError::from(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(code),
+            None,
+        ))
+    }
+
+    #[test]
+    fn classify_every_primary_code() {
+        // Every primary code SQLite defines, 1 to 28 (16 and 24 are unused).
+        for code in 1..=28 {
+            let damage = matches!(sqlite_error(code), IndexError::Damaged { .. });
+            assert_eq!(damage, code == 11 || code == 26, "primary code {code}");
+        }
+        // CORRUPT with every extended code SQLite has for it.
+        for code in [11, 267, 523, 779] {
+            assert!(
+                matches!(sqlite_error(code), IndexError::Damaged { .. }),
+                "extended code {code}"
+            );
+        }
+        // Extended forms of reported codes stay reported, with their code.
+        for code in [261, 266, 522, 1034, 2067, 264, 517] {
+            match sqlite_error(code) {
+                IndexError::Database { code: Some(c), .. } => assert_eq!(c, code),
+                other => panic!("extended code {code}: {other:?}"),
+            }
+        }
+        // Errors that are not SQLite's own are reported.
+        assert!(matches!(
+            IndexError::from(rusqlite::Error::QueryReturnedNoRows),
+            IndexError::Database { code: None, .. }
+        ));
+
+        // Findings that mean a bug in this code, not a damaged file, are reported too.
+        let folder =
+            std::env::temp_dir().join(format!("arch-core-index-classify-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let folder = folder.canonicalize().unwrap();
+        let conn = schema::open(&folder.join("t.sqlite"), true).unwrap();
+        conn.execute_batch(
+            "INSERT INTO refs(ref_id, name, indexed_at) VALUES(1, 'refs/heads/x', 0);
+             INSERT INTO ref_files(ref_id, path, blob_id) VALUES(1, 'a', 99);",
+        )
+        .unwrap();
+        assert!(matches!(
+            lists::check_complete(&conn, 1, "refs/heads/x"),
+            Err(IndexError::Database { code: None, .. })
+        ));
+        drop(conn);
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    /// A fresh index folder for one in-crate test.
+    fn scratch_index(name: &str) -> (PathBuf, Index) {
+        let folder =
+            std::env::temp_dir().join(format!("arch-core-index-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let index = Index::open(&folder).unwrap();
+        (folder, index)
+    }
+
+    #[test]
+    fn triggers_full_is_reported() {
+        let (folder, mut index) = scratch_index("full");
+        let pages: i64 = index
+            .live
+            .conn
+            .query_row("PRAGMA page_count", [], |r| r.get(0))
+            .unwrap();
+        index
+            .live
+            .conn
+            .pragma_update(None, "max_page_count", pages)
+            .unwrap();
+        let big = "x".repeat(1 << 20);
+        let written = index.read(|conn, _| {
+            conn.execute("INSERT INTO meta(key, value) VALUES('big', ?1)", [&big])?;
+            Ok(())
+        });
+        match written {
+            Err(IndexError::Database { code: Some(c), .. }) => assert_eq!(c & 0xff, 13),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(index.generation(), 1);
+        drop(index);
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn triggers_interrupt_is_reported() {
+        let (folder, mut index) = scratch_index("interrupt");
+        let handle = index.live.conn.get_interrupt_handle();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let interrupter = {
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(20));
+                    handle.interrupt();
+                }
+            })
+        };
+        let counted = index.read(|conn, _| {
+            Ok(conn.query_row(
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n)
+                 SELECT count(*) FROM n",
+                [],
+                |r| r.get::<_, i64>(0),
+            )?)
+        });
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        interrupter.join().unwrap();
+        match counted {
+            Err(IndexError::Database { code: Some(c), .. }) => assert_eq!(c & 0xff, 9),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(index.generation(), 1);
         drop(index);
         std::fs::remove_dir_all(&folder).unwrap();
     }

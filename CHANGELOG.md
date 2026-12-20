@@ -81,6 +81,14 @@ All notable changes to ArchLens are recorded here. The format follows
   local server. Revisions are limited to `HEAD`, branch, tag and remote-branch names and commit
   ids. Expressions such as `HEAD~1`, `:/text` or `@{1}` are refused everywhere the reader takes a
   revision. No command uses the scope yet.
+- `arch-core` rebuilds a damaged index instead of failing: SQLite's CORRUPT or NOTADB, a
+  checksum that does not match, or a failed check replaces it with an empty one, at most once an
+  hour per repository in a process, and callers are told to index their sources again.
+  `Index::check` runs SQLite's integrity check and the full-text check without holding up
+  another process's indexing checkpoint. Every other error is still reported as it is.
+- `arch-lens cache clean` removes the current repository's index from the user's cache
+  (`--all`: every repository's), skipping files another ArchLens process has open, and lists what
+  it removed and what was in use.
 - `arch-lens ui` serves the web UI built into the binary on 127.0.0.1, on a free port, and prints
   its URL. The UI is a placeholder page for now.
 - The web UI follows the system's light or dark setting. Its colours, type scale and spacing come

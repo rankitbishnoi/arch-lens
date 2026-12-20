@@ -72,7 +72,8 @@ fn paths_of(conn: &Connection, ref_id: i64, blob_id: i64) -> Result<Vec<String>,
     )?;
     let paths = stmt
         .query_map(params![ref_id, blob_id], |r| r.get(0))?
-        .collect::<Result<_, _>>()?;
+        .collect::<Result<_, _>>()
+        .map_err(super::typed)?;
     Ok(paths)
 }
 
@@ -92,8 +93,30 @@ fn keys_where(
     let mut stmt = conn.prepare_cached(&sql)?;
     let keys = stmt
         .query_map(params![value, ref_id, limit], |r| r.get(0))?
-        .collect::<Result<_, _>>()?;
+        .collect::<Result<_, _>>()
+        .map_err(super::typed)?;
     Ok(keys)
+}
+
+/// Fails with damage when a definition found through the id or label index does not have the
+/// id or label looked up: the index's key disagrees with the checked row it points at.
+fn check_key(
+    blobs: &mut Blobs<'_>,
+    keys: &[i64],
+    wanted: &str,
+    of: impl Fn(&Definition) -> &str,
+) -> Result<(), IndexError> {
+    for &k in keys {
+        let definition = blobs.definition(k)?;
+        if of(&definition) != wanted {
+            return Err(IndexError::Damaged {
+                message: format!(
+                    "the index found definition {k} under {wanted:?}, which it does not have"
+                ),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// One [`Found`] per path holding each definition, sorted by path then id.
@@ -136,7 +159,8 @@ pub(crate) fn file(
     let blob_id: Option<i64> = conn
         .prepare_cached("SELECT blob_id FROM ref_files WHERE ref_id = ?1 AND path = ?2")?
         .query_row(params![ref_id, path], |r| r.get(0))
-        .optional()?;
+        .optional()
+        .map_err(super::typed)?;
     let Some(blob_id) = blob_id else {
         return Ok(None);
     };
@@ -166,6 +190,7 @@ pub(crate) fn symbol_by_id(
     };
     let keys = keys_where(conn, "id", ref_id, id, sql_limit(limit))?;
     let mut blobs = Blobs::new(conn, checked);
+    check_key(&mut blobs, &keys, id, |d| &d.id)?;
     found(conn, &mut blobs, ref_id, &keys)
 }
 
@@ -181,6 +206,7 @@ pub(crate) fn symbol_by_label(
     };
     let keys = keys_where(conn, "label", ref_id, label, sql_limit(limit))?;
     let mut blobs = Blobs::new(conn, checked);
+    check_key(&mut blobs, &keys, label, |d| &d.label)?;
     found(conn, &mut blobs, ref_id, &keys)
 }
 
@@ -196,6 +222,7 @@ pub(crate) fn children(
     };
     let parents = keys_where(conn, "id", ref_id, id, sql_limit(limit))?;
     let mut blobs = Blobs::new(conn, checked);
+    check_key(&mut blobs, &parents, id, |d| &d.id)?;
     let mut keys = Vec::new();
     for k in parents {
         if keys.len() >= limit {
@@ -249,7 +276,8 @@ pub(crate) fn search(
             params![tokens::match_expression(&words), ref_id, SEARCH_LIMIT],
             |r| r.get(0),
         )?
-        .collect::<Result<_, _>>()?;
+        .collect::<Result<_, _>>()
+        .map_err(super::typed)?;
     let mut blobs = Blobs::new(conn, checked);
     let mut hits = Vec::with_capacity(keys.len());
     for k in keys {

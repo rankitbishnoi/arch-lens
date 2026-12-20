@@ -1,5 +1,5 @@
-//! Damaged stored rows are reported, never served: each file version's checksum is checked the
-//! first time a connection reads it. Acting on damage (a rebuild) is not part of the store.
+//! Damaged stored rows are never served: each file version's checksum is checked the first time
+//! a connection reads it, and damage replaces the index with an empty one.
 
 #![allow(
     clippy::disallowed_methods,
@@ -8,8 +8,8 @@
 
 mod support;
 
-use arch_core::index::{Index, IndexError};
-use support::index::{branch, folder, index, open, raw};
+use arch_core::index::Index;
+use support::index::{branch, folder, generation, index, is_rebuilt, open, raw, settled};
 use support::{commit_all, init, write};
 
 const MAIN: &str = "refs/heads/main";
@@ -28,8 +28,18 @@ fn indexed(name: &str) -> std::path::PathBuf {
     at
 }
 
-fn is_damage<T: std::fmt::Debug>(result: Result<T, IndexError>) -> bool {
-    matches!(result, Err(IndexError::Damaged { .. }))
+/// Asserts that the first call found the damage and replaced the index, and that nothing the
+/// damaged file held is served afterwards.
+fn rebuilt_once(at: &std::path::Path, idx: &mut Index, before: u64) {
+    assert_eq!(
+        generation(at),
+        before + 1,
+        "the pointer moved to a new generation"
+    );
+    assert_eq!(idx.generation(), before + 1);
+    assert!(idx.lists().unwrap().is_empty());
+    assert!(idx.symbol_by_id(MAIN, "t:Alpha", 10).unwrap().is_empty());
+    assert!(idx.file(MAIN, "a.toy").unwrap().is_none());
 }
 
 #[test]
@@ -39,12 +49,12 @@ fn changed_letter_in_an_id_is_reported_as_damage() {
         .execute("UPDATE defs SET id = 't:Alphb' WHERE id = 't:Alpha'", [])
         .unwrap();
     let mut idx = Index::open(&at).unwrap();
-    assert!(is_damage(idx.symbol_by_id(MAIN, "t:Alphb", 10)));
-    assert!(is_damage(idx.search(MAIN, "alpha")));
-    assert!(is_damage(idx.children(MAIN, "t:Alphb", 10)));
-    assert!(is_damage(idx.file(MAIN, "a.toy")));
-    // The other file is untouched and still served.
-    assert_eq!(idx.symbol_by_id(MAIN, "t:Beta", 10).unwrap().len(), 1);
+    let before = generation(&at);
+    let first = settled(|| idx.symbol_by_id(MAIN, "t:Alphb", 10));
+    assert!(is_rebuilt(&first), "{first:?}");
+    rebuilt_once(&at, &mut idx, before);
+    assert!(idx.search(MAIN, "alph").unwrap().is_empty());
+    assert!(idx.children(MAIN, "t:Alphb", 10).unwrap().is_empty());
 }
 
 #[test]
@@ -72,8 +82,10 @@ fn changed_extras_are_reported_as_damage() {
     )
     .unwrap();
     let mut idx = Index::open(&at).unwrap();
-    assert!(is_damage(idx.file(MAIN, "a.toy")));
-    assert!(idx.file(MAIN, "b.toy").unwrap().is_some());
+    let before = generation(&at);
+    let first = settled(|| idx.file(MAIN, "a.toy"));
+    assert!(is_rebuilt(&first), "{first:?}");
+    rebuilt_once(&at, &mut idx, before);
 }
 
 #[test]
@@ -83,8 +95,10 @@ fn missing_or_extra_rows_are_reported_as_damage() {
         .execute("DELETE FROM defs WHERE id = 't:Alpha#run'", [])
         .unwrap();
     let mut idx = Index::open(&at).unwrap();
-    assert!(is_damage(idx.symbol_by_id(MAIN, "t:Alpha", 10)));
-    assert!(is_damage(idx.file(MAIN, "a.toy")));
+    let before = generation(&at);
+    let first = settled(|| idx.symbol_by_id(MAIN, "t:Alpha", 10));
+    assert!(is_rebuilt(&first), "{first:?}");
+    rebuilt_once(&at, &mut idx, before);
 }
 
 #[test]
@@ -93,7 +107,10 @@ fn another_schema_version_is_damage() {
     raw(&at)
         .execute("UPDATE meta SET value = '2' WHERE key = 'schema'", [])
         .unwrap();
-    assert!(is_damage(Index::open(&at)));
+    let before = generation(&at);
+    // Opening rebuilds it, and the new one works.
+    let mut idx = settled(|| Index::open(&at)).unwrap();
+    rebuilt_once(&at, &mut idx, before);
 }
 
 #[test]
@@ -107,7 +124,11 @@ fn changed_hash_is_reported_as_damage() {
             [],
         )
         .unwrap();
-    assert!(is_damage(Index::open(&at).unwrap().file(MAIN, "a.toy")));
+    let before = generation(&at);
+    let mut idx = Index::open(&at).unwrap();
+    let first = settled(|| idx.file(MAIN, "a.toy"));
+    assert!(is_rebuilt(&first), "{first:?}");
+    rebuilt_once(&at, &mut idx, before);
 }
 
 #[test]
@@ -119,10 +140,16 @@ fn checked_once_per_connection() {
         .execute("UPDATE defs SET label = 'Betb' WHERE id = 't:Beta'", [])
         .unwrap();
     // The connection checked this file on its first read and does not hash it again (the
-    // window decision log O9i accepts), while a new connection checks it and reports it.
+    // window decision log O9i accepts), while a new connection checks it and rebuilds.
     let served = early.symbol_by_id(MAIN, "t:Beta", 10).unwrap();
     assert_eq!(served[0].definition.label, "Betb");
-    assert!(is_damage(
-        Index::open(&at).unwrap().symbol_by_id(MAIN, "t:Beta", 10)
-    ));
+    let before = generation(&at);
+    let fresh = settled(|| Index::open(&at)?.symbol_by_id(MAIN, "t:Beta", 10));
+    assert!(is_rebuilt(&fresh), "{fresh:?}");
+    assert_eq!(generation(&at), before + 1);
+    // The early connection moves on too, once.
+    assert!(is_rebuilt(&settled(
+        || early.symbol_by_id(MAIN, "t:Beta", 10)
+    )));
+    assert!(early.symbol_by_id(MAIN, "t:Beta", 10).unwrap().is_empty());
 }

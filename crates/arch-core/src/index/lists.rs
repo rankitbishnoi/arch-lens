@@ -61,10 +61,10 @@ pub(crate) fn find(conn: &Connection, name: &str) -> Result<Option<i64>, IndexEr
     if hidden(name) {
         return Ok(None);
     }
-    Ok(conn
-        .prepare_cached("SELECT ref_id FROM refs WHERE name = ?1")?
+    conn.prepare_cached("SELECT ref_id FROM refs WHERE name = ?1")?
         .query_row([name], |r| r.get(0))
-        .optional()?)
+        .optional()
+        .map_err(super::typed)
 }
 
 /// Every stored list's name, sorted, leaving out lists being written or deleted.
@@ -75,7 +75,8 @@ pub(crate) fn names(conn: &Connection) -> Result<Vec<String>, IndexError> {
     )?;
     let names = stmt
         .query_map([], |r| r.get(0))?
-        .collect::<Result<_, _>>()?;
+        .collect::<Result<_, _>>()
+        .map_err(super::typed)?;
     Ok(names)
 }
 
@@ -121,7 +122,8 @@ fn rows(conn: &Connection, ref_id: i64) -> Result<Vec<(String, i64)>, IndexError
     let rows = conn
         .prepare_cached("SELECT path, blob_id FROM ref_files WHERE ref_id = ?1 ORDER BY path")?
         .query_map([ref_id], |r| Ok((r.get(0)?, r.get(1)?)))?
-        .collect::<Result<_, _>>()?;
+        .collect::<Result<_, _>>()
+        .map_err(super::typed)?;
     Ok(rows)
 }
 
@@ -164,7 +166,7 @@ fn changes<'a>(old: &'a [(String, i64)], new: &'a [(String, i64)]) -> Vec<Change
 
 /// Fails when list `ref_id` points at a stored file that is missing: a run that lost a race
 /// would otherwise leave a path pointing at nothing.
-fn check_complete(conn: &Connection, ref_id: i64, name: &str) -> Result<(), IndexError> {
+pub(crate) fn check_complete(conn: &Connection, ref_id: i64, name: &str) -> Result<(), IndexError> {
     let missing: i64 = conn
         .prepare_cached(
             "SELECT count(*) FROM ref_files f WHERE f.ref_id = ?1
@@ -172,9 +174,9 @@ fn check_complete(conn: &Connection, ref_id: i64, name: &str) -> Result<(), Inde
         )?
         .query_row([ref_id], |r| r.get(0))?;
     if missing != 0 {
-        return Err(IndexError::Damaged {
-            message: format!("list {name:?} points at {missing} stored files that are missing"),
-        });
+        return Err(super::invariant(format!(
+            "list {name:?} points at {missing} stored files that are missing"
+        )));
     }
     Ok(())
 }
@@ -211,8 +213,8 @@ pub(crate) fn replace(
                                                  indexed_at = excluded.indexed_at",
             )?
             .execute(params![name, commit, now()])?;
-            let ref_id = find(tx, name)?.ok_or_else(|| IndexError::Damaged {
-                message: format!("list {name:?} was written but cannot be found"),
+            let ref_id = find(tx, name)?.ok_or_else(|| {
+                super::invariant(format!("list {name:?} was written but cannot be found"))
             })?;
             let mut delete =
                 tx.prepare_cached("DELETE FROM ref_files WHERE ref_id = ?1 AND path = ?2")?;

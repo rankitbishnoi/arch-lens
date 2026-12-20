@@ -53,6 +53,40 @@ pub(crate) fn parse_pointer(bytes: &[u8]) -> Option<u64> {
     std::str::from_utf8(digits).ok()?.parse().ok()
 }
 
+/// The largest generation number a pointer can hold: 19 digits.
+pub(crate) const MAX_GENERATION: u64 = 9_999_999_999_999_999_999;
+
+/// The suffixes of a generation's files: the database, SQLite's two companions, and the lock.
+pub(crate) const GENERATION_SUFFIXES: [&str; 4] =
+    [".sqlite", ".sqlite-wal", ".sqlite-shm", ".lock"];
+
+/// The generation a file of this schema version belongs to, when `name` is exactly
+/// `index-v1-g<N>` and one of [`GENERATION_SUFFIXES`], with `N` written as a pointer holds it.
+pub(crate) fn generation_of(name: &str) -> Option<u64> {
+    let rest = name.strip_prefix(&format!("index-v{SCHEMA_VERSION}-g"))?;
+    GENERATION_SUFFIXES
+        .iter()
+        .find_map(|suffix| rest.strip_suffix(suffix))
+        .filter(|digits| !digits.ends_with('\n'))
+        .and_then(|digits| parse_pointer(digits.as_bytes()))
+}
+
+/// Whether `name` is a temporary file left by a pointer replacement that did not finish:
+/// `.index-v1.current.tmp-<pid>-<n>`.
+pub(crate) fn is_pointer_temporary(name: &str) -> bool {
+    let Some(rest) = name
+        .strip_prefix('.')
+        .and_then(|n| n.strip_prefix(&pointer_name()))
+        .and_then(|n| n.strip_prefix(".tmp-"))
+    else {
+        return false;
+    };
+    let mut parts = rest.split('-');
+    let number =
+        |p: Option<&str>| p.is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+    number(parts.next()) && number(parts.next()) && parts.next().is_none()
+}
+
 /// The folder ArchLens keeps every repository's index under, from the environment:
 ///
 /// - macOS: `~/Library/Caches/arch-lens`;
@@ -171,6 +205,33 @@ mod tests {
                 String::from_utf8_lossy(bad)
             );
         }
+    }
+
+    #[test]
+    fn generation_file_names_are_read_strictly() {
+        assert_eq!(generation_of("index-v1-g3.sqlite"), Some(3));
+        assert_eq!(generation_of("index-v1-g12.sqlite-wal"), Some(12));
+        assert_eq!(generation_of("index-v1-g12.sqlite-shm"), Some(12));
+        assert_eq!(generation_of("index-v1-g7.lock"), Some(7));
+        for other in [
+            "index-v1-g0.sqlite",
+            "index-v1-g01.sqlite",
+            "index-v1-g.sqlite",
+            "index-v1-g3.sqlite-journal",
+            "index-v1-g3.db",
+            "index-v2-g3.sqlite",
+            "index-v1-g99999999999999999999.lock",
+            "index-v1-g3\n.lock",
+            "index-v1.current",
+            "index-v1.indexing.lock",
+        ] {
+            assert_eq!(generation_of(other), None, "{other:?}");
+        }
+        assert!(is_pointer_temporary(".index-v1.current.tmp-123-0"));
+        assert!(!is_pointer_temporary(".index-v1.current.tmp-123"));
+        assert!(!is_pointer_temporary(".index-v1.current.tmp-1-2-3"));
+        assert!(!is_pointer_temporary(".index-v1.current.tmp-a-2"));
+        assert!(!is_pointer_temporary(".other.tmp-1-2"));
     }
 
     #[test]

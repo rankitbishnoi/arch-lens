@@ -27,16 +27,16 @@ pub(crate) struct BlobKey<'a> {
 
 /// The id of the blob row stored under `key`, if there is one.
 pub(crate) fn lookup(conn: &Connection, key: BlobKey<'_>) -> Result<Option<i64>, IndexError> {
-    Ok(conn
-        .prepare_cached(
-            "SELECT blob_id FROM blobs
+    conn.prepare_cached(
+        "SELECT blob_id FROM blobs
              WHERE hash = ?1 AND pack = ?2 AND pack_version = ?3 AND format_version = ?4",
-        )?
-        .query_row(
-            params![key.hash, key.pack, key.pack_version, key.format_version],
-            |r| r.get(0),
-        )
-        .optional()?)
+    )?
+    .query_row(
+        params![key.hash, key.pack, key.pack_version, key.format_version],
+        |r| r.get(0),
+    )
+    .optional()
+    .map_err(super::typed)
 }
 
 /// WAL bytes per byte of a definition's text (id, label, signature, pack kind, visibility,
@@ -275,9 +275,8 @@ pub(crate) fn insert(
             ck
         ])?;
     if inserted == 0 {
-        return lookup(conn, key)?.ok_or_else(|| IndexError::Damaged {
-            message: "a blob row was neither inserted nor found".to_owned(),
-        });
+        return lookup(conn, key)?
+            .ok_or_else(|| super::invariant("a blob row was neither inserted nor found"));
     }
     let blob_id = conn.last_insert_rowid();
     if !(0..MAX_BLOB_ID).contains(&blob_id) {
