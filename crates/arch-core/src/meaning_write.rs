@@ -24,7 +24,8 @@
 //! by-path versions of the other calls exist so the module builds there; they are unproven.
 //!
 //! The index uses [`Dir`] too, for its folder in the user's cache: reading and replacing the
-//! pointer, and opening lock files ([`Dir::open_lock_file`]).
+//! pointer, opening lock files ([`Dir::open_lock_file`]), and listing, checking and removing
+//! its own files when it rebuilds or is cleaned.
 //!
 //! A directory on the way that git ignores, or that is itself a git repository (`.arch` as a
 //! nested repository), is not detected: writes go into it, while the git reader's working-tree
@@ -78,6 +79,17 @@ pub(crate) struct Dir {
     abs: PathBuf,
     #[cfg(unix)]
     fd: rustix::fd::OwnedFd,
+}
+
+/// What [`Dir::entry`] found at a name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Entry {
+    /// Device and inode: the same pair means the same file (zero where unknown).
+    pub(crate) id: (u64, u64),
+    /// Size in bytes.
+    pub(crate) size: u64,
+    /// Whether it is a regular file (not a link, a directory or anything else).
+    pub(crate) regular: bool,
 }
 
 impl std::fmt::Debug for Dir {
@@ -156,6 +168,38 @@ impl Dir {
             }
         }
         Ok(Dir { path, abs })
+    }
+
+    /// Opens the directory `name` inside this one, from this one's descriptor, refusing a
+    /// symbolic link or anything but a directory (`InvalidInput`).
+    #[cfg(unix)]
+    pub(crate) fn open_child(&self, name: &str) -> io::Result<Dir> {
+        use rustix::fs::{Mode, OFlags, openat};
+        use rustix::io::Errno;
+
+        check_name(name)?;
+        let path = self.path.join(name);
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        match openat(&self.fd, name, flags, Mode::empty()) {
+            Ok(fd) => Ok(Dir { path, fd }),
+            Err(Errno::LOOP | Errno::NOTDIR) => Err(not_a_plain_directory(&path)),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Opens the directory `name` inside this one: the best-effort version.
+    #[cfg(not(unix))]
+    pub(crate) fn open_child(&self, name: &str) -> io::Result<Dir> {
+        check_name(name)?;
+        let abs = self.abs.join(name);
+        match std::fs::symlink_metadata(&abs) {
+            Ok(meta) if meta.file_type().is_dir() => Ok(Dir {
+                path: self.path.join(name),
+                abs,
+            }),
+            Ok(_) => Err(not_a_plain_directory(&self.path.join(name))),
+            Err(e) => Err(e),
+        }
     }
 
     /// The directory's path relative to the working tree, for messages.
@@ -407,6 +451,83 @@ impl Dir {
     #[cfg(not(unix))]
     fn remove(&self, name: &str) -> io::Result<()> {
         std::fs::remove_file(self.abs.join(name))
+    }
+
+    /// Removes the file `name` (never a directory, and a symbolic link itself, not its target).
+    pub(crate) fn unlink(&self, name: &str) -> io::Result<()> {
+        check_name(name)?;
+        self.remove(name)
+    }
+
+    /// What is at `name`, without following a symbolic link, or `None` when nothing is.
+    #[cfg(unix)]
+    pub(crate) fn entry(&self, name: &str) -> io::Result<Option<Entry>> {
+        use rustix::fs::{AtFlags, FileType, statat};
+        use rustix::io::Errno;
+
+        check_name(name)?;
+        match statat(&self.fd, name, AtFlags::SYMLINK_NOFOLLOW) {
+            #[allow(
+                clippy::unnecessary_cast,
+                reason = "the stat field types differ between platforms"
+            )]
+            Ok(stat) => Ok(Some(Entry {
+                id: (stat.st_dev as u64, stat.st_ino as u64),
+                size: u64::try_from(stat.st_size).unwrap_or(0),
+                regular: FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile,
+            })),
+            Err(Errno::NOENT) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// What is at `name`: the best-effort version, with no file identity.
+    #[cfg(not(unix))]
+    pub(crate) fn entry(&self, name: &str) -> io::Result<Option<Entry>> {
+        check_name(name)?;
+        match std::fs::symlink_metadata(self.abs.join(name)) {
+            Ok(meta) => Ok(Some(Entry {
+                id: (0, 0),
+                size: meta.len(),
+                regular: meta.file_type().is_file(),
+            })),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The names in the directory, `.` and `..` left out, in no particular order.
+    #[cfg(unix)]
+    pub(crate) fn names(&self) -> io::Result<Vec<std::ffi::OsString>> {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let mut out = Vec::new();
+        for entry in rustix::fs::Dir::read_from(&self.fd)? {
+            let entry = entry?;
+            let name = entry.file_name().to_bytes();
+            if name != b"." && name != b".." {
+                out.push(std::ffi::OsStr::from_bytes(name).to_owned());
+            }
+        }
+        Ok(out)
+    }
+
+    /// The names in the directory: the best-effort version.
+    #[cfg(not(unix))]
+    pub(crate) fn names(&self) -> io::Result<Vec<std::ffi::OsString>> {
+        std::fs::read_dir(&self.abs)?
+            .map(|e| e.map(|e| e.file_name()))
+            .collect()
+    }
+
+    /// The directory's own permission bits.
+    #[cfg(unix)]
+    #[allow(
+        clippy::unnecessary_cast,
+        reason = "the stat field types differ between platforms"
+    )]
+    pub(crate) fn mode(&self) -> io::Result<u32> {
+        Ok(rustix::fs::fstat(&self.fd)?.st_mode as u32 & 0o7777)
     }
 
     #[cfg(unix)]

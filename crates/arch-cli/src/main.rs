@@ -34,6 +34,24 @@ enum Command {
     ///
     /// Prints the URL as its first line of output.
     Ui,
+    /// Manage the index ArchLens keeps in the user's cache folder.
+    Cache {
+        #[command(subcommand)]
+        command: CacheCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum CacheCommand {
+    /// Remove the current repository's index, except files another ArchLens process has open.
+    ///
+    /// Lists what it removed and what was in use. Run it again once those processes have
+    /// stopped to remove the rest.
+    Clean {
+        /// Remove every repository's index, not only the current one's.
+        #[arg(long)]
+        all: bool,
+    },
 }
 
 fn main() -> ExitCode {
@@ -55,6 +73,15 @@ fn main() -> ExitCode {
                 }
             }
         }
+        Some(Command::Cache {
+            command: CacheCommand::Clean { all },
+        }) => match cache_clean(all) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("error: {error}");
+                ExitCode::FAILURE
+            }
+        },
         Some(Command::Ui) => match web_server::serve() {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
@@ -63,6 +90,84 @@ fn main() -> ExitCode {
             }
         },
     }
+}
+
+/// Removes the current repository's index, or with `all` every repository's, and prints what
+/// was removed, in use and left.
+fn cache_clean(all: bool) -> Result<(), String> {
+    use arch_core::index::{clean, clean_all, default_cache_root, repo_folder};
+
+    let root = default_cache_root()
+        .ok_or("cannot tell where the user's cache folder is (HOME is not set or not absolute)")?;
+    let results = if all {
+        let results = clean_all(&root).map_err(|e| e.to_string())?;
+        if results.is_empty() {
+            println!("nothing to remove in {}", root.display());
+            return Ok(());
+        }
+        results
+    } else {
+        let reader = arch_core::git_reader::GitReader::discover(".").map_err(|e| match e {
+            arch_core::git_reader::Error::NotARepository { .. } => {
+                "not in a git repository; use --all".to_owned()
+            }
+            other => other.to_string(),
+        })?;
+        let folder = repo_folder(&root, &reader.handle()).map_err(|e| e.to_string())?;
+        vec![clean(&folder)]
+    };
+    let (mut files, mut bytes, mut in_use) = (0, 0, 0);
+    let mut failed = Vec::new();
+    for result in &results {
+        let report = match result {
+            Ok(report) => report,
+            Err(error) => {
+                failed.push(error.to_string());
+                continue;
+            }
+        };
+        if report.removed.is_empty() && report.in_use.is_empty() && report.left.is_empty() {
+            println!("nothing to remove in {}", report.folder.display());
+            continue;
+        }
+        for (path, size) in &report.removed {
+            println!("removed {} ({})", path.display(), human_size(*size));
+        }
+        for path in &report.in_use {
+            println!("in use: {}", path.display());
+        }
+        for path in &report.left {
+            println!("left: {} (not an ArchLens v1 file)", path.display());
+        }
+        files += report.removed.len();
+        bytes += report.removed.iter().map(|(_, size)| size).sum::<u64>();
+        in_use += report.in_use.len();
+    }
+    println!(
+        "removed {files} file{} ({}); {in_use} in use",
+        if files == 1 { "" } else { "s" },
+        human_size(bytes)
+    );
+    if failed.is_empty() {
+        Ok(())
+    } else {
+        Err(failed.join("\nerror: "))
+    }
+}
+
+/// `bytes` for people: `512 B`, `4.0 KiB`, `1.5 MiB`, `2.0 GiB`.
+fn human_size(bytes: u64) -> String {
+    const UNITS: [&str; 3] = ["KiB", "MiB", "GiB"];
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    let mut value = bytes as f64 / 1024.0;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    format!("{value:.1} {}", UNITS[unit])
 }
 
 /// Writes the schema to `out` through a temporary sibling and a rename, so a symlink at `out`
@@ -136,6 +241,16 @@ mod tests {
             "the planted link is left alone"
         );
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn sizes_read_as_people_write_them() {
+        assert_eq!(human_size(0), "0 B");
+        assert_eq!(human_size(1023), "1023 B");
+        assert_eq!(human_size(4096), "4.0 KiB");
+        assert_eq!(human_size(3 << 19), "1.5 MiB");
+        assert_eq!(human_size(5 << 30), "5.0 GiB");
+        assert_eq!(human_size(5 << 40), "5120.0 GiB");
     }
 
     #[test]

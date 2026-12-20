@@ -600,8 +600,8 @@ The store in `arch_core::index`, as the owner decided it on 2026-12-18 (decision
 - **One indexer:** an indexing run holds an exclusive lock on `index-v1.indexing.lock` from before its
   first lookup to its last write; a second run waits, with no time limit, then finds the first
   one's results. The pointer is written only under that lock, so it never moves during a run, and
-  a generation's file is created before the pointer names it: a pointer that names a missing file
-  is reported as damage.
+  a generation's file is created, with its tables checkpointed into it, before the pointer names
+  it: a pointer that names a missing file, or a generation with no tables, is damage.
 - **Tables:** one row per (blob, pack, pack version, format version) holding the namespace,
   imports, call sites, problems or the pack's error in one encoded column, and the checksum;
   one row per definition, keyed by `blob_id << 24 | position`, with its parent stored as the
@@ -666,8 +666,46 @@ The store in `arch_core::index`, as the owner decided it on 2026-12-18 (decision
   memory levels off at 40 MiB (the 32 MiB page cache plus its working memory) from 8,000 files
   up, and a cold index of 32,000 toy files of 50 definitions peaked at 72 MB (68 MiB) RSS; what
   grows with the repository is the listing, about 450 B per path.
-- **Not built yet:** the background check, the rebuild and `cache clean` (O9i). No command uses
-  the index. Nothing caps the index's size yet: `commit:` lists stay until dropped.
+- **Damage and rebuild (O9i, O9o–O9r):** damage is SQLite's `SQLITE_CORRUPT` (11, with any
+  extended code: 267, 523, 779) or `SQLITE_NOTADB` (26), decided on the primary code; "no such
+  table" (1) when the file, opened afresh, has no index tables; a checksum mismatch, rows that
+  do not fit, a stored file's id out of range, a list pointing at a missing stored file, a
+  wrong-typed value in a column read from the index, or a definition found under an id or label
+  it does not have; a bad pointer (not a number, a link, or over 1 MiB), a missing generation,
+  one with no tables or another schema version; and a failed check. A folder at the pointer's
+  name is never rebuilt: the index removes no folder and a new pointer cannot replace it, so
+  every call returns an I/O error until it is removed by hand. Every other code (1 otherwise, 2–10, 12–15, 17–23, 25, with their
+  extended codes), errors that are not SQLite's, and findings that would mean a bug in our own
+  code are reported. Damage in the header's version bytes (18–19) alone can make SQLite refuse
+  WAL mode, which is reported, not rebuilt; accepted for now.
+  - **Rebuild:** under the exclusive indexing lock, the failing step is tried again; if it still
+    fails, a new empty generation is written (number: one more than any generation file in the
+    folder), checkpointed, and named by the pointer. The process moves to it, then deletes every
+    generation no process holds; one still held goes at the first indexing run after its last
+    holder lets go. So the disk can hold two generations for a while. A link, or anything but
+    a regular file, at a generation file's name is never followed or removed: its number is
+    skipped, and a sweep leaves that generation alone.
+  - **Limit:** one rebuild per repository per process per hour; damage within the hour is
+    reported. The limit is kept in memory, so a restarted process can rebuild again.
+  - **Who sees what:** the indexing run that found the damage carries on into the new
+    generation; every other call returns `Rebuilt` once, and a query or `open` that finds
+    damage while a run or check holds the lock returns `RebuildWaiting` instead of waiting.
+- **Background check (O9p):** `Index::check` runs `integrity_check` (in a read transaction)
+  then the FTS5 `integrity-check` command (its own `BEGIN IMMEDIATE`, tried twice, then skipped
+  and reported if another connection writes) while holding the indexing lock shared. Checks run
+  side by side; an indexing run, and so its checkpoints, waits for a running check (2–3 s at 1M
+  definitions, about 10 s at 5M, from the damaged-rows spike), and a check waits for a running
+  index. Servers are to open the index, index their sources, then run the check on a thread of
+  its own. No command does yet (the `ui` and `mcp` items).
+- **`arch-lens cache clean [--all]`:** under the indexing lock taken without waiting (if a run
+  or check holds it, the folder is reported in use), removes each generation whose lock it can
+  take exclusively, the pointer before the live generation's files, and leftover pointer
+  temporaries. It never opens a database file. Each folder is opened once without following a
+  link at its last step, and everything in it is reached through that handle. The folder and its
+  indexing lock file stay. A link or folder at one of the index's names, and anything else, is
+  listed as left.
+- **Not built yet:** no command uses the index. Nothing caps the index's size yet: `commit:`
+  lists stay until dropped.
 - **Known limits:** the limit on symbol lookups by id, label and parent counts definitions, and
   each is then returned once per path that holds its file, loading that whole stored file; a
   repository's folder is named by a 64-bit hash of its path and records nothing else, so two

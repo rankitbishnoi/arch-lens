@@ -70,9 +70,9 @@ CREATE VIRTUAL TABLE fts USING fts5(tokens, content='', contentless_delete=1, pr
 ";
 
 /// Opens the database file at `path`, never through a symbolic link, with the settings every
-/// connection uses, and creates the tables in an empty file. The file itself is created only
-/// when `create` is set (a new generation, before the pointer names it); otherwise a missing
-/// file is [`IndexError::Damaged`]: the pointer names a generation that is not there.
+/// connection uses. Only with `create` set (a new generation, before the pointer names it) is
+/// the file created, and the tables in it. Otherwise a missing file, or one with no tables, is
+/// [`IndexError::Damaged`]: a generation is only ever named once its tables are on disk.
 pub(crate) fn open(path: &Path, create: bool) -> Result<Connection, IndexError> {
     if !create
         && let Err(e) = std::fs::symlink_metadata(path)
@@ -118,7 +118,24 @@ pub(crate) fn open(path: &Path, create: bool) -> Result<Connection, IndexError> 
     conn.pragma_update(None, "synchronous", "NORMAL")?;
     conn.pragma_update(None, "mmap_size", 0)?;
     set_cache_kib(&conn, QUERY_CACHE_KIB)?;
-    ensure_tables(&conn, path)?;
+    if create {
+        ensure_tables(&conn, path)?;
+    } else {
+        match schema_version(&conn)? {
+            Some(version) => check_version(&version, path)?,
+            None => {
+                let tables: i64 =
+                    conn.query_row("SELECT count(*) FROM sqlite_schema", [], |r| r.get(0))?;
+                return Err(IndexError::Damaged {
+                    message: if tables == 0 {
+                        format!("{} has no tables", path.display())
+                    } else {
+                        format!("{} has tables but no schema version", path.display())
+                    },
+                });
+            }
+        }
+    }
     Ok(conn)
 }
 
@@ -169,7 +186,8 @@ fn schema_version(conn: &Connection) -> Result<Option<String>, IndexError> {
         .or_else(|e| match e {
             rusqlite::Error::QueryReturnedNoRows => Ok(Some(String::new())),
             e => Err(e),
-        })?;
+        })
+        .map_err(super::typed)?;
     Ok(version)
 }
 

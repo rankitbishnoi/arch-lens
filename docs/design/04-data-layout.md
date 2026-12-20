@@ -19,8 +19,18 @@ Only the meaning layer is committed. The generated skeleton lives in a local on-
         └── .arch.json       # meaning for this module: annotations on generated nodes, local flows
 ```
 
-The skeleton index lives outside the repo in the user cache directory
-(`~/.cache/arch-lens/<repo-id>/`): one SQLite file, keyed by blob hash (see 03 and 09).
+The skeleton index lives outside the repo, in the user's cache folder, one folder per
+repository:
+
+- macOS: `~/Library/Caches/arch-lens/<repo-id>/`;
+- Linux: `$XDG_CACHE_HOME/arch-lens/<repo-id>/` when `XDG_CACHE_HOME` is an absolute path,
+  otherwise `~/.cache/arch-lens/<repo-id>/`.
+
+`<repo-id>` is the xxh3-64, in 16 hex digits, of the repository's common git directory, so
+linked worktrees share one index. The folder holds numbered SQLite files (generations, keyed by
+blob hash) and a pointer to the live one (see 03 and 09). `arch-lens cache clean` removes the
+current repository's index, and `--all` every repository's, leaving files another ArchLens
+process has open.
 
 ## `config.json` (proposed shape)
 

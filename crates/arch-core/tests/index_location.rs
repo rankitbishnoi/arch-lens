@@ -113,18 +113,53 @@ fn a_folder_others_can_use_is_refused() {
 
 #[cfg(unix)]
 #[test]
-fn links_at_lock_and_database_names_are_refused() {
-    for name in [
-        "index-v1.indexing.lock",
-        "index-v1-g1.lock",
-        "index-v1-g1.sqlite",
-    ] {
+fn links_at_index_file_names_are_never_followed() {
+    // A link at the indexing lock's name is refused: there is no other lock to use.
+    let target = folder("location-planted-target-index-v1.indexing.lock");
+    std::fs::create_dir_all(&target).unwrap();
+    let at = folder("location-planted-index-v1.indexing.lock");
+    support::index::make_private(&at);
+    std::os::unix::fs::symlink(target.join("x"), at.join("index-v1.indexing.lock")).unwrap();
+    assert!(
+        Index::open(&at).is_err(),
+        "the indexing lock's link was followed"
+    );
+    assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0);
+    // A link at a generation's name is stepped past: the index starts at the next number,
+    // and the link stays as it is, with nothing written through it.
+    for name in ["index-v1-g1.lock", "index-v1-g1.sqlite"] {
         let target = folder(&format!("location-planted-target-{name}"));
         std::fs::create_dir_all(&target).unwrap();
         let at = folder(&format!("location-planted-{name}"));
         support::index::make_private(&at);
         std::os::unix::fs::symlink(target.join("x"), at.join(name)).unwrap();
-        assert!(Index::open(&at).is_err(), "{name} was followed");
+        let idx = Index::open(&at).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(idx.generation(), 2, "{name}");
+        assert!(
+            std::fs::symlink_metadata(at.join(name)).is_ok_and(|m| m.file_type().is_symlink()),
+            "{name}: the link was removed"
+        );
         assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0, "{name}");
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_at_the_live_database_is_never_opened_through() {
+    let at = folder("location-live-database-link");
+    drop(Index::open(&at).unwrap());
+    // The live generation's database moves elsewhere and a link takes its name.
+    let target = folder("location-live-database-link-target");
+    std::fs::create_dir_all(&target).unwrap();
+    std::fs::rename(at.join("index-v1-g1.sqlite"), target.join("db")).unwrap();
+    std::os::unix::fs::symlink(target.join("db"), at.join("index-v1-g1.sqlite")).unwrap();
+    assert!(
+        Index::open(&at).is_err(),
+        "the live database's link was followed"
+    );
+    let beside: Vec<_> = std::fs::read_dir(&target)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(beside, ["db"], "SQLite wrote beside the link's target");
 }
