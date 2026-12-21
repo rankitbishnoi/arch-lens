@@ -83,7 +83,7 @@ ubuntu-24.04 and macos-26. Not yet verified on Linux: the watcher (Linux uses a 
 | `tree-sitter` | 0.27.2 | 2026-11-07 | default; runtime accepts grammar ABI 13–15 | crates.io, tree-sitter/tree-sitter |
 | `tree-sitter-java` | 0.23.5 | 2024-12-21 | default; grammar ABI 14 (latest release) | crates.io, tree-sitter/tree-sitter-java |
 | `rmcp` | 3.13.0 | 2026-12-09 | `default-features = false`, `server`, `macros`, `transport-io` | crates.io, modelcontextprotocol/rust-sdk |
-| `axum` | 0.8.9 | 2026-04-14 | default | crates.io, tokio-rs/axum |
+| `axum` | 0.8.9 | 2026-04-14 | `default-features = false`, `http1`, `tokio` (see findings) | crates.io, tokio-rs/axum |
 | `tokio` | 1.54.2 | 2026-12-11 | `default-features = false`, `rt`, `macros`, `net` | crates.io, tokio-rs/tokio |
 | `notify` | 9.0.0 | 2026-11-21 | default | crates.io, notify-rs/notify |
 | `notify-debouncer-full` | 0.8.0 | 2026-11-21 | default (**proposed** over `-mini`, see below) | crates.io, notify-rs/notify |
@@ -143,6 +143,17 @@ themselves.
   `.gitignore` files with a blocking open.
 - **Added: `tokio` features.** The blueprint names none. With default features off our code needs
   `rt`, `macros` and `net`.
+- **Trimmed: `axum` features.** `http1` and `tokio` are the minimum for `axum::serve`: drop
+  either and it doesn't compile. Server-sent events need nothing more: `Sse` has no feature
+  gate, and its keep-alive comes with `tokio`. The exception is `Event::json_data`, which needs
+  `json`. Off: `form`, `json`, `query`, `matched-path`, `original-uri`, `tower-log` and
+  `tracing`; nothing calls them, and no tracing subscriber is installed. The web API turns on
+  `json` (and `query`, if a route reads query strings) when it adds JSON routes or JSON event
+  payloads. If a logger is ever installed, `tracing` has to come back for axum's own events
+  (accept errors, for one) to reach it. Five crates leave `Cargo.lock` (`form_urlencoded`, `ryu`,
+  `serde_urlencoded`, `tracing`, `tracing-core`). The `make` release binary, UI embedded, went
+  from 2,321,424 bytes with default features to 2,276,048 bytes (−45,376, about 2%) on macOS
+  arm64 with rustc 1.100.1 (measured 2026-12-21).
 - **Proposed: `notify-debouncer-full` instead of `-mini`.** Both build against `notify` 9; only
   `-full` was checked for a delivered event. Now that source files are watched too (Watching row
   above), rename tracking and file IDs matter, and only `-full` provides them.
