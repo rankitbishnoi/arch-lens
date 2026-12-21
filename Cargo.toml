@@ -13,7 +13,7 @@ repository = "https://github.com/rankitbishnoi/arch-lens"
 publish = false
 
 [workspace.dependencies]
-axum = "0.8.9"
+axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio"] }
 clap = { version = "4.6.10", features = ["derive"] }
 gix = { version = "0.91.0", default-features = false, features = ["sha1", "revision", "dirwalk", "blob-diff", "parallel"] }
 regex-lite = { version = "0.1.9", default-features = false, features = ["std", "string"] }
