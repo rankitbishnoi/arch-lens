@@ -94,6 +94,15 @@ All notable changes to ArchLens are recorded here. The format follows
   branch reads one row per file. Its files are now named `index-v2-*`: the first run after
   upgrading indexes every file again, and `cache clean` leaves the old `index-v1-*` files, which
   can be deleted by hand.
+- `arch-core` answers the first questions the canvas and MCP will ask, from the index and the
+  committed `.arch` files together: a Level 0-1 summary from `system.json` with each container's
+  files, types and callables and an Unassigned box for code no container claims; one flow's
+  steps, each marked as code, a system entry or missing (and the tickets that plan it); one
+  ticket's planned nodes, each marked as there, planned or missing, and whether each of its
+  flows exists; and text search with each hit's container. Flow and search answers carry each
+  annotation once, by node id, and a flow end names at most 16 of the tickets that plan it, with
+  their total. Every answer is capped, comes from one snapshot of one branch, and reports the
+  `.arch` files or container patterns it could not use instead of failing.
 - `arch-lens ui` serves the web UI built into the binary on 127.0.0.1, on a free port, and prints
   its URL. The UI is a placeholder page for now.
 - The web UI follows the system's light or dark setting. Its colours, type scale and spacing come

@@ -1,7 +1,7 @@
 //! The on-disk index: what the language packs extracted, stored once per file version, with
 //! each ref's list of files, a symbol table and text search.
 //!
-//! Nothing in ArchLens uses it yet.
+//! The query layer ([`crate::query`]) reads it; no command does yet.
 //!
 //! # What is stored
 //!
@@ -192,13 +192,13 @@ mod check;
 mod clean;
 mod encode;
 mod generations;
-mod lists;
+pub(crate) mod lists;
 mod location;
 mod parallel;
-mod query;
-mod schema;
+pub(crate) mod query;
+pub(crate) mod schema;
 mod store;
-mod summary;
+pub(crate) mod summary;
 mod tokens;
 mod wal;
 
@@ -934,7 +934,7 @@ impl Index {
     /// Runs a query: on the live generation, in one read transaction. Damage is looked at
     /// again under the indexing lock, taken only if it is free, and rebuilt if it is still
     /// there; a replaced index is reported once as [`IndexError::Rebuilt`].
-    fn read<T>(
+    pub(crate) fn read<T>(
         &mut self,
         f: impl Fn(&Connection, &mut Checked) -> Result<T, IndexError>,
     ) -> Result<T, IndexError> {

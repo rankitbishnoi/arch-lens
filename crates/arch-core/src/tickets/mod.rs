@@ -36,7 +36,7 @@
 //! function that escapes control characters, and link only to `http` or `https`.
 
 mod key;
-mod list;
+pub(crate) mod list;
 
 use std::collections::BTreeMap;
 use std::fmt;

@@ -156,24 +156,26 @@ fn next_version(tx: &Connection) -> Result<i64, IndexError> {
     Ok(next)
 }
 
-/// The version of list `name`: a commit's list gets a new one each time its files or its commit
-/// change, a working-tree list on every run. `None` when the list is not stored.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "read by the query layer, which is built on it next"
-    )
-)]
-pub(crate) fn version(conn: &Connection, name: &str) -> Result<Option<i64>, IndexError> {
+/// What identifies the content of a stored list: its version and the commit it was read from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ListState {
+    /// A commit's list gets a new version each time its files or its commit change, a
+    /// working-tree list on every run. Versions restart in a new generation.
+    pub(crate) version: i64,
+    /// The commit, in hex; `None` for a working-tree list.
+    pub(crate) commit: Option<String>,
+}
+
+/// The state of list `name`, or `None` when the list is not stored.
+pub(crate) fn state(conn: &Connection, name: &str) -> Result<Option<ListState>, IndexError> {
     let Some(ref_id) = find(conn, name)? else {
         return Ok(None);
     };
-    let version = conn
-        .prepare_cached("SELECT version FROM refs WHERE ref_id = ?1")?
-        .query_row([ref_id], |r| r.get(0))
+    let (version, commit) = conn
+        .prepare_cached("SELECT version, commit_hex FROM refs WHERE ref_id = ?1")?
+        .query_row([ref_id], |r| Ok((r.get(0)?, r.get(1)?)))
         .map_err(super::typed)?;
-    Ok(Some(version))
+    Ok(Some(ListState { version, commit }))
 }
 
 /// The rows of list `ref_id`, sorted by path.

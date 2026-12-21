@@ -17,6 +17,7 @@
 
 pub mod gauge;
 pub mod index;
+pub mod meaning;
 pub mod toy;
 
 use std::ffi::OsStr;

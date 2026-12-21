@@ -67,6 +67,61 @@ pub struct TicketListing {
 /// [`ReadLimits::directory_bytes`](crate::git_reader::ReadLimits::directory_bytes) is refused
 /// with [`Error::TooLarge`]. Otherwise fails only when `source` cannot be read.
 pub fn list_tickets(handle: &ReaderHandle, source: &Source) -> Result<TicketListing, Error> {
+    list_tickets_within(handle, source, &mut ReadBudget::unlimited())
+}
+
+/// How many more meaning files, and bytes of them, one reader may take in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ReadBudget {
+    /// Files that may still be read.
+    pub(crate) files_left: usize,
+    /// Bytes that may still be read; the last file read may go past it by up to 1 MiB.
+    pub(crate) bytes_left: usize,
+    /// Files left unread because the budget was spent.
+    pub(crate) skipped: u64,
+    /// Bytes read.
+    pub(crate) spent: usize,
+}
+
+impl ReadBudget {
+    /// A budget of `files` files and `bytes` bytes.
+    pub(crate) fn new(files: usize, bytes: usize) -> Self {
+        ReadBudget {
+            files_left: files,
+            bytes_left: bytes,
+            skipped: 0,
+            spent: 0,
+        }
+    }
+
+    fn unlimited() -> Self {
+        Self::new(usize::MAX, usize::MAX)
+    }
+
+    /// Whether one more file may be read. A file that may not is counted as skipped.
+    pub(crate) fn admit(&mut self) -> bool {
+        if self.files_left == 0 || self.bytes_left == 0 {
+            self.skipped += 1;
+            return false;
+        }
+        self.files_left -= 1;
+        true
+    }
+
+    /// Counts `bytes` read.
+    pub(crate) fn spend(&mut self, bytes: usize) {
+        self.bytes_left = self.bytes_left.saturating_sub(bytes);
+        self.spent = self.spent.saturating_add(bytes);
+    }
+}
+
+/// [`list_tickets`], reading only the records `budget` admits; the rest are counted in it as
+/// skipped and left out of the listing.
+pub(crate) fn list_tickets_within(
+    handle: &ReaderHandle,
+    source: &Source,
+    budget: &mut ReadBudget,
+) -> Result<TicketListing, Error> {
     let files = handle.files_in_dir(source, TICKETS_DIR)?;
     let mut listing = TicketListing {
         skipped: files.skipped,
@@ -76,9 +131,15 @@ pub fn list_tickets(handle: &ReaderHandle, source: &Source) -> Result<TicketList
         if FileKind::detect(entry.path()) != Some(FileKind::Ticket) {
             continue;
         }
+        if !budget.admit() {
+            continue;
+        }
         let path = entry.path().to_owned();
         let (blob, bytes) = match handle.read_at_most(&entry, MAX_FILE_BYTES) {
-            Ok(read) => read,
+            Ok(read) => {
+                budget.spend(read.1.len());
+                read
+            }
             Err(error) => {
                 listing.problems.push(ListProblem::Read { path, error });
                 continue;
