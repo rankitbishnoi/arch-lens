@@ -40,13 +40,6 @@ fn count(value: i64, blob_id: i64) -> Result<u32, IndexError> {
 /// transaction. Returns `false`, calling nothing, when the list is not stored. A file whose
 /// stored row is missing, or whose summary does not match its checksum, is
 /// [`IndexError::Damaged`].
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "read by the query layer, which is built on it next"
-    )
-)]
 pub(crate) fn list_files(
     conn: &Connection,
     name: &str,
@@ -185,7 +178,13 @@ mod tests {
                 summary("z/c.toy", c, 0, 0, None),
             ]
         );
-        assert_eq!(lists::version(&conn, "refs/heads/main").unwrap(), Some(5));
+        assert_eq!(
+            lists::state(&conn, "refs/heads/main").unwrap(),
+            Some(lists::ListState {
+                version: 5,
+                commit: None
+            })
+        );
         drop(conn);
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -195,12 +194,12 @@ mod tests {
         let (dir, conn) = scratch("none");
         listed(&conn);
         assert_eq!(all(&conn, "refs/heads/other").unwrap(), None);
-        assert_eq!(lists::version(&conn, "refs/heads/other").unwrap(), None);
+        assert_eq!(lists::state(&conn, "refs/heads/other").unwrap(), None);
         // Lists being written or deleted are not found either.
         conn.execute("UPDATE refs SET name = 'staging:1'", [])
             .unwrap();
         assert_eq!(all(&conn, "staging:1").unwrap(), None);
-        assert_eq!(lists::version(&conn, "staging:1").unwrap(), None);
+        assert_eq!(lists::state(&conn, "staging:1").unwrap(), None);
         drop(conn);
         std::fs::remove_dir_all(&dir).unwrap();
     }

@@ -23,7 +23,11 @@ pub(crate) const SEARCH_WORDS: usize = 16;
 // The SQL in this module and in `lists` writes the key split as `>> 24` and `<< 24`.
 const _: () = assert!(POSITION_BITS == 24);
 
-/// Blobs loaded during one query, each loaded (and checked) once.
+/// The most stored files kept decoded during one query; past it they are dropped and loaded
+/// again when needed, so a query over many files holds only a few at a time.
+const LOADED_CAP: usize = 64;
+
+/// Blobs loaded during one query, each loaded (and checked) once while it is kept.
 struct Blobs<'c> {
     conn: &'c Connection,
     checked: &'c mut Checked,
@@ -41,6 +45,11 @@ impl<'c> Blobs<'c> {
 
     fn get(&mut self, blob_id: i64) -> Result<&Loaded, IndexError> {
         if !self.loaded.contains_key(&blob_id) {
+            if self.loaded.len() >= LOADED_CAP {
+                self.loaded.clear();
+            }
+            #[cfg(test)]
+            tests::LOADS.with(|n| n.set(n.get() + 1));
             let loaded = store::load(self.conn, blob_id, self.checked)?.ok_or_else(|| {
                 IndexError::Damaged {
                     message: format!("a list points at stored file {blob_id}, which is missing"),
@@ -194,6 +203,83 @@ pub(crate) fn symbol_by_id(
     found(conn, &mut blobs, ref_id, &keys)
 }
 
+/// The first definition with id `?1` at key `?2` or later, in a stored file that list `?3`
+/// holds. Driven from the id index, so an id the list does not hold costs one index probe.
+const NEXT_HOLDER: &str = "SELECT d.k FROM defs d WHERE d.id = ?1 AND d.k >= ?2
+     AND EXISTS (SELECT 1 FROM ref_files f WHERE f.blob_id = (d.k >> 24) AND f.ref_id = ?3)
+     ORDER BY d.k LIMIT 1";
+
+/// The first `?3` paths of list `?2` that hold stored file `?1`, in path order, read from the
+/// `ref_blob` index (which ends in the path) without sorting.
+const FIRST_PATHS: &str =
+    "SELECT path FROM ref_files WHERE blob_id = ?1 AND ref_id = ?2 ORDER BY path LIMIT ?3";
+
+/// For each of `ids`, up to `limit` paths of list `list` that hold a definition with that id, in
+/// path order; an id the list does not hold maps to no paths. The paths come from the first
+/// `limit` stored files that hold the id, in store order, so for an id in more files than that
+/// they are not always the first in the whole list. A stored file is loaded (and checked) only
+/// for the paths returned, and at most once per call: the keys of all ids are checked together,
+/// in key order.
+pub(crate) fn paths_by_id(
+    conn: &Connection,
+    checked: &mut Checked,
+    list: &str,
+    ids: &[&str],
+    limit: usize,
+) -> Result<HashMap<String, Vec<String>>, IndexError> {
+    let mut out: HashMap<String, Vec<String>> = HashMap::with_capacity(ids.len());
+    let Some(ref_id) = lists::find(conn, list)? else {
+        for &id in ids {
+            out.entry(id.to_owned()).or_default();
+        }
+        return Ok(out);
+    };
+    let mut next = conn.prepare_cached(NEXT_HOLDER)?;
+    let mut first = conn.prepare_cached(FIRST_PATHS)?;
+    // (key, id) for every path returned, checked once all ids are looked up.
+    let mut to_check: Vec<(i64, &str)> = Vec::new();
+    for &id in ids {
+        if out.contains_key(id) {
+            continue;
+        }
+        // (path, key) from each of the first `limit` stored files that hold the id.
+        let mut rows: Vec<(String, i64)> = Vec::new();
+        let mut from = 0i64;
+        for _ in 0..limit {
+            let Some(k) = next
+                .query_row(params![id, from, ref_id], |r| r.get::<_, i64>(0))
+                .optional()
+                .map_err(super::typed)?
+            else {
+                break;
+            };
+            let blob_id = k >> POSITION_BITS;
+            let paths = first
+                .query_map(params![blob_id, ref_id, sql_limit(limit)], |r| r.get(0))?
+                .collect::<Result<Vec<String>, _>>()
+                .map_err(super::typed)?;
+            rows.extend(paths.into_iter().map(|p| (p, k)));
+            match (blob_id + 1).checked_mul(1 << POSITION_BITS) {
+                Some(after) if after > from => from = after,
+                _ => break,
+            }
+        }
+        rows.sort_unstable();
+        rows.truncate(limit);
+        to_check.extend(rows.iter().map(|&(_, k)| (k, id)));
+        out.insert(id.to_owned(), rows.into_iter().map(|(p, _)| p).collect());
+    }
+    // In key order, so each stored file is loaded once however the ids share files: a key's
+    // stored file is its high bits, so its keys are next to each other.
+    to_check.sort_unstable();
+    to_check.dedup();
+    let mut blobs = Blobs::new(conn, checked);
+    for (k, id) in to_check {
+        check_key(&mut blobs, &[k], id, |d| &d.id)?;
+    }
+    Ok(out)
+}
+
 pub(crate) fn symbol_by_label(
     conn: &Connection,
     checked: &mut Checked,
@@ -302,4 +388,168 @@ pub(crate) fn search(
     }
     hits.sort_by(|a, b| (a.id.as_str(), a.path.as_str()).cmp(&(b.id.as_str(), b.path.as_str())));
     Ok(hits)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    thread_local! {
+        /// Stored files loaded by [`Blobs::get`] on this thread.
+        pub(super) static LOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// The plan's steps for `sql`, one `detail` line each.
+    fn plan(conn: &Connection, sql: &str) -> Vec<String> {
+        let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        let n = stmt.parameter_count();
+        let args: Vec<i64> = vec![1; n];
+        stmt.query_map(rusqlite::params_from_iter(args), |r| r.get::<_, String>(3))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    /// The lookups behind a flow end or search hit start from the id and stop early: no step
+    /// walks a whole table or index, and none sorts.
+    #[test]
+    fn paths_by_id_is_driven_from_the_id() {
+        let dir = std::env::temp_dir().join(format!("arch-core-index-plan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir = dir.canonicalize().unwrap();
+        let conn = super::super::schema::open(&dir.join("t.sqlite"), true).unwrap();
+
+        let next = plan(&conn, NEXT_HOLDER);
+        assert!(
+            next[0].starts_with("SEARCH d USING COVERING INDEX defs_id (id=? AND rowid>?)"),
+            "{next:#?}"
+        );
+        assert!(
+            next[1..].iter().any(|s| s.starts_with("SEARCH f")
+                && s.ends_with("USING COVERING INDEX ref_blob (blob_id=? AND ref_id=?)")),
+            "{next:#?}"
+        );
+        let first = plan(&conn, FIRST_PATHS);
+        assert_eq!(
+            first,
+            ["SEARCH ref_files USING COVERING INDEX ref_blob (blob_id=? AND ref_id=?)"]
+        );
+        for step in next.iter().chain(&first) {
+            assert!(!step.starts_with("SCAN"), "{step}");
+            assert!(!step.contains("TEMP B-TREE"), "{step}");
+        }
+        drop(conn);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A query that touches many stored files keeps only a few of them decoded at a time.
+    #[test]
+    fn a_query_keeps_at_most_64_stored_files_decoded() {
+        use crate::extract::{FORMAT_VERSION, FileExtraction};
+        use crate::index::store::BlobKey;
+
+        let dir =
+            std::env::temp_dir().join(format!("arch-core-index-loaded-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir = dir.canonicalize().unwrap();
+        let conn = super::super::schema::open(&dir.join("t.sqlite"), true).unwrap();
+        let x = FileExtraction::new();
+        let ids: Vec<i64> = (0..100u8)
+            .map(|i| {
+                let hash = [i; 20];
+                let key = BlobKey {
+                    hash: &hash,
+                    pack: "toy",
+                    pack_version: 1,
+                    format_version: FORMAT_VERSION,
+                };
+                store::insert(&conn, key, Ok(&x)).unwrap()
+            })
+            .collect();
+        let mut checked = Checked::default();
+        let mut blobs = Blobs::new(&conn, &mut checked);
+        for &id in &ids {
+            blobs.get(id).unwrap();
+            assert!(blobs.loaded.len() <= LOADED_CAP);
+        }
+        assert_eq!(LOADED_CAP, 64);
+        // The last one asked for is kept.
+        assert!(blobs.loaded.contains_key(ids.last().unwrap()));
+        drop(blobs);
+        drop(conn);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Ids whose stored files take turns through more than the decoded-file cap still load each
+    /// stored file once per call.
+    #[test]
+    fn paths_by_id_loads_each_stored_file_once() {
+        use crate::extract::{
+            Definition, DefinitionKind, FORMAT_VERSION, FileExtraction, Visibility,
+        };
+        use crate::index::store::BlobKey;
+
+        const FILES: usize = 80;
+        const IDS: usize = 50;
+        const PER_ID: usize = 16;
+        let dir = std::env::temp_dir().join(format!("arch-core-index-once-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir = dir.canonicalize().unwrap();
+        let conn = super::super::schema::open(&dir.join("t.sqlite"), true).unwrap();
+        // Id i is held by files 16i .. 16i+15 (mod 80): ids in a row never share a file, so
+        // five ids in a row touch all 80, more than the cache keeps.
+        let holds =
+            |file: usize, id: usize| (file + FILES - (PER_ID * id) % FILES) % FILES < PER_ID;
+        conn.execute(
+            "INSERT INTO refs(ref_id, name, indexed_at, version) VALUES(1, 'refs/heads/main', 0, 1)",
+            [],
+        )
+        .unwrap();
+        for file in 0..FILES {
+            let mut x = FileExtraction::new();
+            for id in (0..IDS).filter(|&id| holds(file, id)) {
+                x.definitions.push(Definition::new(
+                    format!("t:{id}"),
+                    DefinitionKind::Type,
+                    "type",
+                    format!("T{id}"),
+                    0..1,
+                    "class",
+                    Visibility::Public,
+                ));
+            }
+            let hash = [file as u8; 20];
+            let key = BlobKey {
+                hash: &hash,
+                pack: "toy",
+                pack_version: 1,
+                format_version: FORMAT_VERSION,
+            };
+            let blob_id = store::insert(&conn, key, Ok(&x)).unwrap();
+            conn.execute(
+                "INSERT INTO ref_files(ref_id, path, blob_id) VALUES(1, ?1, ?2)",
+                params![format!("f{file:02}.toy"), blob_id],
+            )
+            .unwrap();
+        }
+        let names: Vec<String> = (0..IDS).map(|id| format!("t:{id}")).collect();
+        let ids: Vec<&str> = names.iter().map(String::as_str).collect();
+        let mut checked = Checked::default();
+        LOADS.with(|n| n.set(0));
+        let out = paths_by_id(&conn, &mut checked, "refs/heads/main", &ids, PER_ID).unwrap();
+        let loads = LOADS.with(std::cell::Cell::get);
+        assert!(loads <= FILES, "{loads} loads for {FILES} stored files");
+        for id in 0..IDS {
+            let want: Vec<String> = (0..FILES)
+                .filter(|&f| holds(f, id))
+                .map(|f| format!("f{f:02}.toy"))
+                .collect();
+            assert_eq!(out[&names[id]], want, "t:{id}");
+        }
+        drop(conn);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
