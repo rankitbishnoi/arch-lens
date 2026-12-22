@@ -15,7 +15,7 @@ use crate::tickets::{ListProblem, MAX_KEY_LEN, TICKETS_DIR};
 
 use super::{
     Capped, MAX_CONTAINER_ID_BYTES, MAX_MEANING_BYTES, MAX_MEANING_FILES, MAX_PATTERN_BYTES,
-    MAX_PATTERNS, MAX_PROBLEMS, Problem, QueryError,
+    MAX_PATTERNS, MAX_PROBLEMS, Problem, QueryError, UNASSIGNED,
 };
 
 /// One container's rule for claiming files.
@@ -48,6 +48,9 @@ pub(crate) struct Meaning {
     pub(crate) planned: HashMap<String, Vec<Arc<str>>>,
     /// Ids that `system.json` declares.
     pub(crate) system_ids: HashSet<String>,
+    /// xxh3-64, in hex, of `system.json` as used (an empty one when it is missing or cannot be
+    /// read): what tells two readings of a working tree apart.
+    pub(crate) system_digest: String,
     /// Problems: the files the budget left out first, then in reading order (`system.json`, its
     /// patterns, flow files, module files, tickets); at most [`MAX_PROBLEMS`].
     pub(crate) problems: Capped<Problem>,
@@ -240,6 +243,9 @@ impl Meaning {
 
     /// Builds the container rules and the set of system ids from `system`.
     fn rules_from_system(&mut self) {
+        // A parsed file always serialises; were it not to, every reading shares one digest.
+        let used = serde_json::to_vec(&self.system).unwrap_or_default();
+        self.system_digest = format!("{:016x}", xxhash_rust::xxh3::xxh3_64(&used));
         let system = &self.system;
         for id in system
             .actors
@@ -255,7 +261,23 @@ impl Meaning {
         let mut ignored = 0u64;
         let mut rules = Vec::with_capacity(system.containers.len());
         let mut problems = Vec::new();
+        let mut seen: HashSet<&str> = HashSet::new();
         for c in &system.containers {
+            // Screens are addressed by container id, and `unassigned` names the box for code no
+            // container claims: neither a second container with an id nor one with that id gets
+            // a rule (no claims, no box). Their patterns are not read.
+            if c.id == UNASSIGNED {
+                problems.push(Problem::ReservedContainerId {
+                    container: c.id.clone(),
+                });
+                continue;
+            }
+            if !seen.insert(c.id.as_str()) {
+                problems.push(Problem::DuplicateContainer {
+                    container: c.id.chars().take(100).collect(),
+                });
+                continue;
+            }
             if c.id.len() > MAX_CONTAINER_ID_BYTES {
                 // Reported once; its patterns are not read, so they add no problems of their own.
                 problems.push(Problem::LongContainerId {
@@ -380,6 +402,12 @@ impl Meaning {
                 .as_ref()
                 .is_some_and(|f| f.matches(path))
         })
+    }
+
+    /// The index of the rule of container `id`; `None` for [`UNASSIGNED`] and for an id no
+    /// rule has.
+    pub(crate) fn rule_named(&self, id: &str) -> Option<usize> {
+        self.rules.iter().position(|r| r.id == id)
     }
 
     /// The id of the first container that claims `path`; `None` for unclaimed code.

@@ -7,6 +7,11 @@
 //! - [`Query::level1`]: Levels 0 and 1. The actors, external systems, infrastructure and edges
 //!   of `system.json`, and one box per container with the files, types and callables it claims
 //!   through its `paths` globs, plus an Unassigned box for code no container claims.
+//! - [`Query::group`]: a container's screen ([`UNASSIGNED`] for the Unassigned box) and each
+//!   directory group under it (see Screens).
+//! - [`Query::members`]: what is declared directly under one definition: a type's nested types
+//!   and callables, or a method's local classes.
+//! - [`Query::more`]: the boxes any of those screens folded past its cap, a page at a time.
 //! - [`Query::flow`]: one flow's steps in order, each end looked up: generated code (with its
 //!   path and container), a `system.json` entry, or missing. A missing end that a ticket plans
 //!   to add is still missing, and names the ticket (decision log 29). The annotations of the
@@ -16,17 +21,73 @@
 //! - [`Query::search`]: the index's text search (decision log O9g), each hit with its
 //!   container; the hits' annotations come once, by node id, in [`SearchResults::annotations`].
 //!
-//! Not here yet: group screens, type members, paging through what folds into "N more", lines
-//! between boxes, change counts and inferred build units.
+//! Not here yet: lines between boxes, change counts, planned nodes on these screens, and groups
+//! under inferred build units.
+//!
+//! # Screens
+//!
+//! Every screen orders its boxes one way, which no shade can change: by connections (none until
+//! lines arrive), then size (types plus callables in the box), largest first, then label, id and
+//! path, so no two boxes tie (decision log 29). It shows the first [`MAX_BOXES`] and folds the
+//! rest into [`More`], with their totals; [`Query::more`] pages through them [`PAGE_BOXES`] at a
+//! time, in the same order, given the screen's [`Snapshots`]. When either list has been indexed
+//! again or the index replaced since, the answer is [`QueryError::Stale`]: ask for the screen
+//! again. A working tree's `system.json` is part of the snapshot too, but only as it was read:
+//! the edited file counts once the list's meaning is read again (it is kept until the list is
+//! indexed again, or until the cache lets it go). Other meaning files (annotations, flows) are
+//! not part of it. On Level 1 the Unassigned box never folds;
+//! past the cap it keeps its place and 29 containers show beside it.
+//!
+//! A container's screen is the directory tree of the files it claims, from the repository root,
+//! with every chain of directories that hold no files and one child folded into one box: its
+//! id is the deepest directory of the chain, its label the chain relative to the screen above
+//! (`main/java/com/acme/articles`). A directory that holds files is never folded past. The
+//! container's own screen is its root folded the same way, and each screen carries its
+//! breadcrumbs. A group screen shows its child groups, the top-level types of the files directly
+//! in it, and one file box per file with top-level callables (counted, not listed). A type held
+//! at several paths shows in each directory that holds it. A group's boxes are ordered from a
+//! narrow read of its direct files' definition rows, which repeats the structural checks a
+//! whole-file load makes (consecutive keys, each parent an earlier definition, known kinds) and
+//! checks each file's counts against its summary, which has a checksum of its own; the files
+//! whose boxes are shown are then loaded whole and checked (in both lists, for a box in both),
+//! and a box that disagrees with its checked file is damage. Definitions outside the shown boxes
+//! stay unchecked: a row changed among them (moved to another parent, a kind swapped for another
+//! row's, an id or label edited) can change the order, which boxes exist past the cap, and the
+//! folded totals ([`More`], [`Page::total`]), and nothing shown; a page's boxes are checked when
+//! the page is asked for. The order is worked out once per group and kept in the
+//! [`QueryCache`], so pages read no rows again.
+//!
+//! One screen's boxes may take at most [`MAX_SCREEN_BYTES`] while they are worked out, counted
+//! (not as the allocator counts them) before each is made: each box's id and label and a fixed
+//! cost per box; a file's path once, however many boxes it holds; a child group's own path; and
+//! each stored file's top-level types and their join keys, read once per call however many paths
+//! hold the file. A container's directory tree, which every one of its screens is built on, may
+//! take at most [`MAX_TREE_BYTES`]; it keeps each directory's name, not its path, so a deep chain
+//! costs its length. Past either, the answer is [`QueryError::ScreenTooLarge`]: a directory of
+//! very many paths, a file or definition with very many top-level children, or a container of
+//! very many files. A group's order is kept; a definition's screen is worked out again for each
+//! page.
+//!
+//! [`Query::members`] reads the definition at the first of the paths looked up for it, in path
+//! order; as for [`StepEnd::path`], for a node in more than 16 stored files which paths those
+//! are depends on the order the files were stored in.
+//!
+//! Each screen, Level 1 included, takes an optional base list (decision log O4). Both lists are
+//! read in one transaction, each with its own meaning; sizes and folding come from both
+//! together, a box's size is the larger of its two, its counts are the list asked about's (the
+//! base list's when only there), and [`Presence`] says which list holds it.
 //!
 //! # One snapshot per call
 //!
-//! Each call answers from one read transaction on one list, and its meaning comes from the
-//! commit that list was indexed from, so code and meaning always describe the same tree. A
-//! working-tree list's meaning is read from disk by the first call after the list is indexed,
-//! and kept with the [`QueryCache`] until it is indexed again. Every answer
-//! carries its [`Snapshot`]. If the list is replaced while a call runs, the call starts again,
-//! up to three times ([`QueryError::Changing`]). Index errors pass through unchanged: on
+//! Each call answers from one read transaction on its list (two with a base list), and its
+//! meaning comes from the commit that list was indexed from, so code and meaning always describe
+//! the same tree. A working-tree list's meaning is read from disk by the first call after the
+//! list is indexed, and kept with the [`QueryCache`] until it is indexed again; claims worked out
+//! from it keep the meaning they were worked out from, and are kept under its `system.json`
+//! digest, so a `system.json` edited on disk in the meantime is never read against them, nor
+//! against a directory tree worked out from them. Every answer carries its [`Snapshot`]. If a
+//! list is replaced while a call runs, the call starts again, up to three times
+//! ([`QueryError::Changing`], naming the list that moved). Index errors pass through unchanged: on
 //! [`IndexError::Rebuilt`], index the sources again, as the index docs say.
 //!
 //! # Containers and claims
@@ -41,8 +102,7 @@
 //!
 //! # Bounds
 //!
-//! At most [`MAX_BOXES`] container boxes; the smallest past that fold into one [`More`], in an
-//! order no shade can change: largest first (types plus callables), then label, then id. Lists
+//! At most [`MAX_BOXES`] boxes on a screen and [`PAGE_BOXES`] on a page, in the one order. Lists
 //! that come from committed files (steps, plan entries, `system.json` entries) stop at
 //! [`MAX_ITEMS`], problems at [`MAX_PROBLEMS`], the tickets named on one flow end at
 //! [`MAX_PLANNED_BY`], each with its total. An annotation is carried once per answer, however
@@ -50,7 +110,15 @@
 //! files and about [`MAX_MEANING_BYTES`] of them (their paths count too). A flow end or search
 //! hit looks at up to 16 paths that hold its node, in path order, taken from the first 16
 //! stored files that hold it, so a node held at more paths than that may have containers its
-//! `also_in` leaves out.
+//! `also_in` leaves out. A container whose id is [`UNASSIGNED`] or repeats an earlier one's
+//! claims nothing and has no box, so screens are addressed by container id without doubt.
+//! Errors that echo a container, directory or id a caller sent cut it to 100 characters.
+//!
+//! Core puts no bound of its own on an id's or a path's length: language packs bound ids (the
+//! Java pack at 16 KiB), and a path is bounded only by the listing ceiling until paths get a
+//! limit of their own. One screen or page holds at most its boxes' ids, labels and paths, and
+//! the annotations of its node boxes (within the meaning budget below); breadcrumbs carry each
+//! step's relative label and the screen's id once.
 //!
 //! Text in an answer (ids, labels, annotations, problem messages) comes from the repository as
 //! written; a presenter escapes it.
@@ -59,6 +127,8 @@
 
 mod claims;
 mod meaning;
+mod screens;
+mod tree;
 mod views;
 
 use std::collections::{BTreeMap, HashSet};
@@ -66,7 +136,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use schemars::JsonSchema;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::git_reader::{ReaderHandle, Source};
 use crate::index::{Index, IndexError, list_name};
@@ -74,6 +144,8 @@ use crate::schema::{Annotation, FlowType, Infra, SystemEdge, SystemEntry};
 
 use claims::Claims;
 use meaning::Meaning;
+pub use tree::MAX_TREE_BYTES;
+use tree::Tree;
 
 /// The id of the box for code no container claims.
 pub const UNASSIGNED: &str = "unassigned";
@@ -83,6 +155,12 @@ pub const MAX_BOXES: usize = 30;
 
 /// The most items returned from a list that comes from committed files.
 pub const MAX_ITEMS: usize = 500;
+
+/// The most boxes on one page of [`Query::more`] (decision log O6).
+pub const PAGE_BOXES: usize = 100;
+
+/// The most bytes one screen's boxes may take while they are worked out (see Screens).
+pub const MAX_SCREEN_BYTES: usize = 64 << 20;
 
 /// The most problems returned.
 pub const MAX_PROBLEMS: usize = 100;
@@ -109,8 +187,11 @@ pub const MAX_MEANING_BYTES: usize = 16 << 20;
 /// How many times a call starts again when its list is replaced under it.
 const ATTEMPTS: usize = 3;
 
-/// Which index generation and list an answer comes from.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+/// Which index generation and list an answer comes from, and which `system.json` its
+/// containers were read from. Sent back to [`Query::more`], which answers
+/// [`QueryError::Stale`] when it no longer describes the list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[non_exhaustive]
 pub struct Snapshot {
     /// The index generation. A version means something only within one generation.
@@ -121,10 +202,40 @@ pub struct Snapshot {
     pub version: i64,
     /// The commit the list was indexed from; `None` for the working tree.
     pub commit: Option<String>,
+    /// A digest of the `system.json` the containers were read from (xxh3-64 of what was used,
+    /// in hex): a working tree's file can change while its list stays the same.
+    pub system_digest: String,
+}
+
+/// The snapshots a screen answers from: the list compared, and the base list when one was
+/// given (decision log O4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[non_exhaustive]
+pub struct Snapshots {
+    /// The list asked about.
+    pub compare: Snapshot,
+    /// The base list, if one was given.
+    pub base: Option<Snapshot>,
+}
+
+/// Which of the two lists a box is in, on a screen asked for with a base list. Without one,
+/// every box is `compare`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum Presence {
+    /// In both lists.
+    Both,
+    /// Only in the list asked about.
+    Compare,
+    /// Only in the base list.
+    Base,
 }
 
 /// A list cut at a bound: the first items, and how many there were.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
 #[non_exhaustive]
 pub struct Capped<T> {
     /// The first items, at most the bound.
@@ -170,7 +281,11 @@ impl<T> Capped<T> {
 
 /// Something in the meaning layer that could not be used as written. The query still answers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
 #[non_exhaustive]
 pub enum Problem {
     /// A meaning file that could not be read or parsed, or a ticket record whose id is not its
@@ -197,6 +312,18 @@ pub enum Problem {
         container: String,
         /// The longest id that claims code, in bytes.
         limit: u64,
+    },
+    /// A container whose id is [`UNASSIGNED`], the id of the box for code no container claims.
+    /// It claims nothing and has no box, and its patterns are not read.
+    ReservedContainerId {
+        /// The id.
+        container: String,
+    },
+    /// A container whose id an earlier container in `system.json` already has. It claims
+    /// nothing and has no box, and its patterns are not read; the first keeps its claims.
+    DuplicateContainer {
+        /// The first 100 characters of the id.
+        container: String,
     },
     /// More patterns than [`MAX_PATTERNS`]; the rest were left out.
     TooManyPatterns {
@@ -249,6 +376,7 @@ pub enum Problem {
 
 /// One container on Level 1, or the Unassigned box.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
 #[non_exhaustive]
 pub struct ContainerBox {
     /// The container's id, or [`UNASSIGNED`].
@@ -265,15 +393,19 @@ pub struct ContainerBox {
     pub types: u64,
     /// Callables in those files.
     pub callables: u64,
+    /// Which list it is in.
+    pub presence: Presence,
 }
 
 /// The boxes folded past the cap, with their totals.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
 #[non_exhaustive]
 pub struct More {
     /// How many boxes folded.
     pub boxes: u64,
-    /// Their files.
+    /// Their files (on a group or type screen: the files of folded groups, and one for each
+    /// folded file box).
     pub files: u64,
     /// Their types.
     pub types: u64,
@@ -283,10 +415,11 @@ pub struct More {
 
 /// Levels 0 and 1.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
 #[non_exhaustive]
 pub struct Level1 {
     /// Where the answer comes from.
-    pub snapshot: Snapshot,
+    pub snapshots: Snapshots,
     /// Level 0: people and roles.
     pub actors: Capped<SystemEntry>,
     /// Level 0: third-party systems.
@@ -295,7 +428,8 @@ pub struct Level1 {
     pub infra: Capped<Infra>,
     /// The relations `system.json` declares.
     pub edges: Capped<SystemEdge>,
-    /// The container boxes, largest first, at most [`MAX_BOXES`].
+    /// The container boxes in the one order (see the module docs), at most [`MAX_BOXES`]; the
+    /// Unassigned box is always among them when it holds files.
     pub containers: Vec<ContainerBox>,
     /// What folded past the cap.
     pub more: Option<More>,
@@ -303,30 +437,42 @@ pub struct Level1 {
     pub problems: Capped<Problem>,
 }
 
-/// What a flow end or a planned node is.
+/// What a flow step's end is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
-pub enum NodeStatus {
+pub enum EndStatus {
     /// Generated code in the list.
     Exists,
     /// An actor, external system, container or piece of infrastructure in `system.json`.
     System,
-    /// Not in the list, and a ticket plans to add it (ticket queries only; a flow step to it
-    /// is missing).
+    /// Not there. A step to a node a ticket plans to add is still missing, and names the
+    /// ticket in [`StepEnd::planned_by`] (decision log 29).
+    Missing,
+}
+
+/// Where an entry of a ticket's plan (a node or a flow) stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum PlanStatus {
+    /// It is there.
+    Exists,
+    /// In the plan's `add` list and not there yet.
     Planned,
-    /// Not there.
+    /// In the `modify` or `remove` list and not there.
     Missing,
 }
 
 /// One end of a flow step.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
 #[non_exhaustive]
 pub struct StepEnd {
     /// The node id.
     pub id: String,
     /// What it is.
-    pub status: NodeStatus,
+    pub status: EndStatus,
     /// For generated code, the first in path order of the paths looked up for it (see the
     /// module's Bounds): for a node in more than 16 stored files, which paths those are depends
     /// on the order the files were stored in.
@@ -341,6 +487,7 @@ pub struct StepEnd {
 
 /// One step of a flow.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
 #[non_exhaustive]
 pub struct FlowStep {
     /// Where it starts.
@@ -353,6 +500,7 @@ pub struct FlowStep {
 
 /// One flow.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
 #[non_exhaustive]
 pub struct FlowSlice {
     /// Where the answer comes from.
@@ -388,6 +536,7 @@ pub enum Change {
 
 /// One node of a ticket's plan.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
 #[non_exhaustive]
 pub struct PlannedNode {
     /// The node id.
@@ -395,7 +544,7 @@ pub struct PlannedNode {
     /// Which list it is in.
     pub change: Change,
     /// Exists, Planned (to add and not there) or Missing.
-    pub status: NodeStatus,
+    pub status: PlanStatus,
     /// The first in path order of the paths looked up for it; as for [`StepEnd::path`], for a
     /// node in more than 16 stored files it depends on the order the files were stored in.
     pub path: Option<String>,
@@ -405,18 +554,20 @@ pub struct PlannedNode {
 
 /// One flow of a ticket's plan.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
 #[non_exhaustive]
 pub struct PlannedFlow {
     /// The flow id.
     pub id: String,
     /// Which list it is in.
     pub change: Change,
-    /// Whether a flow with this id exists.
-    pub exists: bool,
+    /// Exists, Planned (to add and not there) or Missing, by the node rule.
+    pub status: PlanStatus,
 }
 
 /// One ticket's nodes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
 #[non_exhaustive]
 pub struct TicketNodes {
     /// Where the answer comes from.
@@ -437,7 +588,7 @@ pub struct TicketNodes {
 }
 
 /// A type or something that can be called.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum NodeKind {
@@ -449,6 +600,7 @@ pub enum NodeKind {
 
 /// One search hit.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
 #[non_exhaustive]
 pub struct Hit {
     /// The node id.
@@ -467,6 +619,7 @@ pub struct Hit {
 
 /// What a search found: at most 50 hits, sorted by id (decision log O9g).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
 #[non_exhaustive]
 pub struct SearchResults {
     /// Where the answer comes from.
@@ -477,6 +630,189 @@ pub struct SearchResults {
     pub annotations: BTreeMap<String, Annotation>,
     /// What could not be used as written.
     pub problems: Capped<Problem>,
+}
+
+/// One step of a group screen's breadcrumbs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct Crumb {
+    /// The first crumb: the container's label. Each one after it: the screen's directory
+    /// relative to the one before (the first of these from the repository root), so the group
+    /// id of crumb `n` is the non-empty labels of crumbs 1 to `n` joined with `/`.
+    pub label: String,
+}
+
+/// One box on a screen past Level 1, or a container box on a page of Level 1.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(
+    tag = "box",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+#[non_exhaustive]
+pub enum ScreenBox {
+    /// A container, on a page of Level 1.
+    Container(ContainerBox),
+    /// A directory group, with every single-child chain below it folded into it.
+    Group {
+        /// Its directory, repository-relative: the deepest of the folded chain. Ask for its
+        /// screen with [`Query::group`].
+        id: String,
+        /// The folded chain, relative to the screen it is on, such as `com/acme/articles`.
+        label: String,
+        /// Files under it.
+        files: u64,
+        /// Types in them.
+        types: u64,
+        /// Callables in them.
+        callables: u64,
+        /// What it is ordered by: types plus callables under it, the larger of the two lists'.
+        size: u64,
+        /// Which list it is in.
+        presence: Presence,
+    },
+    /// A type, or on a type's screen any definition under it. Ask for what is under it with
+    /// [`Query::members`].
+    Node {
+        /// The node id.
+        id: String,
+        /// Its label.
+        label: String,
+        /// Type or callable.
+        kind: NodeKind,
+        /// What the language pack calls it, such as `class` or `method`.
+        pack_kind: String,
+        /// The path it is shown at.
+        path: String,
+        /// What it is ordered by: itself and every definition under it, the larger of the two
+        /// lists'.
+        size: u64,
+        /// Other containers ([`UNASSIGNED`] for unclaimed code) where the same node is also
+        /// held, from up to 16 of its paths (see the module's Bounds).
+        also_in: Vec<String>,
+        /// Which list it is in.
+        presence: Presence,
+    },
+    /// The functions declared at the top of one file, counted and not listed (KB "Grouping").
+    File {
+        /// The file, repository-relative.
+        id: String,
+        /// Its name.
+        label: String,
+        /// How many callables it declares outside any type.
+        callables: u64,
+        /// What it is ordered by: those callables and every definition under them, the larger
+        /// of the two lists'.
+        size: u64,
+        /// Which list it is in.
+        presence: Presence,
+    },
+}
+
+/// One container's screen, or one directory group's.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct GroupScreen {
+    /// Where the answer comes from.
+    pub snapshots: Snapshots,
+    /// The container's id, or [`UNASSIGNED`].
+    pub container: String,
+    /// The group's directory, repository-relative (`""` for the repository root, and for a
+    /// container that claims no files).
+    pub id: String,
+    /// The breadcrumbs: the container, then each screen from its top down to this one.
+    pub crumbs: Vec<Crumb>,
+    /// Child groups, types of the files directly in the directory, and one file box per file
+    /// with top-level callables, in the one order; at most [`MAX_BOXES`].
+    pub boxes: Vec<ScreenBox>,
+    /// What folded past the cap; page through it with [`Query::more`].
+    pub more: Option<More>,
+    /// The annotations of the node boxes shown, by node id.
+    pub annotations: BTreeMap<String, Annotation>,
+    /// What could not be used as written.
+    pub problems: Capped<Problem>,
+}
+
+/// One definition's screen: what is declared directly under it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct MembersScreen {
+    /// Where the answer comes from.
+    pub snapshots: Snapshots,
+    /// The node id.
+    pub id: String,
+    /// Its label.
+    pub label: String,
+    /// Type or callable.
+    pub kind: NodeKind,
+    /// What the language pack calls it.
+    pub pack_kind: String,
+    /// The first in path order of the paths looked up for it (as for [`StepEnd::path`]); its
+    /// members are read from the file there.
+    pub path: String,
+    /// The container of that path; `None` when no container claims it.
+    pub container: Option<String>,
+    /// Other containers ([`UNASSIGNED`] for unclaimed code) where the same node is also held.
+    pub also_in: Vec<String>,
+    /// Which list it is in.
+    pub presence: Presence,
+    /// Its nested types, local classes and callables, in the one order; at most
+    /// [`MAX_BOXES`].
+    pub boxes: Vec<ScreenBox>,
+    /// What folded past the cap; page through it with [`Query::more`].
+    pub more: Option<More>,
+    /// The annotations of the definition and of the boxes shown, by node id.
+    pub annotations: BTreeMap<String, Annotation>,
+    /// What could not be used as written.
+    pub problems: Capped<Problem>,
+}
+
+/// Which screen [`Query::more`] pages through.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(
+    tag = "screen",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+#[non_exhaustive]
+pub enum ScreenRef {
+    /// Level 1's containers.
+    Level1,
+    /// A container's screen (`dir` absent) or a directory group's.
+    Group {
+        /// The container's id, or [`UNASSIGNED`].
+        container: String,
+        /// The group's id.
+        dir: Option<String>,
+    },
+    /// A definition's screen.
+    Members {
+        /// The node id.
+        id: String,
+    },
+}
+
+/// Boxes that folded past a screen's cap, [`PAGE_BOXES`] at a time, in the screen's order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct Page {
+    /// Where the answer comes from: the snapshots it was asked at.
+    pub snapshots: Snapshots,
+    /// The screen.
+    pub screen: ScreenRef,
+    /// The position of the first box among the folded ones, from 0.
+    pub offset: u64,
+    /// How many boxes folded in all.
+    pub total: u64,
+    /// The boxes, at most [`PAGE_BOXES`].
+    pub boxes: Vec<ScreenBox>,
+    /// The annotations of the node boxes on the page, by node id.
+    pub annotations: BTreeMap<String, Annotation>,
 }
 
 /// Why a query gave no answer.
@@ -490,17 +826,44 @@ pub enum QueryError {
     },
     /// No flow has this id.
     NoSuchFlow {
-        /// The id asked for.
+        /// The id asked for, cut to 100 characters.
         id: String,
     },
     /// No ticket record has this key.
     NoSuchTicket {
-        /// The key asked for.
+        /// The key asked for, cut to 100 characters.
         key: String,
     },
-    /// The list was replaced every time the call started; try again once indexing settles.
+    /// The container is not in `system.json` (nor is it [`UNASSIGNED`]), or the directory
+    /// holds none of its files.
+    NoSuchGroup {
+        /// The container asked for, cut to 100 characters.
+        container: String,
+        /// The directory asked for, cut to 100 characters.
+        dir: Option<String>,
+    },
+    /// No definition in the list has this id.
+    NoSuchNode {
+        /// The id asked for, cut to 100 characters.
+        id: String,
+    },
+    /// One screen's boxes would take more than [`MAX_SCREEN_BYTES`] to work out, or its
+    /// container's directory tree more than [`MAX_TREE_BYTES`]. A definition's screen is worked
+    /// out again for each page, so each page of one past the budget is refused the same way.
+    ScreenTooLarge {
+        /// The budget that was passed, in bytes.
+        limit: u64,
+    },
+    /// A snapshot sent to [`Query::more`] no longer describes its list: the list was indexed
+    /// again, the index was replaced, or the `system.json` read for it changed. Ask for the
+    /// screen again.
+    Stale {
+        /// The list that moved.
+        list: String,
+    },
+    /// A list was replaced every time the call started; try again once indexing settles.
     Changing {
-        /// The list's name.
+        /// The list that moved on the last attempt.
         list: String,
     },
     /// The index failed; see [`IndexError`] for what to do.
@@ -515,6 +878,25 @@ impl fmt::Display for QueryError {
             QueryError::NotIndexed { list } => write!(f, "{list} has not been indexed"),
             QueryError::NoSuchFlow { id } => write!(f, "no flow has the id {id:?}"),
             QueryError::NoSuchTicket { key } => write!(f, "no ticket record has the key {key:?}"),
+            QueryError::NoSuchGroup {
+                container,
+                dir: None,
+            } => write!(f, "no container has the id {container:?}"),
+            QueryError::NoSuchGroup {
+                container,
+                dir: Some(dir),
+            } => write!(f, "container {container:?} has no files in {dir:?}"),
+            QueryError::NoSuchNode { id } => write!(f, "no definition has the id {id:?}"),
+            QueryError::ScreenTooLarge { limit } => write!(
+                f,
+                "the screen would take more than {limit} bytes to work out"
+            ),
+            QueryError::Stale { list } => {
+                write!(
+                    f,
+                    "{list} changed since the screen was answered; ask for it again"
+                )
+            }
             QueryError::Changing { list } => write!(
                 f,
                 "{list} was replaced {ATTEMPTS} times during the query; try again"
@@ -566,27 +948,83 @@ struct ClaimsKey {
     list: String,
     version: i64,
     meaning: MeaningKey,
+    /// A working tree's meaning can be read again under the same key after `system.json`
+    /// changed on disk; claims, and trees built from them, follow the file they were worked out
+    /// from.
+    system_digest: String,
+}
+
+/// What a container's directory tree is cached under: the container and the claims of each
+/// list it was built from.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct TreeKey {
+    container: String,
+    compare: ClaimsKey,
+    base: Option<ClaimsKey>,
 }
 
 /// The most meaning snapshots and claims kept.
 const CACHED: usize = 4;
 
+/// The most directory trees kept.
+const CACHED_TREES: usize = 16;
+
 /// The most meaning text kept across cached snapshots, in bytes; the newest is kept whatever
 /// its size.
 const CACHED_MEANING_BYTES: usize = 16 << 20;
 
-/// Meaning and claims kept between calls, for one repository. Keep one for as long as the
-/// index is open; it holds at most four snapshots of each.
+/// The most bytes kept across cached claims and directory trees (their paths, the meaning each
+/// claims entry holds, and each group's ordered boxes once worked out), past what the call that
+/// is running uses: that is kept whatever its size.
+const CACHED_SCREEN_BYTES: usize = 64 << 20;
+
+/// [`CACHED_SCREEN_BYTES`], or less in tests.
+fn cached_screen_bytes() -> usize {
+    #[cfg(test)]
+    if let Some(bytes) = tests::CACHE_BYTES.with(std::cell::Cell::get) {
+        return bytes;
+    }
+    CACHED_SCREEN_BYTES
+}
+
+/// Meaning, claims and directory trees kept between calls, for one repository. Keep one for
+/// as long as the index is open; it holds at most four snapshots of meaning and of claims,
+/// sixteen trees, and about 64 MiB of claims and trees together, plus everything the last call
+/// used, whatever its size.
 #[derive(Debug, Default)]
 pub struct QueryCache {
     meaning: Vec<(MeaningKey, Arc<Meaning>)>,
-    claims: Vec<(ClaimsKey, Arc<Claims>)>,
+    claims: Vec<(ClaimsKey, Arc<Claims>, u64)>,
+    trees: Vec<(TreeKey, Arc<Tree>, u64)>,
+    /// Counts uses, so the least recently used claims or tree goes first.
+    tick: u64,
+    /// The first tick of the call that is running: nothing it used is dropped before it ends.
+    /// `0` between calls.
+    call_start: u64,
 }
 
 impl QueryCache {
     /// An empty cache.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Roughly how many bytes the cached claims and directory trees hold.
+    pub fn bytes(&self) -> usize {
+        self.claims.iter().map(|e| e.1.bytes).sum::<usize>()
+            + self.trees.iter().map(|e| e.1.bytes()).sum::<usize>()
+    }
+
+    /// Starts a call: what it uses is kept until [`QueryCache::end_call`].
+    fn start_call(&mut self) {
+        self.call_start = self.tick + 1;
+    }
+
+    /// Ends a call, and trims what is past the caps, keeping everything the call used (the
+    /// next page of its screen finds it all), whatever its size.
+    fn end_call(&mut self) {
+        self.trim();
+        self.call_start = 0;
     }
 
     fn meaning(&mut self, key: &MeaningKey) -> Option<Arc<Meaning>> {
@@ -608,19 +1046,86 @@ impl QueryCache {
         }
     }
 
+    fn next_tick(&mut self) -> u64 {
+        self.tick += 1;
+        self.tick
+    }
+
     fn claims(&mut self, key: &ClaimsKey) -> Option<Arc<Claims>> {
-        let at = self.claims.iter().position(|(k, _)| k == key)?;
-        let entry = self.claims.remove(at);
-        let found = Arc::clone(&entry.1);
-        self.claims.push(entry);
-        Some(found)
+        let tick = self.next_tick();
+        let entry = self.claims.iter_mut().find(|(k, _, _)| k == key)?;
+        entry.2 = tick;
+        Some(Arc::clone(&entry.1))
     }
 
     fn keep_claims(&mut self, key: ClaimsKey, claims: Arc<Claims>) {
-        self.claims.retain(|(k, _)| *k != key);
-        self.claims.push((key, claims));
+        let tick = self.next_tick();
+        self.claims.retain(|(k, _, _)| *k != key);
+        self.claims.push((key, claims, tick));
+        self.trim();
+    }
+
+    fn tree(&mut self, key: &TreeKey) -> Option<Arc<Tree>> {
+        let tick = self.next_tick();
+        let entry = self.trees.iter_mut().find(|(k, _, _)| k == key)?;
+        entry.2 = tick;
+        Some(Arc::clone(&entry.1))
+    }
+
+    fn keep_tree(&mut self, key: TreeKey, tree: Arc<Tree>) {
+        let tick = self.next_tick();
+        self.trees.retain(|(k, _, _)| *k != key);
+        self.trees.push((key, tree, tick));
+        self.trim();
+    }
+
+    /// Drops the least recently used claims and trees past their counts, then past
+    /// [`CACHED_SCREEN_BYTES`] (a tree grows as its groups are ordered, so this runs at the end
+    /// of every screen too). Never the most recently used, nor what the running call used.
+    fn trim(&mut self) {
+        let keep_from = if self.call_start == 0 {
+            u64::MAX
+        } else {
+            self.call_start
+        };
+        fn oldest<K, V>(v: &[(K, V, u64)], keep_from: u64) -> Option<(usize, u64)> {
+            v.iter()
+                .enumerate()
+                .filter(|(_, e)| e.2 < keep_from)
+                .min_by_key(|(_, e)| e.2)
+                .map(|(i, e)| (i, e.2))
+        }
         while self.claims.len() > CACHED {
-            self.claims.remove(0);
+            let Some((i, _)) = oldest(&self.claims, keep_from) else {
+                break;
+            };
+            self.claims.remove(i);
+        }
+        while self.trees.len() > CACHED_TREES {
+            let Some((i, _)) = oldest(&self.trees, keep_from) else {
+                break;
+            };
+            self.trees.remove(i);
+        }
+        loop {
+            if self.bytes() <= cached_screen_bytes() || self.claims.len() + self.trees.len() <= 1 {
+                break;
+            }
+            match (
+                oldest(&self.claims, keep_from),
+                oldest(&self.trees, keep_from),
+            ) {
+                (Some((i, a)), Some((_, b))) if a < b => {
+                    self.claims.remove(i);
+                }
+                (_, Some((j, _))) => {
+                    self.trees.remove(j);
+                }
+                (Some((i, _)), None) => {
+                    self.claims.remove(i);
+                }
+                (None, None) => break,
+            }
         }
     }
 }
@@ -650,13 +1155,35 @@ struct Prepared {
 
 impl Prepared {
     fn snapshot(&self) -> Snapshot {
+        self.snapshot_with(&self.meaning)
+    }
+
+    /// The snapshot of an answer whose containers come from `meaning`.
+    fn snapshot_with(&self, meaning: &Meaning) -> Snapshot {
         Snapshot {
             generation: self.generation,
             list: self.list.clone(),
             version: self.state.version,
             commit: self.state.commit.clone(),
+            system_digest: meaning.system_digest.clone(),
         }
     }
+
+    fn claims_key(&self) -> ClaimsKey {
+        ClaimsKey {
+            generation: self.generation,
+            list: self.list.clone(),
+            version: self.state.version,
+            meaning: self.meaning_key.clone(),
+            system_digest: self.meaning.system_digest.clone(),
+        }
+    }
+}
+
+/// A screen's lists: the one asked about, and the base list when one was given.
+struct Pair {
+    compare: Prepared,
+    base: Option<Prepared>,
 }
 
 impl<'a> Query<'a> {
@@ -669,9 +1196,53 @@ impl<'a> Query<'a> {
         }
     }
 
-    /// Levels 0 and 1 for `source` (see the [module docs](self)).
-    pub fn level1(&mut self, source: &Source) -> Result<Level1, QueryError> {
-        self.answer(source, |q, p| views::level1(q, p))
+    /// Levels 0 and 1 for `source` (see the [module docs](self)), with box sizes and folding
+    /// from `source` and `base` together when a base list is given.
+    pub fn level1(&mut self, source: &Source, base: Option<&Source>) -> Result<Level1, QueryError> {
+        self.answer_pair(source, base, |q, pair| screens::level1(q, pair))
+    }
+
+    /// The screen of container `container` ([`UNASSIGNED`] for code no container claims):
+    /// its top when `dir` is `None`, else the directory group `dir` (a group id from a
+    /// [`ScreenBox::Group`]). See the module docs.
+    pub fn group(
+        &mut self,
+        source: &Source,
+        container: &str,
+        dir: Option<&str>,
+        base: Option<&Source>,
+    ) -> Result<GroupScreen, QueryError> {
+        self.answer_pair(source, base, |q, pair| {
+            screens::group(q, pair, container, dir)
+        })
+    }
+
+    /// The screen of the definition with id `id`: what is declared directly under it, read
+    /// from the file at its first path.
+    pub fn members(
+        &mut self,
+        source: &Source,
+        id: &str,
+        base: Option<&Source>,
+    ) -> Result<MembersScreen, QueryError> {
+        self.answer_pair(source, base, |q, pair| screens::members(q, pair, id))
+    }
+
+    /// The boxes of `screen` that folded past its cap, from position `offset` among them, at
+    /// most [`PAGE_BOXES`]. `at` is the screen's [`Snapshots`]; when either list no longer
+    /// matches it, the answer is [`QueryError::Stale`]. `source` and `base` are the ones the
+    /// screen was asked with.
+    pub fn more(
+        &mut self,
+        source: &Source,
+        base: Option<&Source>,
+        at: &Snapshots,
+        screen: &ScreenRef,
+        offset: u64,
+    ) -> Result<Page, QueryError> {
+        self.answer_pair(source, base, |q, pair| {
+            screens::more(q, pair, at, screen, offset)
+        })
     }
 
     /// The flow with id `id` at `source`.
@@ -707,6 +1278,65 @@ impl<'a> Query<'a> {
             }
         }
         Err(QueryError::Changing { list })
+    }
+
+    /// As [`Query::answer`], for a list and an optional base list, both prepared on every
+    /// attempt and read in one transaction by `view`.
+    fn answer_pair<T>(
+        &mut self,
+        source: &Source,
+        base: Option<&Source>,
+        view: impl Fn(&mut Self, &Pair) -> Result<Option<T>, QueryError>,
+    ) -> Result<T, QueryError> {
+        let list = list_name(self.handle, source)?;
+        let base_list = base.map(|b| list_name(self.handle, b)).transpose()?;
+        let mut moved = list.clone();
+        for _ in 0..ATTEMPTS {
+            let compare = self.prepare(&list)?;
+            let base = match &base_list {
+                Some(name) => Some(self.prepare(name)?),
+                None => None,
+            };
+            if let Some(b) = &base
+                && b.generation != compare.generation
+            {
+                // The index was replaced between the two.
+                moved = list.clone();
+                continue;
+            }
+            let pair = Pair { compare, base };
+            self.cache.start_call();
+            let out = view(self, &pair);
+            self.cache.end_call();
+            if let Some(out) = out?
+                && self.index.generation() == pair.compare.generation
+            {
+                return Ok(out);
+            }
+            moved = self.moved(&pair)?;
+        }
+        Err(QueryError::Changing { list: moved })
+    }
+
+    /// Which of `pair`'s lists is no longer in the state it was prepared for: the base list
+    /// when only it moved, else the list asked about.
+    fn moved(&mut self, pair: &Pair) -> Result<String, QueryError> {
+        let Some(base) = &pair.base else {
+            return Ok(pair.compare.list.clone());
+        };
+        let now = self.index.read(|conn, _| {
+            Ok((
+                crate::index::lists::state(conn, &pair.compare.list)?,
+                crate::index::lists::state(conn, &base.list)?,
+            ))
+        })?;
+        let compare_same = now.0.as_ref() == Some(&pair.compare.state)
+            && self.index.generation() == pair.compare.generation;
+        Ok(if compare_same && now.1.as_ref() != Some(&base.state) {
+            base.list.clone()
+        } else {
+            pair.compare.list.clone()
+        })
     }
 
     fn prepare(&mut self, list: &str) -> Result<Prepared, QueryError> {
@@ -751,19 +1381,11 @@ impl<'a> Query<'a> {
             meaning,
         })
     }
+}
 
-    /// The claims for `p`, from the cache or worked out from the list's summary in the
-    /// transaction `conn` belongs to.
-    fn cached_claims(&mut self, p: &Prepared) -> (ClaimsKey, Option<Arc<Claims>>) {
-        let key = ClaimsKey {
-            generation: p.generation,
-            list: p.list.clone(),
-            version: p.state.version,
-            meaning: p.meaning_key.clone(),
-        };
-        let found = self.cache.claims(&key);
-        (key, found)
-    }
+/// The first 100 characters of `text`, for an error that echoes what a caller sent.
+fn cut(text: &str) -> String {
+    text.chars().take(100).collect()
 }
 
 /// The container ids (or [`UNASSIGNED`]) of `paths` other than the first's, each once, in

@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use super::*;
 use crate::extract::PackRegistry;
+use crate::git_reader::ReaderHandle;
 use crate::git_reader::{GitReader, PathFilter};
 
 fn assert_send<T: Send>() {}
@@ -90,23 +91,42 @@ fn a_view_over_a_replaced_list_starts_again() {
     reindex(&mut q, &source);
     let list = list_name(q.handle, &source).unwrap();
 
-    let p = q.prepare(&list).unwrap();
+    let pair = Pair {
+        compare: q.prepare(&list).unwrap(),
+        base: None,
+    };
+    let p = &pair.compare;
     // Unchanged, every view answers.
-    assert!(views::level1(&mut q, &p).unwrap().is_some());
-    assert!(views::flow(&mut q, &p, "f").unwrap().is_some());
-    assert!(views::ticket(&mut q, &p, "T-1").unwrap().is_some());
-    assert!(views::search(&mut q, &p, "x").unwrap().is_some());
+    assert!(screens::level1(&mut q, &pair).unwrap().is_some());
+    assert!(
+        screens::group(&mut q, &pair, UNASSIGNED, None)
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        screens::members(&mut q, &pair, "x").is_err(),
+        "no such node"
+    );
+    assert!(views::flow(&mut q, p, "f").unwrap().is_some());
+    assert!(views::ticket(&mut q, p, "T-1").unwrap().is_some());
+    assert!(views::search(&mut q, p, "x").unwrap().is_some());
 
     change(&dir, 1);
     reindex(&mut q, &source);
-    assert!(views::level1(&mut q, &p).unwrap().is_none());
-    assert!(views::flow(&mut q, &p, "f").unwrap().is_none());
-    assert!(views::ticket(&mut q, &p, "T-1").unwrap().is_none());
-    assert!(views::search(&mut q, &p, "x").unwrap().is_none());
+    assert!(screens::level1(&mut q, &pair).unwrap().is_none());
+    assert!(
+        screens::group(&mut q, &pair, UNASSIGNED, None)
+            .unwrap()
+            .is_none()
+    );
+    assert!(screens::members(&mut q, &pair, "x").unwrap().is_none());
+    assert!(views::flow(&mut q, p, "f").unwrap().is_none());
+    assert!(views::ticket(&mut q, p, "T-1").unwrap().is_none());
+    assert!(views::search(&mut q, p, "x").unwrap().is_none());
 
     // Prepared again, the call answers from the new list.
-    let again = q.level1(&source).unwrap();
-    assert!(again.snapshot.version > p.state.version);
+    let again = q.level1(&source, None).unwrap();
+    assert!(again.snapshots.compare.version > pair.compare.state.version);
 }
 
 /// A list replaced during every attempt gives `Changing`; one replaced once is answered.
@@ -125,7 +145,7 @@ fn a_list_replaced_every_time_is_changing() {
         runs.set(runs.get() + 1);
         // A working-tree list gets a new version on every run.
         reindex(q, &Source::Worktree);
-        views::level1(q, p)
+        views::flow(q, p, "f")
     });
     assert!(
         matches!(&got, Err(QueryError::Changing { list }) if list.starts_with("worktree:")),
@@ -139,7 +159,7 @@ fn a_list_replaced_every_time_is_changing() {
         if runs.get() == 1 {
             reindex(q, &Source::Worktree);
         }
-        views::level1(q, p)
+        views::flow(q, p, "f")
     });
     assert!(got.is_ok(), "{got:?}");
     assert_eq!(runs.get(), 2);
@@ -191,6 +211,7 @@ fn claims_key(version: i64) -> ClaimsKey {
         list: "refs/heads/main".to_owned(),
         version,
         meaning: commit(0),
+        system_digest: String::new(),
     }
 }
 
@@ -201,6 +222,9 @@ fn the_claims_cache_keeps_four() {
         containers: Vec::new(),
         unassigned: claims::Tally::default(),
         twice: Capped::new(),
+        files: Vec::new(),
+        meaning: meaning(0),
+        bytes: 0,
     });
     for v in 0..5 {
         cache.keep_claims(claims_key(v), Arc::clone(&claims));
@@ -252,4 +276,1155 @@ fn meaning_holds_each_path_and_ticket_id_once() {
     assert!(Arc::ptr_eq(&a[1], &m.planned["b"][0]), "one copy of the id");
     assert!(!m.planned.contains_key("c"), "{:?}", m.planned);
     assert_eq!(m.tickets["T-2"].title, "t");
+}
+
+/// A pack for `.mini` files: each line is `type <id> [<parent>]` or `fn <id> [<parent>]`.
+struct Mini;
+
+impl crate::extract::LanguagePack for Mini {
+    fn name(&self) -> &'static str {
+        "mini"
+    }
+
+    fn version(&self) -> u32 {
+        1
+    }
+
+    fn extensions(&self) -> &'static [&'static str] {
+        &["mini"]
+    }
+
+    fn extract(
+        &self,
+        bytes: &[u8],
+    ) -> Result<crate::extract::FileExtraction, crate::extract::PackError> {
+        use crate::extract::{Definition, DefinitionKind, FileExtraction, Visibility};
+        let mut out = FileExtraction::new();
+        for line in String::from_utf8_lossy(bytes).lines() {
+            let words: Vec<&str> = line.split_whitespace().collect();
+            let kind = match words.first() {
+                Some(&"type") => DefinitionKind::Type,
+                Some(&"fn") => DefinitionKind::Callable,
+                _ => continue,
+            };
+            let mut d =
+                Definition::new(words[1], kind, "k", words[1], 0..1, "", Visibility::Public);
+            if let Some(parent) = words.get(2) {
+                d = d.with_parent(*parent);
+            }
+            out.definitions.push(d);
+        }
+        Ok(out)
+    }
+}
+
+fn mini() -> PackRegistry {
+    let mut registry = PackRegistry::new();
+    registry.register(Box::new(Mini)).unwrap();
+    registry
+}
+
+/// A repository with `files` (path, text) and `system`, committed on `main`; and an index
+/// folder.
+fn mini_repo(name: &str, files: &[(String, String)], system: &str) -> (PathBuf, PathBuf) {
+    let root = std::env::temp_dir()
+        .join(format!("arch-core-query-{}", std::process::id()))
+        .join(name);
+    let _ = std::fs::remove_dir_all(&root);
+    let dir = root.join("repo");
+    std::fs::create_dir_all(dir.join(".arch")).unwrap();
+    std::fs::write(dir.join(".arch/system.json"), system).unwrap();
+    for (path, text) in files {
+        let full = dir.join(path);
+        std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+        std::fs::write(full, text).unwrap();
+    }
+    git(&dir, &["init", "-q", "--object-format=sha1", "-b", "main"]);
+    git(&dir, &["add", "-A"]);
+    git(&dir, &["commit", "-q", "-m", "first"]);
+    (dir, root.join("index"))
+}
+
+fn index_mini(index: &mut Index, handle: &ReaderHandle, source: &Source) {
+    index
+        .index_source(handle, source, &PathFilter::all(), &mini())
+        .unwrap();
+}
+
+/// `n` files in `folder`, each one type.
+fn one_type_each(folder: &str, n: usize) -> Vec<(String, String)> {
+    (0..n)
+        .map(|i| {
+            (
+                format!("{folder}/f{i:03}.mini"),
+                format!("type t:{folder}{i:03}\n"),
+            )
+        })
+        .collect()
+}
+
+const ALL: &str = r#"{ "containers": [{ "id": "sys:all", "label": "All", "paths": ["**"] }] }"#;
+
+fn narrow_reads() -> usize {
+    crate::index::query::counters::NARROW_READS.with(std::cell::Cell::get)
+}
+
+fn tree_loads() -> usize {
+    crate::index::query::counters::TREE_LOADS.with(std::cell::Cell::get)
+}
+
+fn group_ref(dir: &str) -> ScreenRef {
+    ScreenRef::Group {
+        container: "sys:all".to_owned(),
+        dir: Some(dir.to_owned()),
+    }
+}
+
+/// A screen reads the rows of its direct files once; paging through it reads none again, and
+/// loads whole only the files of the boxes on the page.
+#[test]
+fn more_does_not_read_rows_again() {
+    let (dir, at) = mini_repo("more-no-rows", &one_type_each("big", 40), ALL);
+    let handle = GitReader::open_isolated(&dir).unwrap().handle();
+    let mut index = Index::open(&at).unwrap();
+    let mut cache = QueryCache::new();
+    let mut q = Query::new(&mut index, &handle, &mut cache);
+    let main = main_branch();
+    index_mini(q.index, &handle, &main);
+
+    let (reads, loads) = (narrow_reads(), tree_loads());
+    let screen = q.group(&main, "sys:all", Some("big"), None).unwrap();
+    assert_eq!(narrow_reads() - reads, 40);
+    assert_eq!(tree_loads() - loads, MAX_BOXES);
+    let (reads, loads) = (narrow_reads(), tree_loads());
+    let page = q
+        .more(&main, None, &screen.snapshots, &group_ref("big"), 0)
+        .unwrap();
+    assert_eq!(page.boxes.len(), 10);
+    assert_eq!(narrow_reads() - reads, 0, "paging reads no rows again");
+    assert_eq!(tree_loads() - loads, 10);
+    let (reads, _) = (narrow_reads(), tree_loads());
+    q.group(&main, "sys:all", Some("big"), None).unwrap();
+    assert_eq!(narrow_reads() - reads, 0, "the screen again reads none");
+}
+
+/// A group reads the rows of the files directly in it, and of no other.
+#[test]
+fn group_reads_only_its_direct_files() {
+    let files: Vec<(String, String)> = [
+        ("x/a.mini", "type t:A\nfn t:A#m t:A\n"),
+        ("x/b.mini", "fn t:free\n"),
+        ("x/sub/c.mini", "type t:C\n"),
+        ("y/d.mini", "type t:D\n"),
+    ]
+    .iter()
+    .map(|(p, t)| ((*p).to_owned(), (*t).to_owned()))
+    .collect();
+    let (dir, at) = mini_repo("direct-files", &files, ALL);
+    let handle = GitReader::open_isolated(&dir).unwrap().handle();
+    let mut index = Index::open(&at).unwrap();
+    let mut cache = QueryCache::new();
+    let mut q = Query::new(&mut index, &handle, &mut cache);
+    let main = main_branch();
+    index_mini(q.index, &handle, &main);
+    let (reads, loads) = (narrow_reads(), tree_loads());
+    let x = q.group(&main, "sys:all", Some("x"), None).unwrap();
+    assert_eq!(x.boxes.len(), 3, "{:?}", x.boxes);
+    assert_eq!(narrow_reads() - reads, 2);
+    // `a.mini` for its type and `b.mini` for its file box.
+    assert_eq!(tree_loads() - loads, 2);
+    let (reads, loads) = (narrow_reads(), tree_loads());
+    let top = q.group(&main, "sys:all", None, None).unwrap();
+    assert_eq!(top.id, "");
+    assert_eq!((narrow_reads() - reads, tree_loads() - loads), (0, 0));
+}
+
+/// Shown files are loaded whole, each once, however many boxes they hold; folded ones are not.
+#[test]
+fn group_loads_only_shown_files() {
+    let mut files = one_type_each("big", 40);
+    files.push((
+        "big/two.mini".to_owned(),
+        "type t:T1\ntype t:T2\n".to_owned(),
+    ));
+    let (dir, at) = mini_repo("shown-files", &files, ALL);
+    let handle = GitReader::open_isolated(&dir).unwrap().handle();
+    let mut index = Index::open(&at).unwrap();
+    let mut cache = QueryCache::new();
+    let mut q = Query::new(&mut index, &handle, &mut cache);
+    let main = main_branch();
+    index_mini(q.index, &handle, &main);
+    let loads = tree_loads();
+    let screen = q.group(&main, "sys:all", Some("big"), None).unwrap();
+    assert_eq!(screen.boxes.len(), MAX_BOXES);
+    // Every box is size 1, so labels decide: `t:T1` and `t:T2` (`T` sorts before `b`) come
+    // first, both from one file.
+    assert_eq!(&ids_of(&screen.boxes)[..2], ["t:T1", "t:T2"]);
+    assert_eq!(tree_loads() - loads, MAX_BOXES - 1);
+}
+
+fn ids_of(boxes: &[ScreenBox]) -> Vec<String> {
+    boxes
+        .iter()
+        .filter_map(|b| match b {
+            ScreenBox::Node { id, .. }
+            | ScreenBox::Group { id, .. }
+            | ScreenBox::File { id, .. } => Some(id.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A container's tree is built once per claims, whichever of its screens is asked for, and
+/// again for a new list.
+#[test]
+fn group_tree_is_built_once_per_claims() {
+    let mut files = one_type_each("x", 3);
+    files.extend(one_type_each("x/sub", 2));
+    let (dir, at) = mini_repo("tree-once", &files, ALL);
+    let handle = GitReader::open_isolated(&dir).unwrap().handle();
+    let mut index = Index::open(&at).unwrap();
+    let mut cache = QueryCache::new();
+    let mut q = Query::new(&mut index, &handle, &mut cache);
+    let main = main_branch();
+    index_mini(q.index, &handle, &main);
+    q.group(&main, "sys:all", None, None).unwrap();
+    q.group(&main, "sys:all", Some("x/sub"), None).unwrap();
+    q.level1(&main, None).unwrap();
+    assert_eq!(q.cache.trees.len(), 1);
+    let first = Arc::clone(&q.cache.trees[0].1);
+    change(&dir, 7);
+    index_mini(q.index, &handle, &main);
+    q.group(&main, "sys:all", Some("x/sub"), None).unwrap();
+    assert_eq!(q.cache.trees.len(), 2);
+    assert!(!Arc::ptr_eq(&first, &q.cache.trees[1].1));
+}
+
+/// Folding: down while a directory holds no files and one child; a directory with files stops
+/// it. Each directory's tally counts everything under it, in each list.
+#[test]
+fn tree_folds_and_tallies() {
+    let file = |path: &str, blob_id, types, callables| claims::ClaimedFile {
+        path: path.to_owned(),
+        blob_id,
+        owner: claims::UNCLAIMED,
+        types,
+        callables,
+    };
+    let claims_of = |files: Vec<claims::ClaimedFile>| Claims {
+        containers: Vec::new(),
+        unassigned: claims::Tally::default(),
+        twice: Capped::new(),
+        files,
+        meaning: meaning(0),
+        bytes: 0,
+    };
+    let here = claims_of(vec![
+        file("a/b/c/d/x.k", 1, 1, 2),
+        file("a/b/c/e/y.k", 2, 1, 0),
+        file("a/b/z.k", 3, 0, 1),
+    ]);
+    let there = claims_of(vec![file("a/b/c/d/x.k", 4, 2, 2), file("q/r.k", 5, 1, 0)]);
+    let tree = Tree::build([Some((&here, claims::UNCLAIMED)), None]).unwrap();
+    let path = |d: usize| tree.path_of(d);
+    // `a` holds no files and one child: the top is `a/b`, which holds `z.k`.
+    let top = tree.top.unwrap();
+    assert_eq!(path(top), "a/b");
+    assert_eq!(tree.screen("a").map(path).as_deref(), Some("a/b"));
+    // `a/b/c` holds no files but two children: not folded.
+    assert_eq!(tree.screen("a/b/c").map(path).as_deref(), Some("a/b/c"));
+    assert_eq!(tree.screen(""), Some(top));
+    assert_eq!(tree.screen("a/b/c/"), None);
+    assert_eq!(tree.screen("nowhere"), None);
+    let c = tree.screen("a/b/c").unwrap();
+    assert_eq!(tree.dirs[c].tally[0].files, 2);
+    assert_eq!(tree.dirs[top].tally[0].size(), 5);
+    assert_eq!(tree.crumbs(c), ["a/b", "c"]);
+
+    let both = Tree::build([
+        Some((&here, claims::UNCLAIMED)),
+        Some((&there, claims::UNCLAIMED)),
+    ])
+    .unwrap();
+    // With `q` from the base list, the root has two children and is the top.
+    assert_eq!(both.path_of(both.top.unwrap()), "");
+    let x = both
+        .files
+        .iter()
+        .find(|f| &*f.path == "a/b/c/d/x.k")
+        .unwrap();
+    assert_eq!(
+        (x.sides[0].map(|s| s.blob_id), x.sides[1].map(|s| s.blob_id)),
+        (Some(1), Some(4))
+    );
+    let d = both.screen("a/b/c/d").unwrap();
+    assert_eq!(
+        (both.dirs[d].tally[0].size(), both.dirs[d].tally[1].size()),
+        (3, 4)
+    );
+    assert_eq!(both.dirs[d].presence(), Presence::Both);
+    let q = both.screen("q").unwrap();
+    assert_eq!(both.dirs[q].presence(), Presence::Base);
+}
+
+/// Claims and trees past the byte cap go, oldest first; the last one used stays whatever its
+/// size.
+#[test]
+fn claims_cache_keeps_to_its_byte_cap() {
+    let big = |bytes| {
+        Arc::new(Claims {
+            containers: Vec::new(),
+            unassigned: claims::Tally::default(),
+            twice: Capped::new(),
+            files: Vec::new(),
+            meaning: meaning(0),
+            bytes,
+        })
+    };
+    let mut cache = QueryCache::new();
+    cache.keep_claims(claims_key(0), big(CACHED_SCREEN_BYTES / 2));
+    cache.keep_claims(claims_key(1), big(CACHED_SCREEN_BYTES / 2));
+    assert_eq!(cache.claims.len(), 2);
+    // Using the first makes the second the oldest.
+    assert!(cache.claims(&claims_key(0)).is_some());
+    cache.keep_claims(claims_key(2), big(1));
+    let kept: Vec<i64> = cache.claims.iter().map(|e| e.0.version).collect();
+    assert_eq!(kept, [0, 2]);
+    cache.keep_claims(claims_key(3), big(CACHED_SCREEN_BYTES * 2));
+    let kept: Vec<i64> = cache.claims.iter().map(|e| e.0.version).collect();
+    assert_eq!(kept, [3]);
+    // A tree counts too, and grows as its groups are ordered.
+    let tree = Arc::new(Tree::build([None, None]).unwrap());
+    cache.keep_tree(
+        TreeKey {
+            container: "c".to_owned(),
+            compare: claims_key(3),
+            base: None,
+        },
+        Arc::clone(&tree),
+    );
+    assert_eq!((cache.claims.len(), cache.trees.len()), (0, 1));
+}
+
+/// A working tree's `system.json` edited after its list was indexed, and its meaning read again
+/// (the meaning cache let it go, the claims cache did not): the cached claims are still read
+/// with the meaning they were worked out from, and a page asked for with a fresh cache, which
+/// works claims out from the new file, is stale.
+#[test]
+fn worktree_system_json_edit_is_stale_not_misclaimed() {
+    let two = r#"{ "containers": [
+        { "id": "sys:x", "label": "X", "paths": ["x/**"] },
+        { "id": "sys:y", "label": "Y", "paths": ["y/**"] }
+    ] }"#;
+    let mut files = one_type_each("x", 3);
+    files.extend(one_type_each("y", 1));
+    let (dir, at) = mini_repo("worktree-system-edit", &files, two);
+    let handle = GitReader::open_isolated(&dir).unwrap().handle();
+    let mut index = Index::open(&at).unwrap();
+    let mut cache = QueryCache::new();
+    let wt = Source::Worktree;
+    let boxes = |l: &Level1| -> Vec<(String, u64)> {
+        l.containers
+            .iter()
+            .map(|c| (c.id.clone(), c.files))
+            .collect()
+    };
+    let (before, snapshots) = {
+        let mut q = Query::new(&mut index, &handle, &mut cache);
+        index_mini(q.index, &handle, &wt);
+        let l = q.level1(&wt, None).unwrap();
+        (boxes(&l), l.snapshots)
+    };
+    assert_eq!(before, [("sys:x".to_owned(), 3), ("sys:y".to_owned(), 1)]);
+    std::fs::write(
+        dir.join(".arch/system.json"),
+        r#"{ "containers": [{ "id": "sys:y", "label": "Y", "paths": ["y/**"] }] }"#,
+    )
+    .unwrap();
+    // The meaning cache let it go: it is read again from disk, under the same key.
+    cache.meaning.clear();
+    let mut q = Query::new(&mut index, &handle, &mut cache);
+    let again = q.level1(&wt, None).unwrap();
+    // The cached claims were worked out from the old file and are kept under its digest, so
+    // they are not read against the new rules (which would give `sys:y` the 3 files of `x`):
+    // the claims are worked out again.
+    assert_eq!(
+        boxes(&again),
+        [(UNASSIGNED.to_owned(), 3), ("sys:y".to_owned(), 1)]
+    );
+    assert_ne!(again.snapshots, snapshots);
+    let got = q.more(&wt, None, &snapshots, &ScreenRef::Level1, 0);
+    assert!(matches!(&got, Err(QueryError::Stale { .. })), "{got:?}");
+
+    let mut fresh = QueryCache::new();
+    let mut q = Query::new(&mut index, &handle, &mut fresh);
+    let got = q.more(&wt, None, &snapshots, &ScreenRef::Level1, 0);
+    assert!(
+        matches!(&got, Err(QueryError::Stale { list }) if list.starts_with("worktree:")),
+        "{got:?}"
+    );
+    let now = q.level1(&wt, None).unwrap();
+    assert_ne!(
+        now.snapshots.compare.system_digest,
+        snapshots.compare.system_digest
+    );
+}
+
+/// The same for a group screen: its directory tree, cached apart from the claims, never meets
+/// claims worked out from another `system.json`.
+#[test]
+fn worktree_system_json_edit_rebuilds_the_group_tree() {
+    let before = r#"{ "containers": [{ "id": "sys:a", "label": "A", "paths": ["x/**"] }] }"#;
+    let mut files = one_type_each("x", 3);
+    files.extend(one_type_each("y", 2));
+    let (dir, at) = mini_repo("worktree-system-edit-tree", &files, before);
+    let handle = GitReader::open_isolated(&dir).unwrap().handle();
+    let mut index = Index::open(&at).unwrap();
+    let mut cache = QueryCache::new();
+    let wt = Source::Worktree;
+    {
+        let mut q = Query::new(&mut index, &handle, &mut cache);
+        index_mini(q.index, &handle, &wt);
+        let a = q.group(&wt, "sys:a", None, None).unwrap();
+        assert_eq!(a.id, "x");
+    }
+    std::fs::write(
+        dir.join(".arch/system.json"),
+        r#"{ "containers": [{ "id": "sys:a", "label": "A", "paths": ["y/**"] }] }"#,
+    )
+    .unwrap();
+    // Claims and meaning go; the tree stays.
+    cache.meaning.clear();
+    cache.claims.clear();
+    assert_eq!(cache.trees.len(), 1);
+    let mut q = Query::new(&mut index, &handle, &mut cache);
+    let a = q.group(&wt, "sys:a", None, None).unwrap();
+    assert_eq!(a.id, "y", "the tree follows the new rules");
+    assert_eq!(ids_of(&a.boxes), ["t:y000", "t:y001"]);
+}
+
+/// The base list moving under a call is retried; moving on every attempt is `Changing`, naming
+/// the base list.
+#[test]
+fn a_moving_base_list_is_retried_then_named() {
+    let (dir, at) = mini_repo("answer-pair-base", &one_type_each("x", 2), ALL);
+    let handle = GitReader::open_isolated(&dir).unwrap().handle();
+    let mut index = Index::open(&at).unwrap();
+    let mut cache = QueryCache::new();
+    let mut q = Query::new(&mut index, &handle, &mut cache);
+    let main = main_branch();
+    let wt = Source::Worktree;
+    index_mini(q.index, &handle, &main);
+    index_mini(q.index, &handle, &wt);
+
+    let runs = std::cell::Cell::new(0);
+    let got = q.answer_pair(&main, Some(&wt), |q, pair| {
+        runs.set(runs.get() + 1);
+        if runs.get() == 1 {
+            // A working-tree list gets a new version on every run.
+            index_mini(q.index, q.handle, &Source::Worktree);
+        }
+        screens::level1(q, pair)
+    });
+    assert!(got.is_ok(), "{got:?}");
+    assert_eq!(runs.get(), 2);
+
+    let runs = std::cell::Cell::new(0);
+    let got = q.answer_pair(&main, Some(&wt), |q, pair| {
+        runs.set(runs.get() + 1);
+        index_mini(q.index, q.handle, &Source::Worktree);
+        screens::level1(q, pair)
+    });
+    assert!(
+        matches!(&got, Err(QueryError::Changing { list }) if list.starts_with("worktree:")),
+        "{got:?}"
+    );
+    assert_eq!(runs.get(), ATTEMPTS);
+
+    // The list asked about moving is named when it moves.
+    let got = q.answer_pair(&wt, Some(&main), |q, pair| {
+        index_mini(q.index, q.handle, &Source::Worktree);
+        screens::level1(q, pair)
+    });
+    assert!(
+        matches!(&got, Err(QueryError::Changing { list }) if list.starts_with("worktree:")),
+        "{got:?}"
+    );
+}
+
+/// What the running call uses is not dropped while it runs, however far past the byte cap; it
+/// goes once a later call needs the room.
+#[test]
+fn the_cache_keeps_what_a_call_uses_until_it_ends() {
+    let big = |bytes| {
+        Arc::new(Claims {
+            containers: Vec::new(),
+            unassigned: claims::Tally::default(),
+            twice: Capped::new(),
+            files: Vec::new(),
+            meaning: meaning(0),
+            bytes,
+        })
+    };
+    let mut cache = QueryCache::new();
+    cache.keep_claims(claims_key(0), big(1));
+    cache.start_call();
+    cache.keep_claims(claims_key(1), big(CACHED_SCREEN_BYTES));
+    let tree = Arc::new(Tree::build([None, None]).unwrap());
+    let key = TreeKey {
+        container: "c".to_owned(),
+        compare: claims_key(1),
+        base: None,
+    };
+    cache.keep_tree(key.clone(), Arc::clone(&tree));
+    cache.keep_claims(claims_key(2), big(CACHED_SCREEN_BYTES));
+    // Within the call: the old entry goes, nothing the call used does.
+    let kept: Vec<i64> = cache.claims.iter().map(|e| e.0.version).collect();
+    assert_eq!(kept, [1, 2]);
+    assert!(cache.tree(&key).is_some());
+    cache.end_call();
+    // At its end, everything it used stays, so its next page finds it all.
+    let kept: Vec<i64> = cache.claims.iter().map(|e| e.0.version).collect();
+    assert_eq!(kept, [1, 2]);
+    assert_eq!(cache.trees.len(), 1);
+    // The next call that needs the room lets the last call's entries go, oldest first.
+    cache.start_call();
+    cache.keep_claims(claims_key(3), big(1));
+    cache.end_call();
+    let kept: Vec<i64> = cache.claims.iter().map(|e| e.0.version).collect();
+    assert_eq!(kept, [3]);
+    // The tree, small and used last, is under the cap with the new claims and stays.
+    assert_eq!(cache.trees.len(), 1);
+    assert!(
+        cache.bytes() <= CACHED_SCREEN_BYTES + 1,
+        "{}",
+        cache.bytes()
+    );
+}
+
+/// A chain of directories thousands deep builds its tree on a small stack, and costs its length,
+/// not its square: each directory keeps its name.
+#[test]
+fn a_deep_chain_of_directories_needs_no_stack() {
+    let deep: String = (0..20_000).map(|_| "d/").collect::<String>() + "f.k";
+    let claims = Claims {
+        containers: Vec::new(),
+        unassigned: claims::Tally::default(),
+        twice: Capped::new(),
+        files: vec![claims::ClaimedFile {
+            path: deep,
+            blob_id: 1,
+            owner: claims::UNCLAIMED,
+            types: 1,
+            callables: 0,
+        }],
+        meaning: meaning(0),
+        bytes: 0,
+    };
+    let built = std::thread::Builder::new()
+        .stack_size(64 * 1024)
+        .spawn(move || {
+            let tree = Tree::build([Some((&claims, claims::UNCLAIMED)), None]).unwrap();
+            let names: usize = tree.dirs.iter().map(|d| d.name.len()).sum();
+            (
+                tree.dirs.len(),
+                tree.top.map(|t| tree.path_of(t).len()),
+                names,
+                tree.bytes(),
+            )
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+    assert_eq!(built.0, 20_001);
+    assert_eq!(built.1, Some(20_000 * 2 - 1));
+    // One byte of name per directory, not 40 KB of path each.
+    assert_eq!(built.2, 20_000);
+    assert!(built.3 < 4 << 20, "{} bytes", built.3);
+    // Every directory is counted.
+    assert!(
+        built.3 >= 20_000 * std::mem::size_of::<tree::Dir>(),
+        "{}",
+        built.3
+    );
+}
+
+/// Sets this thread's tree budget for one test.
+fn with_tree_budget<T>(bytes: Option<usize>, f: impl FnOnce() -> T) -> T {
+    tree::tests::TREE_BUDGET.with(|b| b.set(bytes));
+    let out = f();
+    tree::tests::TREE_BUDGET.with(|b| b.set(None));
+    out
+}
+
+/// A container whose tree would pass its budget is refused with `ScreenTooLarge` before the
+/// tree is kept; exactly the budget still builds.
+#[test]
+fn a_tree_past_its_budget_is_too_large() {
+    let files: Vec<claims::ClaimedFile> = (0..500)
+        .map(|i| claims::ClaimedFile {
+            path: format!("d{:03}/{}/f.k", i, "x".repeat(200)),
+            blob_id: i,
+            owner: claims::UNCLAIMED,
+            types: 1,
+            callables: 0,
+        })
+        .collect();
+    let claims = Claims {
+        containers: Vec::new(),
+        unassigned: claims::Tally::default(),
+        twice: Capped::new(),
+        files,
+        meaning: meaning(0),
+        bytes: 0,
+    };
+    let full = Tree::build([Some((&claims, claims::UNCLAIMED)), None]).unwrap();
+    let spend = full.bytes();
+    assert!(with_tree_budget(Some(spend), || {
+        Tree::build([Some((&claims, claims::UNCLAIMED)), None]).is_ok()
+    }));
+    assert!(with_tree_budget(Some(spend - 1), || {
+        Tree::build([Some((&claims, claims::UNCLAIMED)), None]).is_err()
+    }));
+    // Through a query: refused, and nothing is cached.
+    let (dir, at) = mini_repo("tree-budget", &one_type_each("x", 40), ALL);
+    let handle = GitReader::open_isolated(&dir).unwrap().handle();
+    let mut index = Index::open(&at).unwrap();
+    let main = main_branch();
+    index_mini(&mut index, &handle, &main);
+    let mut cache = QueryCache::new();
+    let got = with_tree_budget(Some(1_000), || {
+        Query::new(&mut index, &handle, &mut cache).group(&main, "sys:all", None, None)
+    });
+    assert!(
+        matches!(&got, Err(QueryError::ScreenTooLarge { limit: 1_000 })),
+        "{got:?}"
+    );
+    assert!(cache.trees.is_empty());
+    assert_eq!(MAX_TREE_BYTES, 256 << 20);
+}
+
+/// Sets this thread's screen budget for one test.
+fn with_budget<T>(bytes: Option<usize>, f: impl FnOnce() -> T) -> T {
+    screens::tests::BUDGET.with(|b| b.set(bytes));
+    let out = f();
+    screens::tests::BUDGET.with(|b| b.set(None));
+    out
+}
+
+/// One stored file of `types` top-level types, at `paths` paths in folder `x`.
+fn one_blob_at_many_paths(name: &str, types: usize, paths: usize) -> (PathBuf, PathBuf) {
+    let text: String = (0..types).map(|t| format!("type t:T{t:03}\n")).collect();
+    let files: Vec<(String, String)> = (0..paths)
+        .map(|p| (format!("x/p{p:04}.mini"), text.clone()))
+        .collect();
+    mini_repo(name, &files, ALL)
+}
+
+/// What the budget counted for the last screen worked out on this thread.
+fn last_spend() -> usize {
+    screens::tests::LAST_SPEND.with(std::cell::Cell::get)
+}
+
+/// The budget a group screen counts, worked out with a fresh cache and no budget.
+fn group_spend(
+    index: &mut Index,
+    handle: &ReaderHandle,
+    dir: Option<&str>,
+    base: Option<&Source>,
+) -> usize {
+    let mut cache = QueryCache::new();
+    Query::new(index, handle, &mut cache)
+        .group(&main_branch(), "sys:all", dir, base)
+        .unwrap();
+    last_spend()
+}
+
+/// One blob held at many paths of one directory: its rows are read once, every path's boxes
+/// count against the budget, and one byte past the budget is `ScreenTooLarge`, while exactly
+/// the budget still answers.
+#[test]
+fn a_blob_at_many_paths_is_bounded_by_the_screen_budget() {
+    let (dir, at) = one_blob_at_many_paths("budget-many-paths", 20, 200);
+    let handle = GitReader::open_isolated(&dir).unwrap().handle();
+    let mut index = Index::open(&at).unwrap();
+    let main = main_branch();
+    index_mini(&mut index, &handle, &main);
+
+    let mut cache = QueryCache::new();
+    let mut q = Query::new(&mut index, &handle, &mut cache);
+    let reads = narrow_reads();
+    let screen = q.group(&main, "sys:all", Some("x"), None).unwrap();
+    assert_eq!(narrow_reads() - reads, 1, "one stored file, read once");
+    assert_eq!(screen.more.as_ref().map(|m| m.boxes), Some(4_000 - 30));
+    let spend = group_spend(&mut index, &handle, Some("x"), None);
+    // 4,000 boxes over 200 paths: far more than one copy of each path.
+    assert!(spend > 4_000 * std::mem::size_of::<screens::Entry>());
+
+    let mut answer = |budget: usize| {
+        let mut cache = QueryCache::new();
+        with_budget(Some(budget), || {
+            Query::new(&mut index, &handle, &mut cache).group(&main, "sys:all", Some("x"), None)
+        })
+    };
+    assert!(answer(spend).is_ok(), "exactly the budget answers");
+    let got = answer(spend - 1);
+    assert!(
+        matches!(&got, Err(QueryError::ScreenTooLarge { limit }) if *limit == (spend - 1) as u64),
+        "{got:?}"
+    );
+    // Paging the same screen past the budget is refused too.
+    let mut cache = QueryCache::new();
+    let got = with_budget(Some(spend - 1), || {
+        Query::new(&mut index, &handle, &mut cache).more(
+            &main,
+            None,
+            &screen.snapshots,
+            &group_ref("x"),
+            0,
+        )
+    });
+    assert!(
+        matches!(got, Err(QueryError::ScreenTooLarge { .. })),
+        "{got:?}"
+    );
+}
+
+/// A definition with very many children is bounded the same way.
+#[test]
+fn members_past_the_screen_budget_are_too_large() {
+    let mut text = "type t:Wide\n".to_owned();
+    for c in 0..50 {
+        text.push_str(&format!("fn t:Wide#m{c:02} t:Wide\n"));
+    }
+    let files = vec![("w/wide.mini".to_owned(), text)];
+    let (dir, at) = mini_repo("budget-members", &files, ALL);
+    let handle = GitReader::open_isolated(&dir).unwrap().handle();
+    let mut index = Index::open(&at).unwrap();
+    let main = main_branch();
+    index_mini(&mut index, &handle, &main);
+    // The file's path once, and each of the 50 boxes: its id twice (the box and its join key)
+    // and its label, which this pack makes the id.
+    let spend = "w/wide.mini".len()
+        + (0..50)
+            .map(|c| std::mem::size_of::<screens::Entry>() + 3 * format!("t:Wide#m{c:02}").len())
+            .sum::<usize>();
+    let mut answer = |budget: usize| {
+        let mut cache = QueryCache::new();
+        with_budget(Some(budget), || {
+            Query::new(&mut index, &handle, &mut cache).members(&main, "t:Wide", None)
+        })
+    };
+    let wide = answer(spend).unwrap();
+    assert_eq!(wide.more.map(|m| m.boxes), Some(20));
+    let got = answer(spend - 1);
+    assert!(
+        matches!(got, Err(QueryError::ScreenTooLarge { .. })),
+        "{got:?}"
+    );
+}
+
+thread_local! {
+    /// A smaller cache byte cap for this thread's tests.
+    pub(super) static CACHE_BYTES: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// Each kind of box a group screen makes is charged to the budget: child groups, file boxes, and
+/// the base list's side.
+#[test]
+fn every_kind_of_group_box_is_charged() {
+    let size = std::mem::size_of::<screens::Entry>();
+    // 40 child folders under `x`; then 40 files of top-level functions.
+    let mut files: Vec<(String, String)> = (0..40)
+        .map(|i| (format!("x/sub{i:02}/f.mini"), "type t:S\n".to_owned()))
+        .collect();
+    let (dir, at) = mini_repo("charge-children", &files, ALL);
+    let handle = GitReader::open_isolated(&dir).unwrap().handle();
+    let mut index = Index::open(&at).unwrap();
+    index_mini(&mut index, &handle, &main_branch());
+    let children = group_spend(&mut index, &handle, Some("x"), None);
+    assert!(children >= 40 * size, "{children}");
+
+    files = (0..40)
+        .map(|i| (format!("y/f{i:02}.mini"), format!("fn t:f{i}\nfn t:g{i}\n")))
+        .collect();
+    let (dir, at) = mini_repo("charge-file-boxes", &files, ALL);
+    let handle = GitReader::open_isolated(&dir).unwrap().handle();
+    let mut index = Index::open(&at).unwrap();
+    index_mini(&mut index, &handle, &main_branch());
+    let file_boxes = group_spend(&mut index, &handle, Some("y"), None);
+    assert!(file_boxes >= 40 * size, "{file_boxes}");
+
+    // The base list's own boxes are charged as well: 40 types only in the base list.
+    let (dir, at) = mini_repo("charge-base", &one_type_each("z", 40), ALL);
+    git(&dir, &["branch", "base"]);
+    for i in 0..40 {
+        std::fs::write(
+            dir.join(format!("z/f{i:03}.mini")),
+            format!("type t:other{i:03}\n"),
+        )
+        .unwrap();
+    }
+    git(&dir, &["commit", "-q", "-am", "other"]);
+    let handle = GitReader::open_isolated(&dir).unwrap().handle();
+    let mut index = Index::open(&at).unwrap();
+    index_mini(&mut index, &handle, &main_branch());
+    let base = Source::Ref("base".to_owned());
+    index_mini(&mut index, &handle, &base);
+    let alone = group_spend(&mut index, &handle, Some("z"), None);
+    let with_base = group_spend(&mut index, &handle, Some("z"), Some(&base));
+    assert!(with_base >= alone + 40 * size, "{alone} {with_base}");
+
+    // And a definition's screen with a base list charges both sides.
+    let wide = |n: usize, tag: &str| -> String {
+        let mut text = "type t:W\n".to_owned();
+        for c in 0..n {
+            text.push_str(&format!("fn t:W#{tag}{c:02} t:W\n"));
+        }
+        text
+    };
+    let (dir, at) = mini_repo(
+        "charge-members-base",
+        &[("w/w.mini".to_owned(), wide(30, "a"))],
+        ALL,
+    );
+    git(&dir, &["branch", "base"]);
+    std::fs::write(dir.join("w/w.mini"), wide(30, "b")).unwrap();
+    git(&dir, &["commit", "-q", "-am", "other"]);
+    let handle = GitReader::open_isolated(&dir).unwrap().handle();
+    let mut index = Index::open(&at).unwrap();
+    index_mini(&mut index, &handle, &main_branch());
+    index_mini(&mut index, &handle, &base);
+    let mut cache = QueryCache::new();
+    let mut q = Query::new(&mut index, &handle, &mut cache);
+    q.members(&main_branch(), "t:W", None).unwrap();
+    let alone = last_spend();
+    q.members(&main_branch(), "t:W", Some(&base)).unwrap();
+    let with_base = last_spend();
+    assert!(with_base >= alone + 30 * size, "{alone} {with_base}");
+}
+
+/// A file with no definitions is not read at all.
+#[test]
+fn a_file_with_no_definitions_is_not_read() {
+    let mut files = one_type_each("x", 2);
+    files.push(("x/empty.mini".to_owned(), "nothing here\n".to_owned()));
+    let (dir, at) = mini_repo("no-read-empty", &files, ALL);
+    let handle = GitReader::open_isolated(&dir).unwrap().handle();
+    let mut index = Index::open(&at).unwrap();
+    index_mini(&mut index, &handle, &main_branch());
+    let reads = narrow_reads();
+    let mut cache = QueryCache::new();
+    let x = Query::new(&mut index, &handle, &mut cache)
+        .group(&main_branch(), "sys:all", Some("x"), None)
+        .unwrap();
+    assert_eq!(x.boxes.len(), 2);
+    assert_eq!(narrow_reads() - reads, 2);
+}
+
+/// Claims count the meaning they keep alive; a tree grows as its groups are ordered.
+#[test]
+fn claims_and_trees_count_what_they_hold() {
+    let (dir, at) = mini_repo("count-held", &one_type_each("x", 5), ALL);
+    let handle = GitReader::open_isolated(&dir).unwrap().handle();
+    let mut index = Index::open(&at).unwrap();
+    let mut cache = QueryCache::new();
+    let mut q = Query::new(&mut index, &handle, &mut cache);
+    index_mini(q.index, &handle, &main_branch());
+    q.group(&main_branch(), "sys:all", None, None).unwrap();
+    let claims = Arc::clone(&q.cache.claims[0].1);
+    assert!(claims.meaning.bytes > 0);
+    let files: usize = claims
+        .files
+        .iter()
+        .map(|f| std::mem::size_of::<claims::ClaimedFile>() + f.path.len())
+        .sum();
+    assert_eq!(claims.files.len(), 5);
+    assert_eq!(claims.bytes, claims.meaning.bytes + files);
+    // The top was ordered by the call above; ordering another group grows the tree.
+    let tree = Arc::clone(&q.cache.trees[0].1);
+    let entries = tree.ordered(tree.top.unwrap()).unwrap();
+    assert!(!entries.is_empty());
+    let grown = Tree::build([Some((&claims, claims.owner_of(UNASSIGNED).unwrap())), None]).unwrap();
+    let start = grown.bytes();
+    grown.keep_ordered(0, Arc::clone(&entries));
+    assert!(grown.bytes() > start);
+}
+
+/// A page whose boxes come from more stored files than are kept loaded at once still answers,
+/// holding at most 64 at a time.
+#[test]
+fn a_page_over_many_files_holds_at_most_64() {
+    let (dir, at) = mini_repo("files-cap", &one_type_each("big", 130), ALL);
+    let handle = GitReader::open_isolated(&dir).unwrap().handle();
+    let mut index = Index::open(&at).unwrap();
+    let mut cache = QueryCache::new();
+    let mut q = Query::new(&mut index, &handle, &mut cache);
+    index_mini(q.index, &handle, &main_branch());
+    let screen = q
+        .group(&main_branch(), "sys:all", Some("big"), None)
+        .unwrap();
+    screens::tests::FILES_PEAK.with(|n| n.set(0));
+    let loads = tree_loads();
+    let page = q
+        .more(
+            &main_branch(),
+            None,
+            &screen.snapshots,
+            &group_ref("big"),
+            0,
+        )
+        .unwrap();
+    assert_eq!(page.boxes.len(), 100);
+    assert_eq!(tree_loads() - loads, 100);
+    assert!(screens::tests::FILES_PEAK.with(std::cell::Cell::get) <= 64);
+    let want: Vec<String> = (30..130).map(|i| format!("t:big{i:03}")).collect();
+    assert_eq!(ids_of(&page.boxes), want);
+}
+
+/// Past the cache's byte cap, a group's next page still finds its claims and tree: it reads no
+/// rows and builds no claims again.
+#[test]
+fn a_page_past_the_cache_cap_reads_no_rows_again() {
+    let (dir, at) = mini_repo("cache-cap-page", &one_type_each("big", 60), ALL);
+    let handle = GitReader::open_isolated(&dir).unwrap().handle();
+    let mut index = Index::open(&at).unwrap();
+    let mut cache = QueryCache::new();
+    let mut q = Query::new(&mut index, &handle, &mut cache);
+    index_mini(q.index, &handle, &main_branch());
+    CACHE_BYTES.with(|b| b.set(Some(1)));
+    let screen = q
+        .group(&main_branch(), "sys:all", Some("big"), None)
+        .unwrap();
+    let claims = Arc::clone(&q.cache.claims[0].1);
+    let reads = narrow_reads();
+    let page = q.more(
+        &main_branch(),
+        None,
+        &screen.snapshots,
+        &group_ref("big"),
+        0,
+    );
+    CACHE_BYTES.with(|b| b.set(None));
+    assert_eq!(page.unwrap().boxes.len(), 30);
+    assert_eq!(narrow_reads() - reads, 0, "the ordered boxes were kept");
+    assert!(
+        Arc::ptr_eq(&claims, &q.cache.claims[0].1),
+        "the claims were kept"
+    );
+}
+
+/// Browsing many screens of one container keeps the orders kept with its tree within one
+/// screen budget: older orders are dropped, and a page of a dropped screen works its order out
+/// again, the same as before.
+#[test]
+fn browsing_many_screens_keeps_orders_within_one_budget() {
+    // Ten folders of 40 types each.
+    let mut files = Vec::new();
+    for d in 0..10 {
+        files.extend(one_type_each(&format!("d{d}"), 40));
+    }
+    let (dir, at) = mini_repo("orders-bounded", &files, ALL);
+    let handle = GitReader::open_isolated(&dir).unwrap().handle();
+    let mut index = Index::open(&at).unwrap();
+    let mut cache = QueryCache::new();
+    let mut q = Query::new(&mut index, &handle, &mut cache);
+    index_mini(q.index, &handle, &main_branch());
+    // A budget that holds about two screens' orders.
+    let first = q
+        .group(&main_branch(), "sys:all", Some("d0"), None)
+        .unwrap();
+    let tree = Arc::clone(&q.cache.trees[0].1);
+    let built =
+        tree.bytes() - tree::ordered_bytes(&tree.ordered(tree.screen("d0").unwrap()).unwrap());
+    let one = last_spend();
+    let budget = 2 * one + one / 2;
+    let pages = with_budget(Some(budget), || {
+        for d in 1..10 {
+            q.group(&main_branch(), "sys:all", Some(&format!("d{d}")), None)
+                .unwrap();
+            assert!(
+                tree.bytes() <= built + budget,
+                "{} > {}",
+                tree.bytes(),
+                built + budget
+            );
+        }
+        // d0's order was dropped long ago: its page works it out again, the same.
+        let reads = narrow_reads();
+        let page = q
+            .more(&main_branch(), None, &first.snapshots, &group_ref("d0"), 0)
+            .unwrap();
+        (narrow_reads() - reads, page)
+    });
+    assert_eq!(pages.0, 40, "the order was worked out again");
+    let want: Vec<String> = (30..40).map(|i| format!("t:d0{i:03}")).collect();
+    assert_eq!(ids_of(&pages.1.boxes), want);
+}
+
+/// The build relies on each list's files coming in path order; out of order is refused. In
+/// order, siblings such as `b` and `b.c` (which sorts first: `.` is before `/`), root files and
+/// a path in both lists build one directory each.
+#[test]
+fn tree_needs_path_order_and_keeps_siblings_apart() {
+    let file = |path: &str, blob_id| claims::ClaimedFile {
+        path: path.to_owned(),
+        blob_id,
+        owner: claims::UNCLAIMED,
+        types: 1,
+        callables: 0,
+    };
+    let claims_of = |files: Vec<claims::ClaimedFile>| Claims {
+        containers: Vec::new(),
+        unassigned: claims::Tally::default(),
+        twice: Capped::new(),
+        files,
+        meaning: meaning(0),
+        bytes: 0,
+    };
+    let here = claims_of(vec![
+        file("a.k", 1),
+        file("b.c/y.k", 2),
+        file("b/x.k", 3),
+        file("b/z.k", 4),
+        file("c.k", 5),
+    ]);
+    let there = claims_of(vec![file("b/x.k", 6), file("b/zz/w.k", 7)]);
+    let tree = Tree::build([
+        Some((&here, claims::UNCLAIMED)),
+        Some((&there, claims::UNCLAIMED)),
+    ])
+    .unwrap();
+    let names: Vec<String> = (0..tree.dirs.len()).map(|d| tree.path_of(d)).collect();
+    let mut sorted = names.clone();
+    sorted.sort();
+    sorted.dedup();
+    assert_eq!(sorted.len(), names.len(), "no directory twice: {names:?}");
+    let b = tree.screen("b").unwrap();
+    let bc = tree.screen("b.c").unwrap();
+    assert_ne!(b, bc);
+    assert_eq!(tree.path_of(b), "b");
+    assert_eq!(tree.path_of(bc), "b.c");
+    // `b` holds x (both lists), z, and zz/w (base only).
+    assert_eq!(
+        (tree.dirs[b].tally[0].files, tree.dirs[b].tally[1].files),
+        (2, 2)
+    );
+    let root = tree.screen("").unwrap();
+    assert_eq!(tree.dirs[root].files.len(), 2, "a.k and c.k");
+    assert_eq!(tree.files.len(), 6, "b/x.k once, from both lists");
+
+    let shuffled = claims_of(vec![file("b/x.k", 1), file("b.c/y.k", 2)]);
+    assert_eq!(
+        Tree::build([Some((&shuffled, claims::UNCLAIMED)), None]).unwrap_err(),
+        tree::TreeTooLarge::OutOfOrder
+    );
+    let twice = claims_of(vec![file("a.k", 1), file("a.k", 2)]);
+    assert!(Tree::build([Some((&twice, claims::UNCLAIMED)), None]).is_err());
+}
+
+/// The tree counts exactly each file and its path, and each directory and its name.
+#[test]
+fn the_tree_counts_paths_and_names_exactly() {
+    let paths = ["a.k", "dir/sub/y.k", "dir/x.k", "long-name-here/z.k"];
+    let files: Vec<claims::ClaimedFile> = paths
+        .iter()
+        .enumerate()
+        .map(|(i, p)| claims::ClaimedFile {
+            path: (*p).to_owned(),
+            blob_id: i as i64,
+            owner: claims::UNCLAIMED,
+            types: 1,
+            callables: 0,
+        })
+        .collect();
+    let claims = Claims {
+        containers: Vec::new(),
+        unassigned: claims::Tally::default(),
+        twice: Capped::new(),
+        files,
+        meaning: meaning(0),
+        bytes: 0,
+    };
+    let tree = Tree::build([Some((&claims, claims::UNCLAIMED)), None]).unwrap();
+    // Root, dir, dir/sub, long-name-here.
+    let names = ["", "dir", "sub", "long-name-here"];
+    let want = paths
+        .iter()
+        .map(|p| tree::FILE_BYTES + p.len())
+        .sum::<usize>()
+        + names
+            .iter()
+            .map(|n| tree::DIR_BYTES + n.len())
+            .sum::<usize>();
+    assert_eq!(tree.dirs.len(), 4);
+    assert_eq!(tree.bytes(), want);
+}
+
+/// A group screen's budget, worked out independently: every child group, type box and file box
+/// of both lists, each file's path once, and each stored file's top-level types once.
+#[test]
+fn a_group_screen_counts_exactly_what_it_makes() {
+    let files: Vec<(String, String)> = [
+        ("g/sub/a.mini", "type t:Sub\n"),
+        ("g/t.mini", "type t:A\ntype t:B\n"),
+        ("g/f.mini", "fn t:x\nfn t:y\n"),
+    ]
+    .iter()
+    .map(|(p, t)| ((*p).to_owned(), (*t).to_owned()))
+    .collect();
+    let (dir, at) = mini_repo("exact-group", &files, ALL);
+    git(&dir, &["branch", "base"]);
+    std::fs::write(dir.join("g/t.mini"), "type t:A\ntype t:Cee\n").unwrap();
+    git(&dir, &["commit", "-q", "-am", "other"]);
+    let handle = GitReader::open_isolated(&dir).unwrap().handle();
+    let mut index = Index::open(&at).unwrap();
+    let base = Source::Ref("base".to_owned());
+    index_mini(&mut index, &handle, &main_branch());
+    index_mini(&mut index, &handle, &base);
+
+    let entry = std::mem::size_of::<screens::Entry>();
+    let tops = |types: &[&str]| -> usize {
+        std::mem::size_of::<(i64, Arc<screens::BlobTops>)>()
+            + std::mem::size_of::<screens::BlobTops>()
+            + types
+                .iter()
+                .map(|t| {
+                    std::mem::size_of::<(crate::index::query::TopDefinition, (String, u32))>()
+                        + 3 * t.len()
+                })
+                .sum::<usize>()
+    };
+    let node = |id: &str| entry + 2 * id.len();
+    // The child group `g/sub`: its id and its own path, and its label `sub`.
+    let child = entry + 2 * "g/sub".len() + "sub".len();
+    // `g/f.mini`: one file box (id and path are the path, label the name), path once, and its
+    // stored file's types (none) once.
+    let file_box = |paths_once: usize| entry + "g/f.mini".len() + "f.mini".len() + paths_once;
+    // The list asked about holds `t:A` and `t:Cee`; the base list, `t:A` and `t:B`.
+    let alone = child
+        + file_box("g/f.mini".len())
+        + tops(&[])
+        + "g/t.mini".len()
+        + node("t:A")
+        + node("t:Cee")
+        + tops(&["t:A", "t:Cee"]);
+    assert_eq!(group_spend(&mut index, &handle, Some("g"), None), alone);
+    // With the base list: f.mini is the same stored file (read once, its box made for each
+    // list, its path once); t.mini differs (both read, each type box made).
+    let with_base = child
+        + file_box("g/f.mini".len())
+        + file_box(0)
+        + tops(&[])
+        + "g/t.mini".len()
+        + node("t:A")
+        + node("t:Cee")
+        + tops(&["t:A", "t:Cee"])
+        + node("t:A")
+        + node("t:B")
+        + tops(&["t:A", "t:B"]);
+    assert_eq!(
+        group_spend(&mut index, &handle, Some("g"), Some(&base)),
+        with_base
+    );
 }

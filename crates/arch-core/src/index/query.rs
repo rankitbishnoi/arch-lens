@@ -6,11 +6,14 @@ use std::str::FromStr as _;
 
 use rusqlite::{Connection, OptionalExtension as _, params};
 
-use crate::extract::{Definition, FileExtraction};
+use crate::extract::{Definition, DefinitionKind, FileExtraction};
 use crate::git_reader::BlobId;
 
 use super::schema::POSITION_BITS;
-use super::store::{self, Checked, Loaded};
+use super::store::{self, Loaded};
+
+/// Which stored files a connection has checked, for callers that read through this module.
+pub(crate) use super::store::Checked;
 use super::{Found, IndexError, SearchHit, StoredFile, StoredOutcome, lists, tokens};
 
 /// The most search hits returned (decision log O9g).
@@ -333,6 +336,232 @@ pub(crate) fn children(
     found(conn, &mut blobs, ref_id, &keys)
 }
 
+/// The stored file list `list` holds at `path`, if it holds one there.
+pub(crate) fn blob_at(
+    conn: &Connection,
+    list: &str,
+    path: &str,
+) -> Result<Option<i64>, IndexError> {
+    let Some(ref_id) = lists::find(conn, list)? else {
+        return Ok(None);
+    };
+    conn.prepare_cached("SELECT blob_id FROM ref_files WHERE ref_id = ?1 AND path = ?2")?
+        .query_row(params![ref_id, path], |r| r.get(0))
+        .optional()
+        .map_err(super::typed)
+}
+
+/// One definition row of a stored file, read without the file's checksum.
+struct NarrowRow {
+    kind: DefinitionKind,
+    parent: Option<u32>,
+    /// Read for top-level definitions only.
+    id: Option<String>,
+    label: Option<String>,
+}
+
+/// The definition rows of stored file `blob_id`, read from the `defs` table alone (`k`,
+/// `kind`, `parent_ord`, and the id and label of top-level definitions), with the structural
+/// checks [`store::load`] makes: keys consecutive from the file's first, each parent an earlier
+/// definition, each kind known. The counts must be the file's summary counts, `types` and
+/// `callables`, which the caller read under the summary checksum. Anything else is
+/// [`IndexError::Damaged`]. The rows are not covered by the main checksum unless the file is
+/// loaded whole.
+fn narrow_rows(
+    conn: &Connection,
+    blob_id: i64,
+    types: u32,
+    callables: u32,
+) -> Result<Vec<NarrowRow>, IndexError> {
+    let damaged = |what: &str| IndexError::Damaged {
+        message: format!("stored file {blob_id}: {what}"),
+    };
+    let low = blob_id << POSITION_BITS;
+    let mut stmt = conn.prepare_cached(
+        "SELECT k, kind, parent_ord,
+                CASE WHEN parent_ord IS NULL THEN id END,
+                CASE WHEN parent_ord IS NULL THEN label END
+         FROM defs WHERE k >= ?1 AND k < ?2 ORDER BY k",
+    )?;
+    let expected = u64::from(types) + u64::from(callables);
+    let mut out: Vec<NarrowRow> = Vec::new();
+    let (mut seen_types, mut seen_callables) = (0u32, 0u32);
+    let mut rows = stmt.query(params![low, low + (1 << POSITION_BITS)])?;
+    while let Some(r) = rows.next()? {
+        let ord = out.len();
+        if ord as u64 >= expected {
+            return Err(damaged("more definition rows than its summary counts"));
+        }
+        let k: i64 = r.get(0).map_err(super::typed)?;
+        if k != low + ord as i64 {
+            return Err(damaged("definition keys are not consecutive"));
+        }
+        let kind = match r.get::<_, i64>(1).map_err(super::typed)? {
+            0 => {
+                seen_types += 1;
+                DefinitionKind::Type
+            }
+            1 => {
+                seen_callables += 1;
+                DefinitionKind::Callable
+            }
+            _ => return Err(damaged("unknown definition kind")),
+        };
+        let parent = match r.get::<_, Option<i64>>(2).map_err(super::typed)? {
+            None => None,
+            Some(p) if (0..ord as i64).contains(&p) => Some(p as u32),
+            Some(_) => return Err(damaged("a parent is not an earlier definition")),
+        };
+        let (id, label) = if parent.is_none() {
+            (
+                Some(r.get::<_, String>(3).map_err(super::typed)?),
+                Some(r.get::<_, String>(4).map_err(super::typed)?),
+            )
+        } else {
+            (None, None)
+        };
+        out.push(NarrowRow {
+            kind,
+            parent,
+            id,
+            label,
+        });
+    }
+    if (seen_types, seen_callables) != (types, callables) {
+        return Err(damaged(
+            "its definition rows do not match its summary counts",
+        ));
+    }
+    Ok(out)
+}
+
+/// Types and callables in each definition's subtree, itself included, from each row's parent
+/// (which always comes before it).
+fn subtree_counts(kinds_and_parents: &[(DefinitionKind, Option<u32>)]) -> Vec<(u32, u32)> {
+    let mut counts: Vec<(u32, u32)> = kinds_and_parents
+        .iter()
+        .map(|(kind, _)| match kind {
+            DefinitionKind::Type => (1, 0),
+            DefinitionKind::Callable => (0, 1),
+        })
+        .collect();
+    for i in (0..counts.len()).rev() {
+        if let Some(p) = kinds_and_parents[i].1 {
+            let (t, c) = counts[i];
+            counts[p as usize].0 += t;
+            counts[p as usize].1 += c;
+        }
+    }
+    counts
+}
+
+/// A top-level definition of a stored file (one with no parent), read without the file's
+/// checksum: what a group screen orders its boxes by.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TopDefinition {
+    /// Its position in the file.
+    pub(crate) ord: u32,
+    pub(crate) kind: DefinitionKind,
+    pub(crate) id: String,
+    pub(crate) label: String,
+    /// Types in it and under it.
+    pub(crate) types: u32,
+    /// Callables in it and under it.
+    pub(crate) callables: u32,
+}
+
+/// The top-level definitions of stored file `blob_id`, in file order, with what is under each,
+/// from one range read of its rows (see [`narrow_rows`] for what is checked). `types` and
+/// `callables` are the file's summary counts. Meant for ordering only: the files whose
+/// definitions are shown are read with [`file_tree`], which is checked.
+pub(crate) fn top_definitions(
+    conn: &Connection,
+    blob_id: i64,
+    types: u32,
+    callables: u32,
+) -> Result<Vec<TopDefinition>, IndexError> {
+    #[cfg(test)]
+    counters::NARROW_READS.with(|n| n.set(n.get() + 1));
+    let rows = narrow_rows(conn, blob_id, types, callables)?;
+    let shape: Vec<_> = rows.iter().map(|r| (r.kind, r.parent)).collect();
+    let counts = subtree_counts(&shape);
+    Ok(rows
+        .into_iter()
+        .enumerate()
+        .filter(|(_, r)| r.parent.is_none())
+        .map(|(ord, r)| TopDefinition {
+            ord: ord as u32,
+            kind: r.kind,
+            id: r.id.unwrap_or_default(),
+            label: r.label.unwrap_or_default(),
+            types: counts[ord].0,
+            callables: counts[ord].1,
+        })
+        .collect())
+}
+
+/// A stored file's definitions, checked, with each one's parent as a position and what is
+/// under it.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct FileTree {
+    pub(crate) definitions: Vec<Definition>,
+    /// The position of each definition's parent.
+    pub(crate) parents: Vec<Option<u32>>,
+    /// Types and callables in each definition's subtree, itself included.
+    pub(crate) counts: Vec<(u32, u32)>,
+}
+
+/// Stored file `blob_id`, loaded whole and checked as [`store::load`] checks it, with each
+/// definition's parent position read from its rows in the same transaction (the loaded
+/// definitions name their parent by id, which may repeat in a file). The rows are those the
+/// load read, so the two agree unless SQLite answers the same range two ways; that is checked
+/// all the same, and a disagreement is [`IndexError::Damaged`]. A file whose pack failed has no
+/// definitions.
+pub(crate) fn file_tree(
+    conn: &Connection,
+    checked: &mut Checked,
+    blob_id: i64,
+) -> Result<FileTree, IndexError> {
+    #[cfg(test)]
+    counters::TREE_LOADS.with(|n| n.set(n.get() + 1));
+    let loaded = store::load(conn, blob_id, checked)?.ok_or_else(|| IndexError::Damaged {
+        message: format!("a list points at stored file {blob_id}, which is missing"),
+    })?;
+    let definitions = match loaded.outcome {
+        StoredOutcome::Extracted(x) => x.definitions,
+        StoredOutcome::Failed(_) => return Ok(FileTree::default()),
+    };
+    let types = definitions
+        .iter()
+        .filter(|d| d.kind == DefinitionKind::Type)
+        .count() as u32;
+    let callables = definitions.len() as u32 - types;
+    let rows = narrow_rows(conn, blob_id, types, callables)?;
+    let mut parents = Vec::with_capacity(rows.len());
+    for (i, (row, d)) in rows.iter().zip(&definitions).enumerate() {
+        let parent_id = row.parent.map(|p| definitions[p as usize].id.as_str());
+        if row.kind != d.kind || parent_id != d.parent.as_deref() {
+            return Err(IndexError::Damaged {
+                message: format!(
+                    "stored file {blob_id}: definition {i}'s row does not match the checked file"
+                ),
+            });
+        }
+        parents.push(row.parent);
+    }
+    let shape: Vec<_> = definitions
+        .iter()
+        .zip(&parents)
+        .map(|(d, p)| (d.kind, *p))
+        .collect();
+    let counts = subtree_counts(&shape);
+    Ok(FileTree {
+        definitions,
+        parents,
+        counts,
+    })
+}
+
 pub(crate) fn search(
     conn: &Connection,
     checked: &mut Checked,
@@ -390,6 +619,18 @@ pub(crate) fn search(
     Ok(hits)
 }
 
+/// Read counters for the query layer's tests.
+#[cfg(test)]
+pub(crate) mod counters {
+    thread_local! {
+        /// Narrow reads of one stored file's rows for ordering ([`super::top_definitions`]) on
+        /// this thread.
+        pub(crate) static NARROW_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        /// Stored files loaded whole by [`super::file_tree`] on this thread.
+        pub(crate) static TREE_LOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -439,6 +680,108 @@ mod tests {
             assert!(!step.starts_with("SCAN"), "{step}");
             assert!(!step.contains("TEMP B-TREE"), "{step}");
         }
+        drop(conn);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A stored file of a type with a nested type and two callables, listed as `a.toy`.
+    fn narrow_fixture(name: &str) -> (std::path::PathBuf, Connection, i64) {
+        use crate::extract::{FORMAT_VERSION, Visibility};
+        use crate::index::store::BlobKey;
+        let dir =
+            std::env::temp_dir().join(format!("arch-core-narrow-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir = dir.canonicalize().unwrap();
+        let conn = super::super::schema::open(&dir.join("t.sqlite"), true).unwrap();
+        let def = |id: &str, kind, parent: Option<&str>| {
+            let d = Definition::new(id, kind, "k", id, 0..1, "", Visibility::Public);
+            match parent {
+                Some(p) => d.with_parent(p),
+                None => d,
+            }
+        };
+        let mut x = FileExtraction::new();
+        x.definitions.push(def("t:A", DefinitionKind::Type, None));
+        x.definitions
+            .push(def("t:A$In", DefinitionKind::Type, Some("t:A")));
+        x.definitions
+            .push(def("t:A$In#m", DefinitionKind::Callable, Some("t:A$In")));
+        x.definitions
+            .push(def("t:f", DefinitionKind::Callable, None));
+        let key = BlobKey {
+            hash: &[7; 20],
+            pack: "toy",
+            pack_version: 1,
+            format_version: FORMAT_VERSION,
+        };
+        let blob_id = store::insert(&conn, key, Ok(&x)).unwrap();
+        (dir, conn, blob_id)
+    }
+
+    /// The narrow read sizes each top-level definition from its rows, and checks them against
+    /// the summary counts and their own structure, with no checksum to lean on.
+    #[test]
+    fn top_definitions_size_and_check_the_rows() {
+        let (dir, conn, blob) = narrow_fixture("ok");
+        let tops = top_definitions(&conn, blob, 2, 2).unwrap();
+        let got: Vec<(&str, u32, u32)> = tops
+            .iter()
+            .map(|t| (t.id.as_str(), t.types, t.callables))
+            .collect();
+        assert_eq!(got, [("t:A", 2, 1), ("t:f", 0, 1)]);
+        assert_eq!((tops[1].ord, tops[1].kind), (3, DefinitionKind::Callable));
+        // Counts that are not the summary's.
+        assert!(matches!(
+            top_definitions(&conn, blob, 1, 3),
+            Err(IndexError::Damaged { .. })
+        ));
+        // A kind changed in the rows alone.
+        conn.execute("UPDATE defs SET kind = 0 WHERE id = 't:f'", [])
+            .unwrap();
+        let got = top_definitions(&conn, blob, 2, 2);
+        assert!(
+            matches!(&got, Err(IndexError::Damaged { message }) if message.contains("summary counts")),
+            "{got:?}"
+        );
+        conn.execute("UPDATE defs SET kind = 1 WHERE id = 't:f'", [])
+            .unwrap();
+        // A parent at or after its child.
+        for bad in [2, 5] {
+            conn.execute(
+                "UPDATE defs SET parent_ord = ?1 WHERE id = 't:A$In#m'",
+                [bad],
+            )
+            .unwrap();
+            let got = top_definitions(&conn, blob, 2, 2);
+            assert!(
+                matches!(&got, Err(IndexError::Damaged { message }) if message.contains("earlier definition")),
+                "{bad}: {got:?}"
+            );
+        }
+        conn.execute("UPDATE defs SET parent_ord = 1 WHERE id = 't:A$In#m'", [])
+            .unwrap();
+        // A gap in the keys.
+        conn.execute("UPDATE defs SET k = k + 1 WHERE id = 't:f'", [])
+            .unwrap();
+        let got = top_definitions(&conn, blob, 2, 2);
+        assert!(
+            matches!(&got, Err(IndexError::Damaged { message }) if message.contains("consecutive")),
+            "{got:?}"
+        );
+        drop(conn);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The checked file's parents come from its rows, and a row whose parent disagrees with
+    /// the loaded definitions is damage.
+    #[test]
+    fn file_tree_counts_what_is_under_each_definition() {
+        let (dir, conn, blob) = narrow_fixture("tree");
+        let mut checked = Checked::default();
+        let t = file_tree(&conn, &mut checked, blob).unwrap();
+        assert_eq!(t.parents, [None, Some(0), Some(1), None]);
+        assert_eq!(t.counts, [(2, 1), (1, 1), (0, 1), (0, 1)]);
         drop(conn);
         std::fs::remove_dir_all(&dir).unwrap();
     }

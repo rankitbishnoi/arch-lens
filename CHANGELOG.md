@@ -103,6 +103,16 @@ All notable changes to ArchLens are recorded here. The format follows
   annotation once, by node id, and a flow end names at most 16 of the tickets that plan it, with
   their total. Every answer is capped, comes from one snapshot of one branch, and reports the
   `.arch` files or container patterns it could not use instead of failing.
+- `arch-core` answers the screens below Level 1: a container's screen and each directory group
+  under it, with every chain of single-child folders folded into one box (`src/main/java/com/acme`
+  becomes one step); the types and top-level functions of a group's files; and what is declared
+  under any type or method. Each screen shows at most 30 boxes in one order (largest first, then
+  by label) and folds the rest into "N more", which pages 100 at a time and says when the branch
+  has moved on since the screen was answered. Every screen, Level 1 included, can be asked
+  against a base branch: sizes and folding then come from both, and each box says which of the
+  two it is in. A screen whose boxes would take more than 64 MiB to work out, such as a folder
+  of a very great many files, or whose container's folder tree would take more than 256 MiB, is
+  refused with an error that says so.
 - `arch-lens ui` serves the web UI built into the binary on 127.0.0.1, on a free port, and prints
   its URL. The UI is a placeholder page for now.
 - The web UI follows the system's light or dark setting. Its colours, type scale and spacing come
@@ -115,5 +125,18 @@ All notable changes to ArchLens are recorded here. The format follows
 - For contributors: installing the UI's npm packages no longer runs their install scripts
   (`ui/.npmrc`). Dependabot proposes Cargo, npm and GitHub Actions updates every week, and a
   weekly job checks the locked Rust and npm dependencies against published security advisories.
+
+### Changed
+
+- `arch-core` query answers name their fields in camelCase (`alsoIn`, `plannedBy`, `flowType`,
+  `limitFiles`) and keep their values in snake_case, as the `.arch` files do. Level 1 answers
+  carry `snapshots` (the branch asked about and the base branch) where they carried `snapshot`,
+  `level1` takes an optional base branch, and each container box says which branch it is in
+  (`presence`). Snapshots carry a `systemDigest`, and the errors gain `NoSuchGroup`, `NoSuchNode`,
+  `Stale` and `ScreenTooLarge`. A flow step's ends
+  are `exists`, `system` or `missing` (`EndStatus`), and a ticket's planned nodes and flows are
+  `exists`, `planned` or `missing` (`PlanStatus`, which replaces a planned flow's `exists` flag).
+  The Unassigned box never folds into "N more" on Level 1. A container whose id is `unassigned`,
+  or repeats an earlier container's id, is reported and claims nothing.
 
 [Unreleased]: https://github.com/rankitbishnoi/arch-lens/commits/main
