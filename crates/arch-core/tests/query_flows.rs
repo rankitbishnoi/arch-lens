@@ -9,12 +9,12 @@
 
 mod support;
 
-use arch_core::query::{Change, NodeStatus, Problem, QueryError, StepEnd};
+use arch_core::query::{Change, EndStatus, PlanStatus, Problem, QueryError, StepEnd};
 use support::index::{branch, index, open};
 use support::meaning::{indexed, with_query};
 use support::{commit_all, write};
 
-fn end(e: &StepEnd) -> (&str, NodeStatus, Option<&str>, Option<&str>, Vec<&str>) {
+fn end(e: &StepEnd) -> (&str, EndStatus, Option<&str>, Option<&str>, Vec<&str>) {
     (
         e.id.as_str(),
         e.status,
@@ -37,14 +37,14 @@ fn flow_steps_in_order_with_status() {
     let b = "services/billing/b.toy";
     assert_eq!(
         end(&steps[0].from),
-        ("sys:buyer", NodeStatus::System, None, None, vec![])
+        ("sys:buyer", EndStatus::System, None, None, vec![])
     );
     assert_eq!(steps[0].label.as_deref(), Some("POST /orders"));
     assert_eq!(
         end(&steps[0].to),
         (
             "t:Order#place",
-            NodeStatus::Exists,
+            EndStatus::Exists,
             Some(a),
             Some("sys:orders"),
             vec![]
@@ -54,7 +54,7 @@ fn flow_steps_in_order_with_status() {
         end(&steps[1].to),
         (
             "t:Invoice#pay",
-            NodeStatus::Exists,
+            EndStatus::Exists,
             Some(b),
             Some("sys:billing"),
             vec![]
@@ -72,7 +72,7 @@ fn missing_and_planned_step_is_missing_with_both_tags() {
         end(&steps[2].to),
         (
             "t:Invoice#refund",
-            NodeStatus::Missing,
+            EndStatus::Missing,
             None,
             None,
             vec!["ABC-1"]
@@ -80,7 +80,7 @@ fn missing_and_planned_step_is_missing_with_both_tags() {
     );
     assert_eq!(
         end(&steps[3].to),
-        ("t:Ghost#boo", NodeStatus::Missing, None, None, vec![])
+        ("t:Ghost#boo", EndStatus::Missing, None, None, vec![])
     );
 }
 
@@ -91,7 +91,7 @@ fn flows_load_from_module_files_and_flow_files() {
     assert_eq!(flow.file, ".arch/flows/cross.arch.json");
     assert_eq!(
         end(&flow.steps.items[0].to),
-        ("ext:pay", NodeStatus::System, None, None, vec![])
+        ("ext:pay", EndStatus::System, None, None, vec![])
     );
     let none = with_query(&dir, &mut idx, |q| q.flow(&branch("main"), "api:none"));
     assert!(
@@ -126,29 +126,29 @@ fn ticket_nodes_exist_or_planned() {
             (
                 "t:Invoice#refund",
                 Change::Add,
-                NodeStatus::Planned,
+                PlanStatus::Planned,
                 None,
                 None
             ),
             (
                 "t:Order",
                 Change::Add,
-                NodeStatus::Exists,
+                PlanStatus::Exists,
                 Some("services/orders/a.toy"),
                 Some("sys:orders")
             ),
             (
                 "t:Order#place",
                 Change::Modify,
-                NodeStatus::Exists,
+                PlanStatus::Exists,
                 Some("services/orders/a.toy"),
                 Some("sys:orders")
             ),
-            ("t:Gone#x", Change::Modify, NodeStatus::Missing, None, None),
+            ("t:Gone#x", Change::Modify, PlanStatus::Missing, None, None),
             (
                 "t:Util",
                 Change::Remove,
-                NodeStatus::Exists,
+                PlanStatus::Exists,
                 Some("lib/u.toy"),
                 None
             ),
@@ -158,13 +158,13 @@ fn ticket_nodes_exist_or_planned() {
         .flows
         .items
         .iter()
-        .map(|f| (f.id.as_str(), f.change, f.exists))
+        .map(|f| (f.id.as_str(), f.change, f.status))
         .collect();
     assert_eq!(
         flows,
         [
-            ("api:new", Change::Add, false),
-            ("api:place", Change::Modify, true)
+            ("api:new", Change::Add, PlanStatus::Planned),
+            ("api:place", Change::Modify, PlanStatus::Exists)
         ]
     );
     let none = with_query(&dir, &mut idx, |q| q.ticket(&branch("main"), "ABC-9"));
@@ -238,7 +238,7 @@ fn a_node_held_at_many_paths_is_looked_up_at_its_first_16() {
         end(to),
         (
             "t:Many",
-            NodeStatus::Exists,
+            EndStatus::Exists,
             Some("held/p00.toy"),
             None,
             vec![]
@@ -403,5 +403,64 @@ fn a_misnamed_ticket_record_never_replaces_the_real_one() {
     assert!(
         matches!(&missing, Err(QueryError::NoSuchTicket { key }) if key == "XYZ-5"),
         "{missing:?}"
+    );
+}
+
+/// A flow step's ends are generated code, a `system.json` entry or missing: never planned.
+#[test]
+fn step_ends_use_end_status() {
+    let (dir, _, mut idx) = indexed("query-end-status");
+    let flow = with_query(&dir, &mut idx, |q| q.flow(&branch("main"), "api:place")).unwrap();
+    let statuses: Vec<EndStatus> = flow
+        .steps
+        .items
+        .iter()
+        .flat_map(|s| [s.from.status, s.to.status])
+        .collect();
+    assert_eq!(
+        statuses,
+        [
+            EndStatus::System,
+            EndStatus::Exists,
+            EndStatus::Exists,
+            EndStatus::Exists,
+            EndStatus::Exists,
+            EndStatus::Missing,
+            EndStatus::Exists,
+            EndStatus::Missing,
+        ]
+    );
+}
+
+/// A planned flow follows the node rule: there is exists, an `add` that is not there is
+/// planned, and any other entry that is not there is missing.
+#[test]
+fn planned_flow_status_follows_the_node_rule() {
+    let (dir, _, mut idx) = indexed("query-planned-flow-status");
+    write(
+        &dir,
+        ".arch/tickets/ABC-3.json",
+        r#"{ "id": "ABC-3", "kind": "ticket", "title": "Flows", "plan": { "flows": {
+            "add": ["api:place", "api:new"], "modify": ["api:gone"], "remove": ["journey:buy", "api:old"]
+        } }, "result": null }"#,
+    );
+    commit_all(&dir, "flows");
+    index(&mut idx, &open(&dir), &branch("main"));
+    let t = with_query(&dir, &mut idx, |q| q.ticket(&branch("main"), "ABC-3")).unwrap();
+    let flows: Vec<_> = t
+        .flows
+        .items
+        .iter()
+        .map(|f| (f.id.as_str(), f.change, f.status))
+        .collect();
+    assert_eq!(
+        flows,
+        [
+            ("api:place", Change::Add, PlanStatus::Exists),
+            ("api:new", Change::Add, PlanStatus::Planned),
+            ("api:gone", Change::Modify, PlanStatus::Missing),
+            ("journey:buy", Change::Remove, PlanStatus::Exists),
+            ("api:old", Change::Remove, PlanStatus::Missing),
+        ]
     );
 }

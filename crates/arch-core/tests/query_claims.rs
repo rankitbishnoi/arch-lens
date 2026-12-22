@@ -16,7 +16,7 @@ use support::meaning::{indexed, with_query, write_code};
 use support::{commit_all, git, init, write};
 
 fn level1(dir: &std::path::Path, idx: &mut Index, source: &Source) -> Level1 {
-    with_query(dir, idx, |q| q.level1(source)).unwrap()
+    with_query(dir, idx, |q| q.level1(source, None)).unwrap()
 }
 
 /// (id, files, types, callables) of each box, in the order given.
@@ -81,8 +81,8 @@ fn level1_counts_each_container() {
     );
     assert!(l.containers[2].unassigned);
     assert!(l.more.is_none());
-    assert_eq!(l.snapshot.list, "refs/heads/main");
-    assert_eq!(l.snapshot.generation, idx.generation());
+    assert_eq!(l.snapshots.compare.list, "refs/heads/main");
+    assert_eq!(l.snapshots.compare.generation, idx.generation());
 }
 
 #[test]
@@ -302,7 +302,7 @@ fn level1_reads_no_definition_rows() {
 fn never_indexed_list_is_not_indexed() {
     let (dir, _, mut idx) = indexed("query-not-indexed");
     git(&dir, &["branch", "-q", "other"]);
-    let got = with_query(&dir, &mut idx, |q| q.level1(&branch("other")));
+    let got = with_query(&dir, &mut idx, |q| q.level1(&branch("other"), None));
     assert!(
         matches!(&got, Err(QueryError::NotIndexed { list }) if list == "refs/heads/other"),
         "{got:?}"
@@ -321,7 +321,10 @@ fn meaning_is_read_at_the_lists_commit() {
     );
     commit_all(&dir, "rename");
     let l = level1(&dir, &mut idx, &branch("main"));
-    assert_eq!(l.snapshot.commit.as_deref(), Some(indexed_at.as_str()));
+    assert_eq!(
+        l.snapshots.compare.commit.as_deref(),
+        Some(indexed_at.as_str())
+    );
     assert_eq!(l.containers[0].label, "Orders");
     // Indexed again, the list and its meaning move together.
     index(&mut idx, &open(&dir), &branch("main"));
@@ -339,7 +342,7 @@ fn worktree_meaning_is_read_from_disk() {
     );
     index(&mut idx, &open(&dir), &Source::Worktree);
     let l = level1(&dir, &mut idx, &Source::Worktree);
-    assert_eq!(l.snapshot.commit, None);
+    assert_eq!(l.snapshots.compare.commit, None);
     assert_eq!(l.containers[0].label, "Orders on disk");
 }
 
@@ -349,7 +352,7 @@ fn claims_cache_is_keyed_on_the_list_and_generation() {
     let handle = open(&dir);
     let mut cache = arch_core::query::QueryCache::new();
     let first = arch_core::query::Query::new(&mut idx, &handle, &mut cache)
-        .level1(&branch("main"))
+        .level1(&branch("main"), None)
         .unwrap();
     // The index is replaced, and the same commit is indexed again with no pack for its
     // files: same list, same commit, same version (versions restart), different content.
@@ -366,11 +369,20 @@ fn claims_cache_is_keyed_on_the_list_and_generation() {
         &arch_core::extract::PackRegistry::new(),
     );
     let second = arch_core::query::Query::new(&mut idx, &handle, &mut cache)
-        .level1(&branch("main"))
+        .level1(&branch("main"), None)
         .unwrap();
-    assert_ne!(second.snapshot.generation, first.snapshot.generation);
-    assert_eq!(second.snapshot.version, first.snapshot.version);
-    assert_eq!(second.snapshot.commit, first.snapshot.commit);
+    assert_ne!(
+        second.snapshots.compare.generation,
+        first.snapshots.compare.generation
+    );
+    assert_eq!(
+        second.snapshots.compare.version,
+        first.snapshots.compare.version
+    );
+    assert_eq!(
+        second.snapshots.compare.commit,
+        first.snapshots.compare.commit
+    );
     assert_eq!(counts(&first)[0], row("sys:orders", 2, 3, 2));
     assert!(
         counts(&second).iter().all(|r| r.1 == 0),
@@ -385,7 +397,7 @@ fn a_shared_cache_follows_a_list_whose_files_change_at_the_same_commit() {
     let handle = open(&dir);
     let mut cache = arch_core::query::QueryCache::new();
     let first = arch_core::query::Query::new(&mut idx, &handle, &mut cache)
-        .level1(&branch("main"))
+        .level1(&branch("main"), None)
         .unwrap();
     // The same commit indexed again with fewer paths: same commit and meaning, other files.
     // Only the list's version tells the two apart.
@@ -397,11 +409,20 @@ fn a_shared_cache_follows_a_list_whose_files_change_at_the_same_commit() {
     )
     .unwrap();
     let second = arch_core::query::Query::new(&mut idx, &handle, &mut cache)
-        .level1(&branch("main"))
+        .level1(&branch("main"), None)
         .unwrap();
-    assert_eq!(second.snapshot.commit, first.snapshot.commit);
-    assert_eq!(second.snapshot.generation, first.snapshot.generation);
-    assert_ne!(second.snapshot.version, first.snapshot.version);
+    assert_eq!(
+        second.snapshots.compare.commit,
+        first.snapshots.compare.commit
+    );
+    assert_eq!(
+        second.snapshots.compare.generation,
+        first.snapshots.compare.generation
+    );
+    assert_ne!(
+        second.snapshots.compare.version,
+        first.snapshots.compare.version
+    );
     assert_eq!(
         counts(&second),
         [
@@ -420,9 +441,9 @@ fn a_shared_cache_reads_worktree_meaning_again_once_the_list_is_indexed_again() 
     index(&mut idx, &handle, &Source::Worktree);
     let label = |idx: &mut Index, cache: &mut arch_core::query::QueryCache| {
         let l = arch_core::query::Query::new(idx, &handle, cache)
-            .level1(&Source::Worktree)
+            .level1(&Source::Worktree, None)
             .unwrap();
-        (l.snapshot.version, l.containers[0].label.clone())
+        (l.snapshots.compare.version, l.containers[0].label.clone())
     };
     let (v1, first) = label(&mut idx, &mut cache);
     assert_eq!(first, "Orders");
@@ -520,4 +541,107 @@ fn a_container_id_over_the_limit_claims_nothing_and_is_reported_once() {
         .find(|h| h.id == "t:Invoice")
         .expect("hit");
     assert_eq!(invoice.container.as_deref(), Some(kept.as_str()));
+}
+
+/// Unassigned keeps its box when the containers fold past the cap, however small it is: 29
+/// containers show beside it.
+#[test]
+fn unassigned_never_folds() {
+    let dir = init("query-unassigned-never-folds");
+    let mut containers = Vec::new();
+    for c in 0..31 {
+        for f in 0..=c + 1 {
+            write(
+                &dir,
+                &format!("d{c:02}/f{f}.toy"),
+                format!("type t:D{c}F{f} X pub 1\n"),
+            );
+        }
+        containers.push(container(
+            &format!("sys:d{c:02}"),
+            &[&format!("d{c:02}/**")],
+        ));
+    }
+    // Smaller than every container.
+    write(&dir, "loose/u.toy", "type t:Loose Loose pub 1\n");
+    write(&dir, ".arch/system.json", system_of(&containers));
+    commit_all(&dir, "base");
+    let mut idx = Index::open(folder("query-unassigned-never-folds")).unwrap();
+    index(&mut idx, &open(&dir), &branch("main"));
+    let l = level1(&dir, &mut idx, &branch("main"));
+    assert_eq!(l.containers.len(), 30);
+    assert_eq!(l.containers[28].id, "sys:d02");
+    assert_eq!(l.containers[29].id, UNASSIGNED);
+    assert!(l.containers[29].unassigned);
+    let more = l.more.expect("two containers fold");
+    assert_eq!((more.boxes, more.files, more.types), (2, 5, 5));
+}
+
+/// A container whose id is the Unassigned box's is reported, claims nothing and has no box:
+/// `unassigned` always means the code no container claims.
+#[test]
+fn a_container_named_unassigned_has_no_box() {
+    let system = system_of(&[
+        container(UNASSIGNED, &["services/**"]),
+        container("sys:billing", &["services/billing/**"]),
+    ]);
+    let (dir, mut idx) = with_system("query-reserved-container-id", Some(&system));
+    let l = level1(&dir, &mut idx, &branch("main"));
+    assert_eq!(
+        counts(&l),
+        [row(UNASSIGNED, 3, 4, 2), row("sys:billing", 1, 1, 1)]
+    );
+    assert!(l.containers[0].unassigned);
+    assert_eq!(
+        l.problems.items,
+        [Problem::ReservedContainerId {
+            container: UNASSIGNED.to_owned()
+        }]
+    );
+    // Its patterns are not read: a hit in the code it names has no container.
+    let found = with_query(&dir, &mut idx, |q| q.search(&branch("main"), "order")).unwrap();
+    let order = found.hits.iter().find(|h| h.id == "t:Order").expect("hit");
+    assert_eq!(order.container, None);
+}
+
+/// A second container with an id already used is reported, claims nothing and has no box; the
+/// first keeps its claims.
+#[test]
+fn a_duplicate_container_id_has_no_box() {
+    let system = system_of(&[
+        container("sys:a", &["services/orders/**"]),
+        container("sys:a", &["services/billing/**"]),
+    ]);
+    let (dir, mut idx) = with_system("query-duplicate-container-id", Some(&system));
+    let l = level1(&dir, &mut idx, &branch("main"));
+    assert_eq!(
+        counts(&l),
+        [row("sys:a", 2, 3, 2), row(UNASSIGNED, 2, 2, 1)]
+    );
+    assert_eq!(
+        l.problems.items,
+        [Problem::DuplicateContainer {
+            container: "sys:a".to_owned()
+        }]
+    );
+}
+
+/// Whatever `system.json` says, no two boxes on Level 1 share an id.
+#[test]
+fn level1_box_ids_are_unique() {
+    let system = system_of(&[
+        container("sys:a", &["services/orders/**"]),
+        container(UNASSIGNED, &["lib/**"]),
+        container("sys:a", &["lib/**"]),
+        container("sys:b", &["services/billing/**"]),
+        container("sys:b", &[]),
+    ]);
+    let (dir, mut idx) = with_system("query-unique-box-ids", Some(&system));
+    let l = level1(&dir, &mut idx, &branch("main"));
+    let mut ids: Vec<&str> = l.containers.iter().map(|c| c.id.as_str()).collect();
+    assert_eq!(ids.len(), 3, "{ids:?}");
+    ids.sort_unstable();
+    ids.dedup();
+    assert_eq!(ids, ["sys:a", "sys:b", UNASSIGNED]);
+    assert_eq!(l.problems.total, 3, "{:?}", l.problems);
 }

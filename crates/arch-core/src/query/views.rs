@@ -11,12 +11,11 @@ use crate::index::IndexError;
 use crate::index::lists;
 use crate::schema::Annotation;
 
-use super::claims::{Claims, Tally};
 use super::meaning::Meaning;
 use super::{
-    Capped, Change, ContainerBox, FlowSlice, FlowStep, Hit, Level1, MAX_BOXES, MAX_ITEMS,
-    MAX_PLANNED_BY, MAX_PROBLEMS, More, NodeKind, NodeStatus, PlannedFlow, PlannedNode, Prepared,
-    Problem, Query, QueryError, SearchResults, StepEnd, TicketNodes, UNASSIGNED, also_in,
+    Capped, Change, EndStatus, FlowSlice, FlowStep, Hit, MAX_ITEMS, MAX_PLANNED_BY, MAX_PROBLEMS,
+    NodeKind, PlanStatus, PlannedFlow, PlannedNode, Prepared, Problem, Query, QueryError,
+    SearchResults, StepEnd, TicketNodes, also_in, cut,
 };
 
 /// The most paths looked up for one id, in path order, from the first this many stored files
@@ -25,7 +24,7 @@ use super::{
 pub(super) const PATHS_PER_ID: usize = 16;
 
 /// Whether list `p.list` is still in the state `p` was prepared for.
-fn unchanged(conn: &Connection, p: &Prepared) -> Result<bool, IndexError> {
+pub(super) fn unchanged(conn: &Connection, p: &Prepared) -> Result<bool, IndexError> {
     same_state(conn, &p.list, &p.state)
 }
 
@@ -35,7 +34,7 @@ fn same_state(conn: &Connection, list: &str, state: &lists::ListState) -> Result
 }
 
 /// The meaning's problems, capped, followed by `more`.
-fn problems(meaning: &Meaning, more: Option<&Capped<Problem>>) -> Capped<Problem> {
+pub(super) fn problems(meaning: &Meaning, more: Option<&Capped<Problem>>) -> Capped<Problem> {
     let mut out = meaning.problems.clone();
     if let Some(more) = more {
         for p in &more.items {
@@ -45,78 +44,6 @@ fn problems(meaning: &Meaning, more: Option<&Capped<Problem>>) -> Capped<Problem
         out.total += more.total - more.items.len() as u64;
     }
     out
-}
-
-pub(super) fn level1(q: &mut Query<'_>, p: &Prepared) -> Result<Option<Level1>, QueryError> {
-    let (key, cached) = q.cached_claims(p);
-    let meaning = &p.meaning;
-    let claims = q.index.read(|conn, _| {
-        if !unchanged(conn, p)? {
-            return Ok(None);
-        }
-        match &cached {
-            Some(c) => Ok(Some(Arc::clone(c))),
-            None => Ok(Claims::build(conn, &p.list, meaning)?.map(Arc::new)),
-        }
-    })?;
-    let Some(claims) = claims else {
-        return Ok(None);
-    };
-    if cached.is_none() {
-        q.cache.keep_claims(key, Arc::clone(&claims));
-    }
-
-    let boxed = |id: &str, label: &str, kind: Option<String>, unassigned, t: Tally| ContainerBox {
-        id: id.to_owned(),
-        label: label.to_owned(),
-        kind,
-        unassigned,
-        files: t.files,
-        types: t.types,
-        callables: t.callables,
-    };
-    let mut boxes: Vec<ContainerBox> = meaning
-        .rules
-        .iter()
-        .zip(&claims.containers)
-        .map(|(r, t)| boxed(&r.id, &r.label, r.kind.clone(), false, *t))
-        .collect();
-    if claims.unassigned.files > 0 {
-        boxes.push(boxed(
-            UNASSIGNED,
-            "Unassigned",
-            None,
-            true,
-            claims.unassigned,
-        ));
-    }
-    // Largest first, then by label and id: an order no shade can change.
-    boxes.sort_by(|a, b| {
-        (b.types + b.callables)
-            .cmp(&(a.types + a.callables))
-            .then_with(|| a.label.cmp(&b.label))
-            .then_with(|| a.id.cmp(&b.id))
-    });
-    let more = (boxes.len() > MAX_BOXES).then(|| {
-        let folded = boxes.split_off(MAX_BOXES);
-        More {
-            boxes: folded.len() as u64,
-            files: folded.iter().map(|b| b.files).sum(),
-            types: folded.iter().map(|b| b.types).sum(),
-            callables: folded.iter().map(|b| b.callables).sum(),
-        }
-    });
-    let system = &meaning.system;
-    Ok(Some(Level1 {
-        snapshot: p.snapshot(),
-        actors: Capped::of(system.actors.iter().cloned(), MAX_ITEMS),
-        external: Capped::of(system.external.iter().cloned(), MAX_ITEMS),
-        infra: Capped::of(system.infra.iter().cloned(), MAX_ITEMS),
-        edges: Capped::of(system.edges.iter().cloned(), MAX_ITEMS),
-        containers: boxes,
-        more,
-        problems: problems(meaning, Some(&claims.twice)),
-    }))
 }
 
 /// Up to [`PATHS_PER_ID`] paths that hold each of `ids` in the list, in path order, taken from
@@ -142,11 +69,11 @@ fn held<'p>(paths: &'p HashMap<String, Vec<String>>, id: &str) -> &'p [String] {
 
 fn end(meaning: &Meaning, id: &str, paths: &[String]) -> StepEnd {
     let status = if !paths.is_empty() {
-        NodeStatus::Exists
+        EndStatus::Exists
     } else if meaning.system_ids.contains(id) {
-        NodeStatus::System
+        EndStatus::System
     } else {
-        NodeStatus::Missing
+        EndStatus::Missing
     };
     let path = paths.first().cloned();
     StepEnd {
@@ -195,7 +122,7 @@ pub(super) fn flow(
     let (file, flow) = meaning
         .flows
         .get(id)
-        .ok_or_else(|| QueryError::NoSuchFlow { id: id.to_owned() })?;
+        .ok_or_else(|| QueryError::NoSuchFlow { id: cut(id) })?;
     let shown = &flow.steps[..flow.steps.len().min(MAX_ITEMS)];
     let ids: Vec<&str> = shown
         .iter()
@@ -237,9 +164,7 @@ pub(super) fn ticket(
     let record = meaning
         .tickets
         .get(key)
-        .ok_or_else(|| QueryError::NoSuchTicket {
-            key: key.to_owned(),
-        })?;
+        .ok_or_else(|| QueryError::NoSuchTicket { key: cut(key) })?;
     let plan = record.plan.clone().unwrap_or_default();
     let changes = |set: &crate::schema::ChangeSet| -> Vec<(Change, String)> {
         let tag = |c: Change| move |id: &String| (c, id.clone());
@@ -265,9 +190,9 @@ pub(super) fn ticket(
                 id: id.clone(),
                 change: *change,
                 status: match (held.is_empty(), change) {
-                    (false, _) => NodeStatus::Exists,
-                    (true, Change::Add) => NodeStatus::Planned,
-                    (true, _) => NodeStatus::Missing,
+                    (false, _) => PlanStatus::Exists,
+                    (true, Change::Add) => PlanStatus::Planned,
+                    (true, _) => PlanStatus::Missing,
                 },
                 container: path
                     .as_deref()
@@ -283,7 +208,11 @@ pub(super) fn ticket(
         changes(&plan.flows)
             .into_iter()
             .map(|(change, id)| PlannedFlow {
-                exists: meaning.flows.contains_key(&id),
+                status: match (meaning.flows.contains_key(&id), change) {
+                    (true, _) => PlanStatus::Exists,
+                    (false, Change::Add) => PlanStatus::Planned,
+                    (false, _) => PlanStatus::Missing,
+                },
                 id,
                 change,
             }),

@@ -198,3 +198,135 @@ fn a_file_without_this_versions_columns_is_damage() {
         rebuilt_once(&at, &mut idx, before);
     }
 }
+
+/// The fixture's repository and index folder, for the screens' narrow read of definition rows.
+fn screened(name: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+    let dir = init(name);
+    write(
+        &dir,
+        "a.toy",
+        "type t:Alpha Alpha pub 3\nfn t:Alpha#run run pub 3 run() parent=t:Alpha\n",
+    );
+    write(&dir, "b.toy", "type t:Beta Beta pub 1\n");
+    commit_all(&dir, "base");
+    let at = folder(name);
+    index(&mut Index::open(&at).unwrap(), &open(&dir), &branch("main"));
+    (dir, at)
+}
+
+/// The Unassigned screen, which orders `a.toy` and `b.toy` by a narrow read of their rows and
+/// then loads both, with a fresh query cache on `idx`'s connection.
+fn unassigned_screen(
+    dir: &std::path::Path,
+    idx: &mut Index,
+) -> Result<arch_core::query::GroupScreen, arch_core::index::IndexError> {
+    let handle = open(dir);
+    let mut cache = arch_core::query::QueryCache::new();
+    arch_core::query::Query::new(idx, &handle, &mut cache)
+        .group(&branch("main"), arch_core::query::UNASSIGNED, None, None)
+        .map_err(|e| match e {
+            arch_core::query::QueryError::Index(e) => e,
+            other => panic!("{other:?}"),
+        })
+}
+
+/// On a connection that has already checked both files (so their checksum is not computed
+/// again), a kind that no longer matches the summary counts is caught by the narrow read.
+#[test]
+fn type_rows_that_disagree_with_the_summary_are_damage() {
+    let (dir, at) = screened("index-damage-narrow-counts");
+    let mut idx = Index::open(&at).unwrap();
+    assert_eq!(unassigned_screen(&dir, &mut idx).unwrap().boxes.len(), 2);
+    raw(&at)
+        .execute("UPDATE defs SET kind = 0 WHERE id = 't:Alpha#run'", [])
+        .unwrap();
+    let before = generation(&at);
+    let first = settled(|| unassigned_screen(&dir, &mut idx));
+    assert!(is_rebuilt(&first), "{first:?}");
+    assert_eq!(generation(&at), before + 1);
+}
+
+/// A row moved to another parent changes the order, and the file it is in is then shown and
+/// loaded whole, whose checksum covers every parent.
+#[test]
+fn a_reparented_row_in_a_shown_file_is_damage() {
+    let (dir, at) = screened("index-damage-narrow-reparented");
+    raw(&at)
+        .execute(
+            "UPDATE defs SET parent_ord = NULL WHERE id = 't:Alpha#run'",
+            [],
+        )
+        .unwrap();
+    let mut idx = Index::open(&at).unwrap();
+    let before = generation(&at);
+    let first = settled(|| unassigned_screen(&dir, &mut idx));
+    assert!(is_rebuilt(&first), "{first:?}");
+    assert_eq!(generation(&at), before + 1);
+}
+
+/// A parent at or after its child is caught by the narrow read itself, checksum or not.
+#[test]
+fn a_parent_after_its_child_is_damage() {
+    let (dir, at) = screened("index-damage-narrow-parent");
+    let mut idx = Index::open(&at).unwrap();
+    assert!(unassigned_screen(&dir, &mut idx).is_ok());
+    raw(&at)
+        .execute(
+            "UPDATE defs SET parent_ord = 1 WHERE id = 't:Alpha#run'",
+            [],
+        )
+        .unwrap();
+    let before = generation(&at);
+    let first = settled(|| unassigned_screen(&dir, &mut idx));
+    assert!(is_rebuilt(&first), "{first:?}");
+    assert_eq!(generation(&at), before + 1);
+}
+
+/// A box in both lists from two different stored files is checked in both: a label changed in
+/// the base list's rows alone is damage once its box is shown.
+#[test]
+fn a_box_in_both_lists_is_checked_in_the_base_list_too() {
+    let dir = init("index-damage-narrow-base");
+    write(
+        &dir,
+        "a.toy",
+        "type t:Alpha Alpha pub 3\nfn t:Alpha#run run pub 3 run() parent=t:Alpha\n",
+    );
+    commit_all(&dir, "base");
+    support::git(&dir, &["branch", "base"]);
+    write(&dir, "a.toy", "type t:Alpha Alpha pub 3\n");
+    commit_all(&dir, "main");
+    let at = folder("index-damage-narrow-base");
+    let mut idx = Index::open(&at).unwrap();
+    index(&mut idx, &open(&dir), &branch("main"));
+    index(&mut idx, &open(&dir), &branch("base"));
+    let screen = |idx: &mut Index| {
+        let handle = open(&dir);
+        let mut cache = arch_core::query::QueryCache::new();
+        arch_core::query::Query::new(idx, &handle, &mut cache)
+            .group(
+                &branch("main"),
+                arch_core::query::UNASSIGNED,
+                None,
+                Some(&branch("base")),
+            )
+            .map_err(|e| match e {
+                arch_core::query::QueryError::Index(e) => e,
+                other => panic!("{other:?}"),
+            })
+    };
+    // Both files are checked on this connection, so their checksums are not computed again.
+    assert_eq!(screen(&mut idx).unwrap().boxes.len(), 1);
+    raw(&at)
+        .execute(
+            "UPDATE defs SET label = 'Alphb' WHERE id = 't:Alpha' AND k >> 24 = \
+             (SELECT f.blob_id FROM ref_files f JOIN refs r ON r.ref_id = f.ref_id \
+              WHERE r.name = 'refs/heads/base' AND f.path = 'a.toy')",
+            [],
+        )
+        .unwrap();
+    let before = generation(&at);
+    let first = settled(|| screen(&mut idx));
+    assert!(is_rebuilt(&first), "{first:?}");
+    assert_eq!(generation(&at), before + 1);
+}

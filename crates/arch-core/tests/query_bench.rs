@@ -1,0 +1,527 @@
+//! The query layer at full scale: a million definitions in 50,000 files, timed cold (a fresh
+//! index connection and query cache for every sample) and warm (one cache, many calls), and
+//! once more beside an indexing writer. Slow; run by hand in release, and its figures go into
+//! 09 · Tech Stack and Resource Budget:
+//! `cargo test -p arch-core --locked --release --test query_bench -- --ignored --nocapture`.
+
+#![allow(
+    clippy::disallowed_methods,
+    reason = "the fixture is built with git; the queries under test are not"
+)]
+
+mod support;
+
+use std::io::Write as _;
+use std::path::Path;
+use std::process::Stdio;
+use std::time::{Duration, Instant};
+
+use arch_core::git_reader::PathFilter;
+use arch_core::index::Index;
+use arch_core::query::{Query, QueryCache, ScreenRef, Snapshots};
+use support::index::{branch, folder, open, registry};
+use support::{git, git_command, init};
+
+/// Files and directories of the main corpus.
+const FILES: usize = 50_000;
+const SPREAD_DIRS: usize = 2_000;
+const CLASSES_200: usize = 200;
+const FLAT_5K: usize = 5_000;
+const FLAT_50K: usize = 50_000;
+const CONTAINERS: usize = 20;
+const COLD_SAMPLES: usize = 30;
+const WARM_CALLS: usize = 1_000;
+
+/// One fast-import stream that writes commits with inline files.
+struct Stream {
+    out: Vec<u8>,
+    mark: usize,
+}
+
+impl Stream {
+    fn new() -> Self {
+        Stream {
+            out: Vec::new(),
+            mark: 0,
+        }
+    }
+
+    fn commit(&mut self, branch: &str, from: Option<&str>, files: &[(String, String)]) {
+        self.mark += 1;
+        let message = format!("{branch} {}", self.mark);
+        write!(
+            self.out,
+            "commit refs/heads/{branch}\nmark :{}\ncommitter Fixture <fixture@example.com> 1767225600 +0000\ndata {}\n{message}\n",
+            self.mark,
+            message.len()
+        )
+        .unwrap();
+        if let Some(from) = from {
+            writeln!(self.out, "from {from}").unwrap();
+        }
+        for (path, text) in files {
+            write!(
+                self.out,
+                "M 100644 inline {path}\ndata {}\n{text}\n",
+                text.len()
+            )
+            .unwrap();
+        }
+    }
+
+    fn run(self, dir: &Path) {
+        let mut child = git_command(dir)
+            .args(["fast-import", "--quiet"])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(&self.out).unwrap();
+        assert!(child.wait().unwrap().success());
+    }
+}
+
+/// The package directory of spread directory `d`, and the container that claims it (`None`
+/// for the unclaimed `tools` folders).
+fn spread_dir(d: usize) -> (String, Option<usize>) {
+    let n = d % (CONTAINERS - 1);
+    if n == CONTAINERS - 2 {
+        (format!("tools/t{d}/src/main/java/com/acme/m{d}"), None)
+    } else {
+        (format!("svc{n}/src/main/java/com/acme/m{d}"), Some(n))
+    }
+}
+
+/// A class of 20 definitions: the type and 19 members, one in ten with a nested type among
+/// them.
+fn class(id: &str, label: &str, nested: bool) -> String {
+    let mut text = format!("type {id} {label} pub 30\n");
+    let members = if nested { 18 } else { 19 };
+    if nested {
+        text.push_str(&format!("type {id}$In In pub 20 parent={id}\n"));
+    }
+    for m in 0..members {
+        text.push_str(&format!("fn {id}#m{m} m{m} pub 29 m{m}() parent={id}\n"));
+    }
+    text
+}
+
+/// The main corpus: (path, text) of every code file, and each class's id.
+fn corpus() -> (Vec<(String, String)>, Vec<String>) {
+    let mut files = Vec::with_capacity(FILES);
+    let mut ids = Vec::with_capacity(FILES);
+    let mut add = |dir: &str, f: usize, files: &mut Vec<(String, String)>| {
+        let pkg = dir.replace('/', ".");
+        let id = format!("t:{pkg}.C{f}");
+        files.push((
+            format!("{dir}/C{f}.toy"),
+            class(&id, &format!("C{f}"), f.is_multiple_of(10)),
+        ));
+        ids.push(id);
+    };
+    for f in 0..CLASSES_200 {
+        add("big200/src/com/acme/two", f, &mut files);
+    }
+    for f in 0..FLAT_5K {
+        add("flat5k/src/com/acme/flat", f, &mut files);
+    }
+    let spread = FILES - CLASSES_200 - FLAT_5K;
+    for f in 0..spread {
+        let (dir, _) = spread_dir(f % SPREAD_DIRS);
+        add(&dir, f, &mut files);
+    }
+    (files, ids)
+}
+
+fn system(with_flat: bool) -> String {
+    let mut containers = vec![
+        r#"{ "id": "c:two", "label": "Two hundred", "paths": ["big200/**"] }"#.to_owned(),
+        r#"{ "id": "c:flat5k", "label": "Flat 5k", "paths": ["flat5k/**"] }"#.to_owned(),
+    ];
+    for n in 0..CONTAINERS - 2 {
+        containers.push(format!(
+            r#"{{ "id": "c:svc{n}", "label": "Service {n}", "paths": ["svc{n}/**"] }}"#
+        ));
+    }
+    if with_flat {
+        containers.push(
+            r#"{ "id": "c:flat50k", "label": "Flat 50k", "paths": ["flat50k/**"] }"#.to_owned(),
+        );
+    }
+    format!(r#"{{ "containers": [{}] }}"#, containers.join(",\n"))
+}
+
+/// 1,000 annotations in module files, 20 flows of 200 steps, 100 ticket records of 50 nodes.
+fn meaning(ids: &[String]) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for n in 0..CONTAINERS - 2 {
+        let annotated: Vec<String> = ids
+            .iter()
+            .filter(|id| id.starts_with(&format!("t:svc{n}.")))
+            .take(56)
+            .map(|id| format!(r#""{id}": {{ "description": "Annotated {id}", "tags": ["core"] }}"#))
+            .collect();
+        out.push((
+            format!("svc{n}/.arch.json"),
+            format!(
+                r#"{{ "module": "svc{n}", "annotations": {{ {} }} }}"#,
+                annotated.join(", ")
+            ),
+        ));
+    }
+    for f in 0..20 {
+        let steps: Vec<String> = (0..200)
+            .map(|s| {
+                let a = &ids[(f * 997 + s * 31) % ids.len()];
+                let b = &ids[(f * 991 + s * 37 + 1) % ids.len()];
+                format!(r#"{{ "from": "{a}#m1", "to": "{b}" }}"#)
+            })
+            .collect();
+        out.push((
+            format!(".arch/flows/f{f:02}.arch.json"),
+            format!(
+                r#"{{ "flows": [{{ "id": "api:f{f}", "type": "api", "steps": [{}] }}] }}"#,
+                steps.join(", ")
+            ),
+        ));
+    }
+    for t in 0..100 {
+        let nodes: Vec<String> = (0..50)
+            .map(|i| format!("\"{}\"", ids[(t * 499 + i * 101) % ids.len()]))
+            .collect();
+        out.push((
+            format!(".arch/tickets/BEN-{t}.json"),
+            format!(
+                r#"{{ "id": "BEN-{t}", "kind": "ticket", "title": "Bench {t}", "plan": {{ "nodes": {{ "modify": [{}] }} }}, "result": null }}"#,
+                nodes.join(", ")
+            ),
+        ));
+    }
+    out
+}
+
+/// p50, p99 and the largest of `samples`.
+fn stats(mut samples: Vec<Duration>) -> (Duration, Duration, Duration) {
+    samples.sort_unstable();
+    let n = samples.len();
+    (
+        samples[n / 2],
+        samples[(n * 99 / 100).min(n - 1)],
+        samples[n - 1],
+    )
+}
+
+fn ms(d: Duration) -> String {
+    format!("{:.1}", d.as_secs_f64() * 1000.0)
+}
+
+fn load_average() -> String {
+    std::process::Command::new("sysctl")
+        .args(["-n", "vm.loadavg"])
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .or_else(|| std::fs::read_to_string("/proc/loadavg").ok())
+        .unwrap_or_else(|| "unknown".to_owned())
+}
+
+/// One call to time: what it asks, given a fresh or shared query.
+type Call<'a> = Box<dyn Fn(&mut Query<'_>, usize) + 'a>;
+
+#[test]
+#[ignore = "slow: the query layer at a million definitions"]
+fn full_scale() {
+    let dir = init("query-bench-full-scale");
+    let (code, ids) = corpus();
+    let meaning_files = meaning(&ids);
+    let mut main_files = code.clone();
+    main_files.extend(meaning_files.iter().cloned());
+    main_files.push((".arch/system.json".to_owned(), system(false)));
+    // The base list: the same tree with 500 classes one member short.
+    let mut base_files = main_files.clone();
+    for (path, text) in base_files.iter_mut().take(5_200).skip(4_700) {
+        assert!(path.ends_with(".toy"));
+        let cut = text.trim_end().rfind('\n').unwrap();
+        text.truncate(cut + 1);
+    }
+    let mut flat = Vec::with_capacity(FLAT_50K + 1);
+    for i in 0..FLAT_50K {
+        flat.push((
+            format!("flat50k/F{i:05}.toy"),
+            format!("type t:flat.F{i} F{i} pub 2\nfn t:flat.F{i}#run run pub 1 run() parent=t:flat.F{i}\n"),
+        ));
+    }
+    flat.push((".arch/system.json".to_owned(), system(true)));
+    // Writer branches: 2,000 files each, indexed in turn beside the queries.
+    let mut stream = Stream::new();
+    stream.commit("base", None, &base_files);
+    stream.commit("main", Some("refs/heads/base"), &main_files[4_700..5_200]);
+    stream.commit("flat", Some("refs/heads/main"), &flat);
+    for w in 0..4 {
+        let files: Vec<(String, String)> = (0..2_000)
+            .map(|i| {
+                (
+                    format!("w/W{w}F{i}.toy"),
+                    class(&format!("t:w{w}.F{i}"), &format!("F{i}"), false),
+                )
+            })
+            .collect();
+        stream.commit(&format!("w{w}"), None, &files);
+    }
+    let started = Instant::now();
+    stream.run(&dir);
+    git(&dir, &["checkout", "-q", "main"]);
+    println!("fixture written in {:?}", started.elapsed());
+
+    let at = folder("query-bench-full-scale");
+    let handle = open(&dir);
+    {
+        let mut idx = Index::open(&at).unwrap();
+        for name in ["main", "base", "flat"] {
+            let started = Instant::now();
+            let report = idx
+                .index_source(&handle, &branch(name), &PathFilter::all(), &registry())
+                .unwrap();
+            println!(
+                "indexed {name}: {} parsed in {:?}",
+                report.parsed,
+                started.elapsed()
+            );
+        }
+    }
+
+    let main = branch("main");
+    let base = branch("base");
+    let flat_list = branch("flat");
+    let typical = spread_dir(7).0;
+    let typical_container = format!("c:svc{}", spread_dir(7).1.expect("claimed"));
+    let flat5k_snap: Snapshots = {
+        let mut idx = Index::open(&at).unwrap();
+        let mut cache = QueryCache::new();
+        Query::new(&mut idx, &handle, &mut cache)
+            .group(&main, "c:flat5k", None, None)
+            .unwrap()
+            .snapshots
+    };
+    let flat5k_ref = ScreenRef::Group {
+        container: "c:flat5k".to_owned(),
+        dir: Some("flat5k/src/com/acme/flat".to_owned()),
+    };
+    let last_page = ((FLAT_5K - 30) / 100 * 100) as u64;
+
+    let pick = |i: usize| ids[(i * 7_919) % ids.len()].clone();
+    let calls: Vec<(&str, Call)> = vec![
+        (
+            "level1",
+            Box::new(|q, _| {
+                let l = q.level1(&main, None).unwrap();
+                // 18 service containers, the two flat ones and the unclaimed `tools` folders.
+                assert_eq!(l.containers.len(), CONTAINERS + 1);
+            }),
+        ),
+        (
+            "level1 + base",
+            Box::new(|q, _| drop(q.level1(&main, Some(&base)).unwrap())),
+        ),
+        (
+            "group: container top (c:svc3)",
+            Box::new(|q, _| drop(q.group(&main, "c:svc3", None, None).unwrap())),
+        ),
+        (
+            "group: typical directory (22 files)",
+            Box::new(|q, i| {
+                // Cold: always directory 7; warm: a different one each call.
+                let d = if i == usize::MAX {
+                    7
+                } else {
+                    (i * 13) % SPREAD_DIRS
+                };
+                let (dir, owner) = spread_dir(d);
+                let container = owner.map_or_else(
+                    || arch_core::query::UNASSIGNED.to_owned(),
+                    |n| format!("c:svc{n}"),
+                );
+                drop(q.group(&main, &container, Some(&dir), None).unwrap())
+            }),
+        ),
+        (
+            "group: typical directory + base",
+            Box::new(|q, _| {
+                drop(
+                    q.group(&main, &typical_container, Some(&typical), Some(&base))
+                        .unwrap(),
+                )
+            }),
+        ),
+        (
+            "group: 200-class container",
+            Box::new(|q, _| {
+                let g = q.group(&main, "c:two", None, None).unwrap();
+                assert_eq!(g.boxes.len(), 30);
+                assert_eq!(g.more.map(|m| m.boxes), Some(CLASSES_200 as u64 - 30));
+            }),
+        ),
+        (
+            "group: 5,000-file directory",
+            Box::new(|q, _| {
+                let g = q.group(&main, "c:flat5k", None, None).unwrap();
+                assert_eq!(g.more.map(|m| m.boxes), Some(FLAT_5K as u64 - 30));
+            }),
+        ),
+        (
+            "group: 50,000-file directory",
+            Box::new(|q, _| {
+                let g = q.group(&flat_list, "c:flat50k", None, None).unwrap();
+                assert_eq!(g.more.map(|m| m.boxes), Some(FLAT_50K as u64 - 30));
+            }),
+        ),
+        (
+            "members: a class",
+            Box::new(|q, i| {
+                let id = if i == usize::MAX { pick(3) } else { pick(i) };
+                drop(q.members(&main, &id, None).unwrap())
+            }),
+        ),
+        (
+            "members: a class + base",
+            Box::new(|q, _| drop(q.members(&main, &pick(3), Some(&base)).unwrap())),
+        ),
+        (
+            "more: 5,000-file directory, first page",
+            Box::new(|q, _| {
+                let page = q.more(&main, None, &flat5k_snap, &flat5k_ref, 0).unwrap();
+                assert_eq!(page.boxes.len(), 100);
+            }),
+        ),
+        (
+            "more: 5,000-file directory, last page",
+            Box::new(|q, _| {
+                drop(
+                    q.more(&main, None, &flat5k_snap, &flat5k_ref, last_page)
+                        .unwrap(),
+                )
+            }),
+        ),
+        (
+            "flow (200 steps)",
+            Box::new(|q, i| {
+                let f = if i == usize::MAX { 0 } else { i % 20 };
+                drop(q.flow(&main, &format!("api:f{f}")).unwrap())
+            }),
+        ),
+        (
+            "ticket (50 nodes)",
+            Box::new(|q, i| {
+                let t = if i == usize::MAX { 0 } else { i % 100 };
+                drop(q.ticket(&main, &format!("BEN-{t}")).unwrap())
+            }),
+        ),
+        (
+            "search",
+            Box::new(|q, i| {
+                let word = if i == usize::MAX {
+                    "m3".to_owned()
+                } else {
+                    format!("C{}", i * 37 % 1000)
+                };
+                drop(q.search(&main, &word).unwrap())
+            }),
+        ),
+    ];
+
+    let cold = |call: &Call| -> (Duration, Duration, Duration) {
+        let mut samples = Vec::with_capacity(COLD_SAMPLES);
+        for _ in 0..COLD_SAMPLES {
+            let mut idx = Index::open(&at).unwrap();
+            let mut cache = QueryCache::new();
+            let mut q = Query::new(&mut idx, &handle, &mut cache);
+            let t = Instant::now();
+            call(&mut q, usize::MAX);
+            samples.push(t.elapsed());
+        }
+        stats(samples)
+    };
+    // Also what the cache holds after the warm calls, in MB.
+    let warm = |call: &Call| -> (Duration, Duration, Duration, f64) {
+        let mut idx = Index::open(&at).unwrap();
+        let mut cache = QueryCache::new();
+        let mut q = Query::new(&mut idx, &handle, &mut cache);
+        call(&mut q, usize::MAX);
+        let mut samples = Vec::with_capacity(WARM_CALLS);
+        for i in 0..WARM_CALLS {
+            let t = Instant::now();
+            call(&mut q, i);
+            samples.push(t.elapsed());
+        }
+        let (p50, p99, max) = stats(samples);
+        (p50, p99, max, cache.bytes() as f64 / 1e6)
+    };
+
+    println!("load average before: {}", load_average());
+    println!(
+        "{:<42} {:>24} {:>24} {:>10}",
+        "query", "cold p50/p99/max ms", "warm p50/p99/max ms", "cache MB"
+    );
+    for (label, call) in &calls {
+        let c = cold(call);
+        let w = warm(call);
+        println!(
+            "{label:<42} {:>24} {:>24} {:>10.1}",
+            format!("{}/{}/{}", ms(c.0), ms(c.1), ms(c.2)),
+            format!("{}/{}/{}", ms(w.0), ms(w.1), ms(w.2)),
+            w.3
+        );
+    }
+    println!("load average after: {}", load_average());
+
+    // Once more beside a writer indexing other branches in turn. The writer stops however the
+    // scope ends, so a failed query fails the test rather than leaving it running.
+    struct Stop<'s>(&'s std::sync::atomic::AtomicBool);
+    impl Drop for Stop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|s| {
+        let guard = Stop(&stop);
+        let writer = s.spawn(|| {
+            let mut idx = Index::open(&at).unwrap();
+            let handle = open(&dir);
+            let mut runs = 0;
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                let w = runs % 4;
+                idx.index_source(
+                    &handle,
+                    &branch(&format!("w{w}")),
+                    &PathFilter::all(),
+                    &registry(),
+                )
+                .unwrap();
+                runs += 1;
+            }
+            runs
+        });
+        println!("beside a writer (load average {}):", load_average());
+        for (label, call) in calls.iter().filter(|(l, _)| {
+            [
+                "level1",
+                "group: typical directory (22 files)",
+                "group: 5,000-file directory",
+                "members: a class",
+                "search",
+            ]
+            .contains(l)
+        }) {
+            let c = cold(call);
+            let w = warm(call);
+            println!(
+                "{label:<42} {:>24} {:>24}",
+                format!("{}/{}/{}", ms(c.0), ms(c.1), ms(c.2)),
+                format!("{}/{}/{}", ms(w.0), ms(w.1), ms(w.2))
+            );
+        }
+        drop(guard);
+        println!("writer runs: {}", writer.join().unwrap());
+    });
+}

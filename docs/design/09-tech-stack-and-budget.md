@@ -775,13 +775,73 @@ from a shorter extra run (2 alternating runs, 10 repetitions per query).
 **Not proven:** the corpus has only 238 distinct terms, so the large-repo benchmark re-measures
 the prefix-index gain and size.
 
+### Query layer (measured 2026-12-22)
+
+**What was measured:** the screens of `arch_core::query` over the index benchmark's corpus: 50,000
+files of one class and 19 members each (1,000,000 definitions; one file in ten has a nested type
+among them), in one directory of 200 files, one of 5,000, and about 2,000 directories of 22 files.
+`system.json` has 20 containers; the meaning has 1,000 annotations, 20 flows of 200 steps and 100
+ticket records of 50 nodes. A second list adds a 50,000-file flat directory (100,000 files in that
+list). The base list for the "+ base" rows is the same tree with 500 classes one member short.
+`crates/arch-core/tests/query_bench.rs::full_scale`, release build, M3 Pro (11 cores, 18 GB), macOS
+27.3, toy pack.
+
+**Cold** is 30 samples, each on a fresh index connection and query cache (the OS file cache is
+warm), so it includes reading the meaning files from git and working out the claims of the whole
+list. **Warm** is 1,000 calls on one cache, on a different key each call where the row allows it.
+Times in ms, p50 / p99 / max. The machine was shared with another build: load average 16 to 50
+during the run below (a first run at 47 to 88 was 20 to 60% slower and is not shown).
+
+| Query | Cold | Warm |
+|---|---|---|
+| Level 1 | 120 / 240 / 240 | 0.1 / 0.1 / 0.5 |
+| Level 1 + base | 229 / 370 / 370 | 0.1 / 0.2 / 0.5 |
+| Group: a container's top | 112 / 182 / 182 | 0.1 / 0.1 / 0.2 |
+| Group: a 22-file directory | 116 / 163 / 163 | 1.9 / 2.4 / 3.4 |
+| Group: a 22-file directory + base | 239 / 310 / 310 | 1.4 / 2.2 / 2.6 |
+| Group: the 200-class container | 115 / 157 / 157 | 1.7 / 3.3 / 15.8 |
+| Group: the 5,000-file directory | 143 / 170 / 170 | 1.6 / 1.8 / 2.5 |
+| Group: the 50,000-file directory | 258 / 280 / 280 | 0.6 / 0.7 / 0.9 |
+| Members of a class | 68 / 72 / 72 | 0.3 / 0.4 / 1.3 |
+| Members of a class + base | 133 / 139 / 139 | 0.3 / 0.4 / 0.6 |
+| More: 5,000-file directory, first page | 145 / 156 / 156 | 5.2 / 29.8 / 100.2 |
+| More: 5,000-file directory, last page | 145 / 270 / 270 | 3.7 / 7.3 / 8.5 |
+| Flow (200 steps) | 81 / 89 / 89 | 12.9 / 19.1 / 81.3 |
+| Ticket (50 nodes) | 68 / 220 / 220 | 1.7 / 2.1 / 3.7 |
+| Search | 188 / 371 / 371 | 112 / 234 / 335 |
+
+Beside a writer indexing other branches in turn (load 35 to 50): Level 1 156 / 266 cold, a 22-file
+directory 146 / 357, the 5,000-file directory 188 / 270, members 78 / 92; warm p99 under 28 ms.
+
+**Reading the figures:**
+
+- Most of a cold call is fixed: reading the meaning (about 65 ms, the members row) and, for a
+  screen, the claims of every file in the list (about 50 ms more at 50,000 files). Both are kept
+  in the query cache, so a second screen on the same list costs the warm column.
+- A flat directory adds its narrow read on the first call only: about 30 ms for 5,000 files over a
+  container's top. The 50,000-file row also works out claims over a list of 100,000 files.
+- Both flat directories are over 150 ms at p99 cold (for scale: the canvas layout's per-screen
+  target, decision log 31, is 150 ms at p95), but so are Level 1 and a 22-file directory on this loaded
+  machine; a quiet run is needed before a cap is decided.
+- With a base list, a cold call reads two meanings and two lists' claims: about twice the time.
+- Search misses its target. Decision log O9g asks for p99 under 50 ms and worst under 100 ms at
+  1M definitions; through the query layer it measured 234 ms p99 and 335 ms worst warm, and 371
+  ms p99 cold (under load, as above). The index's own search is about 0.2 ms (Text search
+  above), so the cost is most likely in looking up each hit's paths and containers, which the
+  query layer adds; not confirmed. Tracked as its own backlog item, with a quiet-machine run.
+
+**Not measured:** Linux; a quiet machine; real Java repositories (the toy pack's ids are short);
+memory per cache entry. The benchmark checks each answer's box counts and prints what the cache
+holds; no run of it on a quiet machine yet. These figures predate the per-screen budget (64 MiB)
+and the tree budget (256 MiB).
+
 ## Resource budget (revised)
 
 | Item | Target |
 |---|---|
 | Idle CPU | **0%**: hard requirement. Work happens only on file events or requests |
 | Target repo size | **50k+ source files** (owner decision). Benchmarked on a ~2.4k-file private Java service and ~10k and 20k–40k-file public Java repos |
-| RAM (`ui`, `mcp`) | Tens of MB at any repo size: the graph lives in the index, memory holds only the current view. Listing a source, and parsing a large file, pass that for a moment: see "What reading costs" below. Measured and reported |
+| RAM (`ui`, `mcp`) | Tens of MB at any repo size: the graph lives in the index, memory holds only the current view. Listing a source, and parsing a large file, pass that for a moment: see "What reading costs" below. The query layer has its own ceilings: one screen's boxes at most 64 MiB while they are worked out, a container's directory tree at most 256 MiB, and the query cache about 64 MiB of claims and trees between calls (plus what the last call used). These are counted bytes; resident memory can be 1.5 to 3 times as much for trees of many small directories, not yet measured. Measured and reported |
 | First open of a repo | Parse every file in parallel, once (rough guess: seconds for ~2k files, 1–3 minutes for 50k), with progress shown |
 | Disk | Index size grows with the repo (rough guess: hundreds of MB at 50k files), plus up to 256 MB of WAL while indexing; reported, and cleanable with a command |
 | Re-open / switch ref | Only changed blobs parsed |

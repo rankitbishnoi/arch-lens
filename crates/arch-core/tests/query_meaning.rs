@@ -90,7 +90,7 @@ fn unparsable_file_is_a_problem_not_an_error() {
     );
     commit_all(&dir, "broken");
     index(&mut idx, &open(&dir), &branch("main"));
-    let l = with_query(&dir, &mut idx, |q| q.level1(&branch("main"))).unwrap();
+    let l = with_query(&dir, &mut idx, |q| q.level1(&branch("main"), None)).unwrap();
     let files: Vec<&str> = l
         .problems
         .items
@@ -121,7 +121,7 @@ fn problems_are_capped_with_their_true_total() {
     );
     commit_all(&dir, "duplicates");
     index(&mut idx, &open(&dir), &branch("main"));
-    let l = with_query(&dir, &mut idx, |q| q.level1(&branch("main"))).unwrap();
+    let l = with_query(&dir, &mut idx, |q| q.level1(&branch("main"), None)).unwrap();
     // 149 duplicate flows from the meaning, then the fixture's one path claimed twice.
     assert_eq!(l.problems.total, 150);
     assert_eq!(l.problems.items.len(), arch_core::query::MAX_PROBLEMS);
@@ -148,7 +148,7 @@ fn meaning_past_the_budget_is_left_out_and_reported() {
     }
     commit_all(&dir, "big");
     index(&mut idx, &open(&dir), &branch("main"));
-    let l = with_query(&dir, &mut idx, |q| q.level1(&branch("main"))).unwrap();
+    let l = with_query(&dir, &mut idx, |q| q.level1(&branch("main"), None)).unwrap();
     // 16 MiB holds 17 of the large files (the last may go past it); the other 3, then the
     // orders module file and the ticket record after them, are left out.
     let too_many: Vec<&Problem> = l
