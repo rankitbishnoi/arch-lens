@@ -877,7 +877,7 @@ fn check(
     }
 }
 
-fn node_kind(kind: DefinitionKind) -> NodeKind {
+pub(super) fn node_kind(kind: DefinitionKind) -> NodeKind {
     match kind {
         DefinitionKind::Type => NodeKind::Type,
         DefinitionKind::Callable => NodeKind::Callable,

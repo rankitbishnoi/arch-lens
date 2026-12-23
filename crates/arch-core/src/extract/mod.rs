@@ -70,6 +70,7 @@ pub use model::{
     InvalidBodyHash, Problem, TypeRef, Visibility,
 };
 pub use pack::LanguagePack;
+pub(crate) use registry::extension;
 pub use registry::{PackRegistry, PackStamp};
 pub use run::{
     FileOutcome, FileResult, InMemoryRun, OutcomeCounts, ReadFailure, SourcePlan, extract_entry,

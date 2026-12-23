@@ -1,6 +1,6 @@
 //! Files in a commit's tree, and tree-to-tree changes.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
 
 use gix::ObjectId;
@@ -21,6 +21,15 @@ pub(crate) enum BlobChange {
     Modified(String, BlobId, BlobId),
 }
 
+/// What a walk over the changes between two trees did not pass on.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct LeftOut {
+    /// Files whose path is not valid UTF-8.
+    pub(crate) skipped: usize,
+    /// Changes with a symbolic link or a submodule on a side.
+    pub(crate) links: usize,
+}
+
 impl ReaderHandle {
     pub(crate) fn tree_files(
         &self,
@@ -28,7 +37,7 @@ impl ReaderHandle {
         filter: &PathFilter,
     ) -> Result<FileList, Error> {
         let mut entries = Vec::new();
-        let skipped = self.diff_trees(None, Some(commit), |change| {
+        let LeftOut { skipped, .. } = self.diff_trees(None, Some(commit), |change| {
             if let BlobChange::Added(path, id) = change
                 && filter.matches(&path)
             {
@@ -100,19 +109,95 @@ impl ReaderHandle {
 
     /// The root tree of `commit`, unless it is over the ceiling for a whole listing.
     fn root_tree(&self, commit: CommitId) -> Result<gix::Tree<'_>, Error> {
-        let id = self
+        self.tree(self.root_tree_id(commit)?)
+    }
+
+    fn root_tree_id(&self, commit: CommitId) -> Result<ObjectId, Error> {
+        Ok(self
             .repo
             .find_commit(commit.to_gix())
             .map_err(Error::object)?
             .tree_id()
             .map_err(Error::object)?
-            .detach();
+            .detach())
+    }
+
+    /// The tree `id`, unless it is over the ceiling for a whole listing.
+    fn tree(&self, id: ObjectId) -> Result<gix::Tree<'_>, Error> {
         self.check_object_size(id, Oversized::Listing, "", self.limits.listing_bytes)?;
         self.repo.find_tree(id).map_err(Error::object)
     }
 
+    /// Whether `commit` holds a regular or executable file at each of `paths`, in their order;
+    /// `None` where a tree on the way cannot be read, or names the next step twice. Each directory is loaded once, however
+    /// many of the paths are under it, and nothing else is.
+    pub(crate) fn tree_holds(&self, commit: CommitId, paths: &[&str]) -> Vec<Option<bool>> {
+        let mut out = vec![Some(false); paths.len()];
+        let all: Vec<usize> = (0..paths.len()).collect();
+        let root = match self.root_tree_id(commit) {
+            Ok(id) => id,
+            Err(_) => return vec![None; paths.len()],
+        };
+        // (a tree, the length of its path with the `/` after it, the paths under it).
+        let mut work = vec![(root, 0, all)];
+        while let Some((id, start, under)) = work.pop() {
+            // (how often the name was seen in the tree, the paths that go through it).
+            let mut by_name: HashMap<&[u8], (u8, Vec<usize>)> = HashMap::new();
+            for &i in &under {
+                let rest = &paths[i].as_bytes()[start..];
+                let end = rest.find_byte(b'/').unwrap_or(rest.len());
+                by_name.entry(&rest[..end]).or_default().1.push(i);
+            }
+            let Ok(tree) = self.tree(id) else {
+                under.iter().for_each(|&i| out[i] = None);
+                continue;
+            };
+            for item in tree.iter() {
+                let Ok(item) = item else {
+                    // What was not found yet may be in the part that cannot be read.
+                    for &i in &under {
+                        if out[i] == Some(false) {
+                            out[i] = None;
+                        }
+                    }
+                    break;
+                };
+                let name: &[u8] = item.filename();
+                let Some((seen, wanted)) = by_name.get_mut(name) else {
+                    continue;
+                };
+                *seen = seen.saturating_add(1);
+                match *seen {
+                    1 => {}
+                    // A crafted tree can name one entry any number of times. Which one counts is
+                    // not said, so what the first does not show to be there is unknown.
+                    2 => {
+                        for &i in wanted.iter() {
+                            if out[i] == Some(false) {
+                                out[i] = None;
+                            }
+                        }
+                        continue;
+                    }
+                    _ => continue,
+                }
+                let mode = item.mode();
+                let is_file = matches!(mode.kind(), EntryKind::Blob | EntryKind::BlobExecutable);
+                let end = start + name.len();
+                let (here, below): (Vec<usize>, Vec<usize>) =
+                    wanted.iter().partition(|&&i| paths[i].len() == end);
+                if is_file {
+                    here.iter().for_each(|&i| out[i] = Some(true));
+                } else if mode.is_tree() && !below.is_empty() {
+                    work.push((item.object_id(), end + 1, below));
+                }
+            }
+        }
+        out
+    }
+
     /// Passes each change from tree `a` to tree `b` (`None` is the empty tree) to `sink`, and
-    /// returns the number of paths left out because they are not valid UTF-8.
+    /// returns what it left out.
     ///
     /// Only regular and executable files count: a mode-only change (same content) is not a
     /// change; a file that becomes a symlink, submodule or directory is a deletion (plus the
@@ -126,7 +211,7 @@ impl ReaderHandle {
         a: Option<CommitId>,
         b: Option<CommitId>,
         sink: impl FnMut(BlobChange),
-    ) -> Result<usize, Error> {
+    ) -> Result<LeftOut, Error> {
         let hash = self.repo.object_hash();
         let tree_data = |c: Option<CommitId>| -> Result<Vec<u8>, Error> {
             match c {
@@ -141,7 +226,7 @@ impl ReaderHandle {
             counted: 0,
             checked: HashSet::new(),
             stopped: None,
-            skipped: 0,
+            left_out: LeftOut::default(),
             sink,
         };
         let walked = gix::diff::tree(
@@ -154,7 +239,7 @@ impl ReaderHandle {
         // A walk this stopped ends in gix's own "cancelled" error.
         match walk.stopped {
             Some(error) => Err(error),
-            None => walked.map(|()| walk.skipped).map_err(Error::object),
+            None => walked.map(|()| walk.left_out).map_err(Error::object),
         }
     }
 }
@@ -170,7 +255,7 @@ struct CountingWalk<'r, S> {
     /// it up each time is slow when it is a loose object.
     checked: HashSet<ObjectId>,
     stopped: Option<Error>,
-    skipped: usize,
+    left_out: LeftOut,
     sink: S,
 }
 
@@ -254,11 +339,23 @@ impl<S: FnMut(BlobChange)> CountingWalk<'_, S> {
                 file(entry_mode, oid),
             ),
         };
+        let link = |mode: EntryMode| matches!(mode.kind(), EntryKind::Link | EntryKind::Commit);
+        let links = match *change {
+            Change::Addition { entry_mode, .. } | Change::Deletion { entry_mode, .. } => {
+                link(entry_mode)
+            }
+            Change::Modification {
+                previous_entry_mode,
+                entry_mode,
+                ..
+            } => link(previous_entry_mode) || link(entry_mode),
+        };
+        self.left_out.links += usize::from(links);
         if deleted.is_none() && added.is_none() {
             return;
         }
         let Ok(path) = self.path.path().to_str() else {
-            self.skipped += 1;
+            self.left_out.skipped += 1;
             return;
         };
         let path = path.to_owned();

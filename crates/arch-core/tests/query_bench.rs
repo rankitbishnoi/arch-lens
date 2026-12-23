@@ -1,8 +1,10 @@
 //! The query layer at full scale: a million definitions in 50,000 files, timed cold (a fresh
 //! index connection and query cache for every sample) and warm (one cache, many calls), and
-//! once more beside an indexing writer. Slow; run by hand in release, and its figures go into
-//! 09 · Tech Stack and Resource Budget:
-//! `cargo test -p arch-core --locked --release --test query_bench -- --ignored --nocapture`.
+//! once more beside an indexing writer; and diffs of 10, 500 and 5,000 changed files over the same
+//! corpus, with the most memory each held. Slow; run by hand in release, and the figures go into
+//! 09 · Tech Stack and Resource Budget. One test at a time:
+//! `cargo test -p arch-core --locked --release --test query_bench full_scale -- --ignored --nocapture`
+//! `cargo test -p arch-core --locked --release --test query_bench diffs_at_scale -- --ignored --nocapture`.
 
 #![allow(
     clippy::disallowed_methods,
@@ -11,16 +13,51 @@
 
 mod support;
 
+use std::alloc::{GlobalAlloc, Layout, System};
 use std::io::Write as _;
 use std::path::Path;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
-use arch_core::git_reader::PathFilter;
+use arch_core::git_reader::{PathFilter, Source};
 use arch_core::index::Index;
-use arch_core::query::{Query, QueryCache, ScreenRef, Snapshots};
+use arch_core::query::{Query, QueryCache, QueryError, ScreenRef, Snapshots};
 use support::index::{branch, folder, open, registry};
 use support::{git, git_command, init};
+
+/// Counts what Rust code holds (not SQLite, which counts for itself).
+struct Counting;
+
+static NOW: AtomicUsize = AtomicUsize::new(0);
+static PEAK: AtomicUsize = AtomicUsize::new(0);
+
+// SAFETY: every call goes to the system allocator unchanged; only sizes are counted.
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let now = NOW.fetch_add(layout.size(), Relaxed) + layout.size();
+        PEAK.fetch_max(now, Relaxed);
+        // SAFETY: the caller's layout, passed on.
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        NOW.fetch_sub(layout.size(), Relaxed);
+        // SAFETY: `ptr` came from `System.alloc` with this layout.
+        unsafe { System.dealloc(ptr, layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        let now = NOW.fetch_add(size, Relaxed) + size;
+        PEAK.fetch_max(now - layout.size(), Relaxed);
+        NOW.fetch_sub(layout.size(), Relaxed);
+        // SAFETY: the caller's pointer, layout and size, passed on.
+        unsafe { System.realloc(ptr, layout, size) }
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: Counting = Counting;
 
 /// Files and directories of the main corpus.
 const FILES: usize = 50_000;
@@ -105,10 +142,11 @@ fn class(id: &str, label: &str, nested: bool) -> String {
     text
 }
 
-/// The main corpus: (path, text) of every code file, and each class's id.
-fn corpus() -> (Vec<(String, String)>, Vec<String>) {
-    let mut files = Vec::with_capacity(FILES);
-    let mut ids = Vec::with_capacity(FILES);
+/// The main corpus at `total` files, [`FILES`] at full scale: (path, text) of every code file,
+/// and each class's id.
+fn corpus(total: usize) -> (Vec<(String, String)>, Vec<String>) {
+    let mut files = Vec::with_capacity(total);
+    let mut ids = Vec::with_capacity(total);
     let mut add = |dir: &str, f: usize, files: &mut Vec<(String, String)>| {
         let pkg = dir.replace('/', ".");
         let id = format!("t:{pkg}.C{f}");
@@ -124,7 +162,7 @@ fn corpus() -> (Vec<(String, String)>, Vec<String>) {
     for f in 0..FLAT_5K {
         add("flat5k/src/com/acme/flat", f, &mut files);
     }
-    let spread = FILES - CLASSES_200 - FLAT_5K;
+    let spread = total - CLASSES_200 - FLAT_5K;
     for f in 0..spread {
         let (dir, _) = spread_dir(f % SPREAD_DIRS);
         add(&dir, f, &mut files);
@@ -232,7 +270,7 @@ type Call<'a> = Box<dyn Fn(&mut Query<'_>, usize) + 'a>;
 #[ignore = "slow: the query layer at a million definitions"]
 fn full_scale() {
     let dir = init("query-bench-full-scale");
-    let (code, ids) = corpus();
+    let (code, ids) = corpus(FILES);
     let meaning_files = meaning(&ids);
     let mut main_files = code.clone();
     main_files.extend(meaning_files.iter().cloned());
@@ -524,4 +562,115 @@ fn full_scale() {
         drop(guard);
         println!("writer runs: {}", writer.join().unwrap());
     });
+}
+
+/// Diffs over the main corpus, against `main` indexed: `n` files with one method's signature
+/// changed, and 5,000 files with every definition changed, each between two commits and with the
+/// branch checked out as the working tree. Cold is a fresh index connection and cache for each
+/// sample, warm the same ones again (a diff itself is not kept).
+#[test]
+#[ignore = "slow: diffs at a million definitions"]
+fn diffs_at_scale() {
+    const SAMPLES: usize = 15;
+    let dir = init("query-bench-diffs");
+    // Fewer files (6,000 at least) prove that the rows run; only full scale gives figures.
+    let total = std::env::var("ARCH_LENS_BENCH_FILES")
+        .map_or(FILES, |n| n.parse().expect("a number of files"));
+    let (code, ids) = corpus(total);
+    println!("{total} files");
+    let mut main_files = code.clone();
+    main_files.extend(meaning(&ids));
+    main_files.push((".arch/system.json".to_owned(), system(false)));
+    let mut stream = Stream::new();
+    stream.commit("main", None, &main_files);
+    // Spread over the whole corpus, not one directory.
+    let some = |n: usize| (0..n).map(move |i| i * (total / n));
+    let one_each = |n: usize| -> Vec<(String, String)> {
+        some(n)
+            .map(|f| {
+                let (path, text) = &code[f];
+                assert!(text.contains(" m1() "));
+                (path.clone(), text.replacen(" m1() ", " m1(int) ", 1))
+            })
+            .collect()
+    };
+    let every: Vec<(String, String)> = some(5_000)
+        .map(|f| {
+            let (path, text) = &code[f];
+            let text: Vec<String> = text.lines().map(|l| format!("{l} body=new")).collect();
+            (path.clone(), text.join("\n") + "\n")
+        })
+        .collect();
+    let branches = [
+        ("d10", one_each(10)),
+        ("d500", one_each(500)),
+        ("d5000", one_each(5_000)),
+        ("every", every),
+    ];
+    for (name, files) in &branches {
+        stream.commit(name, Some("refs/heads/main"), files);
+    }
+    stream.run(&dir);
+
+    let at = folder("query-bench-diffs");
+    let handle = open(&dir);
+    let index = |source: &Source| {
+        Index::open(&at)
+            .unwrap()
+            .index_source(&handle, source, &PathFilter::all(), &registry())
+            .unwrap();
+    };
+    let main = branch("main");
+    index(&main);
+    println!("load average before: {}", load_average());
+    println!(
+        "{:<28} {:>8} {:>22} {:>22} {:>9} {:>10}",
+        "diff", "nodes", "cold p50/p99/max ms", "warm p50/p99/max ms", "peak MB", "SQLite MB"
+    );
+    for (name, files) in &branches {
+        git(&dir, &["checkout", "-q", name]);
+        let commit = branch(name);
+        index(&commit);
+        index(&Source::Worktree);
+        for (side, source) in [("commits", &commit), ("WORKTREE", &Source::Worktree)] {
+            let (mut cold, mut warm) = (Vec::new(), Vec::new());
+            let mut nodes = String::new();
+            // SAFETY: plain calls into SQLite's memory statistics.
+            unsafe { rusqlite::ffi::sqlite3_memory_highwater(1) };
+            let mut peak = 0;
+            for _ in 0..SAMPLES {
+                let before = NOW.load(Relaxed);
+                PEAK.store(before, Relaxed);
+                let mut idx = Index::open(&at).unwrap();
+                let mut cache = QueryCache::new();
+                let mut q = Query::new(&mut idx, &handle, &mut cache);
+                for samples in [&mut cold, &mut warm] {
+                    let t = Instant::now();
+                    let got = q.diff(source, &main);
+                    samples.push(t.elapsed());
+                    nodes = match got {
+                        Ok(d) => {
+                            assert_eq!(d.files.len(), files.len());
+                            d.nodes.len().to_string()
+                        }
+                        Err(QueryError::DiffTooLarge { .. }) => "refused".to_owned(),
+                        Err(e) => panic!("{e}"),
+                    };
+                }
+                peak = peak.max(PEAK.load(Relaxed) - before);
+            }
+            // SAFETY: as above.
+            let sqlite = unsafe { rusqlite::ffi::sqlite3_memory_highwater(0) };
+            let (c, w) = (stats(cold), stats(warm));
+            println!(
+                "{:<28} {nodes:>8} {:>22} {:>22} {:>9.1} {:>10.1}",
+                format!("{name}, {side}"),
+                format!("{}/{}/{}", ms(c.0), ms(c.1), ms(c.2)),
+                format!("{}/{}/{}", ms(w.0), ms(w.1), ms(w.2)),
+                peak as f64 / 1e6,
+                sqlite as f64 / 1e6,
+            );
+        }
+    }
+    println!("load average after: {}", load_average());
 }

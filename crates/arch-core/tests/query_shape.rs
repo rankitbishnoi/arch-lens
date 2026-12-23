@@ -10,7 +10,7 @@
 mod support;
 
 use arch_core::query::{
-    FlowSlice, GroupScreen, Level1, MembersScreen, Page, ScreenRef, SearchResults, Snapshots,
+    Diff, FlowSlice, GroupScreen, Level1, MembersScreen, Page, ScreenRef, SearchResults, Snapshots,
     TicketNodes,
 };
 use serde_json::Value;
@@ -157,6 +157,10 @@ fn schemas_have_no_snake_case_properties() {
         (
             "Page",
             serde_json::to_value(schemars::schema_for!(Page)).unwrap(),
+        ),
+        (
+            "Diff",
+            serde_json::to_value(schemars::schema_for!(Diff)).unwrap(),
         ),
         (
             "ScreenRef",

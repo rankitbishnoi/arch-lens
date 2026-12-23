@@ -835,13 +835,27 @@ memory per cache entry. The benchmark checks each answer's box counts and prints
 holds; no run of it on a quiet machine yet. These figures predate the per-screen budget (64 MiB)
 and the tree budget (256 MiB).
 
+### Diffs (not measured yet)
+
+`crates/arch-core/tests/query_bench.rs::diffs_at_scale` times `Query::diff` over the corpus above
+(50,000 files, 1,000,000 definitions), with the changed files spread over the whole tree: one
+method changed in each of 10, 500 and 5,000 files, and all 20 definitions changed in each of 5,000.
+Each is compared between two commits, and with the branch checked out as the working tree, cold and
+warm, with the most memory held. The figures go here once it has run on a quiet machine.
+
+What to expect from how it works: between two commits the time follows the change, except that a
+changed file in neither list, such as a README, has the paths of both lists read once. With
+`WORKTREE` on a side, each call also walks both stored lists, and walks the working tree once for
+`.gitattributes` files. The 64 MiB budget (decision log 32) counts what the answer holds, not the
+working copies made on the way or the allocator's overhead.
+
 ## Resource budget (revised)
 
 | Item | Target |
 |---|---|
 | Idle CPU | **0%**: hard requirement. Work happens only on file events or requests |
 | Target repo size | **50k+ source files** (owner decision). Benchmarked on a ~2.4k-file private Java service and ~10k and 20k–40k-file public Java repos |
-| RAM (`ui`, `mcp`) | Tens of MB at any repo size: the graph lives in the index, memory holds only the current view. Listing a source, and parsing a large file, pass that for a moment: see "What reading costs" below. The query layer has its own ceilings: one screen's boxes at most 64 MiB while they are worked out, a container's directory tree at most 256 MiB, and the query cache about 64 MiB of claims and trees between calls (plus what the last call used). These are counted bytes; resident memory can be 1.5 to 3 times as much for trees of many small directories, not yet measured. Measured and reported |
+| RAM (`ui`, `mcp`) | Tens of MB at any repo size: the graph lives in the index, memory holds only the current view. Listing a source, and parsing a large file, pass that for a moment: see "What reading costs" below. The query layer has its own ceilings: one screen's boxes at most 64 MiB while they are worked out, a container's directory tree at most 256 MiB, one diff at most 64 MiB, and the query cache about 64 MiB of claims and trees between calls (plus what the last call used). These are counted bytes; resident memory can be 1.5 to 3 times as much for trees of many small directories, not yet measured. Measured and reported |
 | First open of a repo | Parse every file in parallel, once (rough guess: seconds for ~2k files, 1–3 minutes for 50k), with progress shown |
 | Disk | Index size grows with the repo (rough guess: hundreds of MB at 50k files), plus up to 256 MB of WAL while indexing; reported, and cleanable with a command |
 | Re-open / switch ref | Only changed blobs parsed |

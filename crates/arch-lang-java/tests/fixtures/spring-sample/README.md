@@ -12,7 +12,8 @@ unit tests use JUnit 5's names but are only compiled (against `../junit-stub`), 
 - `build-history.sh <dest>` builds a git repository in `<dest>`: `main` with `base/`, and
   `ticket` one commit later with `ticket/` copied over it. It runs git with no global or system
   config and fixed names and dates, so the commit ids are the same on every machine.
-- `golden/base.nodes` and `golden/ticket.nodes` are the expected nodes at `main` and `ticket`.
+- `golden/base.nodes` and `golden/ticket.nodes` are the expected nodes at `main` and `ticket`,
+  and `golden/ticket.diff` is the expected diff between them.
 
 To get a repository to point ArchLens at:
 
@@ -53,6 +54,13 @@ in the file used as parameter types, compact record constructors, enum constants
 local classes inside lambdas, and annotation types) are covered by the small files in
 `../java-edges/` instead, whose expected IDs are written in their tests.
 
+## Golden diff
+
+`golden/ticket.diff` holds one changed node per line, `<change>` TAB `<id>` TAB `<path>` TAB
+`<what changed>`, sorted by ID, with `#` comment lines at the top only. It is written by hand from
+the ticket change above. `ArticleService` itself is not in it: a type's body leaves out its
+methods, so the class only contains the changes.
+
 ## What the tests here check, and what they don't
 
 The tests in `crates/arch-lang-java/tests/spring_sample_*.rs` check that:
@@ -67,10 +75,11 @@ The tests in `crates/arch-lang-java/tests/spring_sample_*.rs` check that:
 - the two lists differ by exactly the ticket change;
 - the Java pack's extracted nodes equal the lists at `main` and `ticket`, as sets of (id, path),
   with no file flagged (`spring_sample_extract.rs`);
+- the diff of `ticket` against `main`, through the index, equals the golden diff, and marks
+  `ArticleService` as containing changes (`spring_sample_diff.rs`);
 - every type in the lists matches a class file javac writes for it.
 
 When a fixture file changes on purpose, the pinned commit ids in `spring_sample_history.rs`
 change with it; update them in the same commit.
 
-Expected call edges come with call-edge extraction, and the expected diff comes with the diff
-engine.
+Expected call edges come with call-edge extraction.

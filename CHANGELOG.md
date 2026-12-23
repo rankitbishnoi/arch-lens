@@ -113,6 +113,17 @@ All notable changes to ArchLens are recorded here. The format follows
   two it is in. A screen whose boxes would take more than 64 MiB to work out, such as a folder
   of a very great many files, or whose container's folder tree would take more than 256 MiB, is
   refused with an error that says so.
+- `arch-core` compares any two indexed refs, or a ref and `WORKTREE`, definition by definition:
+  what was added, modified (signature or body), removed, or moved to another file, with how many
+  changes each enclosing type, folder and container holds, up to the whole system. Reformatting
+  and moved lines are not changes. A definition in a file with a syntax error, one that could not
+  be read, or one stored by another version of its language pack is reported as not comparable,
+  with the reason, where calling it removed or added would be a guess. Every changed file in the
+  index is listed even when no definition in it differs. Between two commits, changed symbolic
+  links and submodules, which are never read, are counted. A diff that would take more than 64
+  MiB, or read more than 2 GiB of stored files, is refused with an error that says so, never cut
+  short. A renamed class or method still shows as removed and added, and flows and annotations are
+  not compared yet. No command shows a diff yet.
 - `arch-lens ui` serves the web UI built into the binary on 127.0.0.1, on a free port, and prints
   its URL. The UI is a placeholder page for now.
 - The web UI follows the system's light or dark setting. Its colours, type scale and spacing come

@@ -9,9 +9,9 @@ use arch_core::extract::{
 /// A pack for a line-based toy syntax. Each line is one of:
 ///
 /// - `ns <name>`
-/// - `type <id> <label> <vis> <end> [parent=<id>] [super=<A>,<B?>] [start=<n>]` (`?` marks
-///   unresolved)
-/// - `fn <id> <label> <vis> <end> <sig> [parent=<id>] [abstract] [start=<n>]`
+/// - `type <id> <label> <vis> <end> [parent=<id>] [super=<A>,<B?>] [start=<n>] [body=<text>]`
+///   (`?` marks unresolved)
+/// - `fn <id> <label> <vis> <end> <sig> [parent=<id>] [abstract] [start=<n>] [body=<text>]`
 /// - `import <target> [static] [*] [as=<name>]`
 /// - `call <caller-index|-> <name> <arity> [recv=<r>] [type=<T>|type=<T?>]`
 /// - `oops <message>`: a problem on that line
@@ -19,7 +19,8 @@ use arch_core::extract::{
 /// - `reverse`: returns the definitions in reverse order (call sites still name the same ones)
 ///
 /// A definition starts on its own line (or `start`) and ends before line `<end>`. `<vis>` is `pub`, `pkg`
-/// or `priv`. A `fn` body hash is the hash of its line, or none when `abstract`.
+/// or `priv`. `body` gives the text the body hash is taken of. Without it, a `type` has no body hash
+/// and a `fn` has the hash of its whole line, or none when `abstract`.
 pub struct ToyPack {
     /// The pack's name.
     pub name: &'static str,
@@ -109,7 +110,9 @@ impl LanguagePack for ToyPack {
                                 .collect(),
                         );
                     }
-                    if callable && !words.contains(&"abstract") {
+                    if let Some(body) = opt("body") {
+                        def = def.with_body_hash(BodyHash::of(body.as_bytes()));
+                    } else if callable && !words.contains(&"abstract") {
                         def = def.with_body_hash(BodyHash::of(line.as_bytes()));
                     }
                     out.definitions.push(def);

@@ -369,7 +369,11 @@ pub(crate) struct Loaded {
     pub(crate) hash: Vec<u8>,
     pub(crate) pack: String,
     pub(crate) pack_version: u32,
+    pub(crate) format_version: u32,
     pub(crate) outcome: StoredOutcome,
+    /// Roughly the bytes read for it: its extras, and each definition row's text and a fixed
+    /// cost.
+    pub(crate) bytes: usize,
 }
 
 /// The blob ids a connection has checked, so each is checked once per connection.
@@ -459,6 +463,17 @@ struct OwnedRow {
 }
 
 impl OwnedRow {
+    /// Its size with its text.
+    fn bytes(&self) -> usize {
+        std::mem::size_of::<OwnedRow>()
+            + self.id.len()
+            + self.pack_kind.len()
+            + self.label.len()
+            + self.signature.len()
+            + self.visibility_text.len()
+            + self.supertypes.len()
+    }
+
     fn row(&self) -> Row<'_> {
         Row {
             id: &self.id,
@@ -551,6 +566,7 @@ pub(crate) fn load(
         return Err(damaged(blob_id, "definition keys are not consecutive"));
     }
 
+    let bytes = extras.len() + rows.iter().map(OwnedRow::bytes).sum::<usize>();
     let pack_version = u32_of(pack_version, blob_id)?;
     let format_version = u32_of(format_version, blob_id)?;
     let pack = text(&pack_bytes, blob_id)?;
@@ -662,7 +678,9 @@ pub(crate) fn load(
         hash,
         pack,
         pack_version,
+        format_version,
         outcome,
+        bytes,
     }))
 }
 
