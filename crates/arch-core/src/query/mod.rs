@@ -20,9 +20,12 @@
 //!   planned or missing.
 //! - [`Query::search`]: the index's text search (decision log O9g), each hit with its
 //!   container; the hits' annotations come once, by node id, in [`SearchResults::annotations`].
+//! - [`Query::diff`]: what differs between two lists: files, definitions, and every parent that
+//!   holds a change (see Diffs).
 //!
 //! Not here yet: lines between boxes, change counts, planned nodes on these screens, and groups
-//! under inferred build units.
+//! under inferred build units. A diff does not cover flows or annotations yet, and a renamed
+//! definition shows as removed and added.
 //!
 //! # Screens
 //!
@@ -77,10 +80,76 @@
 //! together, a box's size is the larger of its two, its counts are the list asked about's (the
 //! base list's when only there), and [`Presence`] says which list holds it.
 //!
+//! # Diffs
+//!
+//! [`Query::diff`] compares two lists by definition: added, modified (another signature or body
+//! hash), removed, or renamed (the same id and content at another path).
+//!
+//! **Which files.** Between two commits, the files git reports as changed between the commits
+//! the lists were indexed from. With the working tree on either side, the paths whose git blob
+//! id differs between the two stored lists: no file is read again, and the answer is about the
+//! working tree as it was indexed. Only changed files' definitions are read. Each changed file
+//! is in [`Diff::files`], also when none of its definitions differ (decision log 25); the
+//! exception is under "What it cannot tell".
+//!
+//! **The same id in several files.** The same path matches first. Then, when one copy is left on
+//! each side, it moved; with more, each place stands on its own. [`NodeDiff::still_held`] says
+//! that the other list holds the id somewhere else.
+//!
+//! **What cannot be compared** is [`NodeChange::NotComparable`], never added or removed. A
+//! definition missing on one side is that when its file there has any problem, its pack failed,
+//! the file exists but is not indexed, or another pack version stored it; and when its file is
+//! gone while a new file with the same name or namespace cannot be fully read. So is a
+//! definition on both sides whose hashes come from two pack versions and differ, and one whose
+//! body hash differs while a file with a problem lost something under it that the other side has,
+//! since a definition left out has its text counted in the body around it. A problem can also give
+//! a definition another id: after an unclosed brace, the methods that follow read as members of
+//! the class before them. So a definition that only a file with a problem has is not comparable
+//! when that file's other version has a definition of the same name and kind that this one lacks;
+//! and one that both have, but that differs, is not comparable in the same case, since it may be
+//! the missing one under this one's id. Problems belong to a file, not a
+//! definition, so a definition really deleted from a file with a problem shows as not comparable
+//! too.
+//!
+//! **Parents.** Each change counts once in every definition, directory and container around it
+//! and in the system, on both sides of a move ([`Diff::parents`]).
+//!
+//! A diff may take at most [`MAX_DIFF_BYTES`], counted as a screen's budget is: what its answer
+//! holds, and the signatures compared; working copies and the allocator can take it to about
+//! three times that. It may read at most [`MAX_DIFF_READ_BYTES`] of stored files, counting a file
+//! once for each changed path that holds it. Past either, [`QueryError::DiffTooLarge`]: its lists
+//! are never cut short. A changed file lists at most [`MAX_PROBLEMS`] of its problems, with the
+//! total.
+//!
+//! What it cannot tell:
+//!
+//! - A change outside every definition, such as an import that brings in another class of the same
+//!   name, changes no node and marks no parent. The file is in [`Diff::files`] and counted in
+//!   [`DiffSummary::files`].
+//! - Symbolic links and submodules are never read. Between two commits, changed ones are counted
+//!   ([`Diff::changed_links`]); with the working tree they are not seen.
+//! - With the working tree, a changed file that neither list holds: `other_files` is `None`, and
+//!   a new file too large to index is not in [`Diff::files`], so a definition that moved into it
+//!   shows as removed.
+//! - With active git filters or a sparse checkout, unchanged working-tree files can show as
+//!   modified or removed ([`Problem::WorktreeNotAsCommitted`]). Files in a working-tree folder
+//!   that cannot be read show as removed, with no warning.
+//! - A definition that moved into a file with a problem that was there before, or into a new one
+//!   with another name and namespace, shows as removed. The other way round, one that moved out of
+//!   such a file shows as added.
+//! - A problem can make a pack read a definition nobody wrote, which shows as added.
+//! - What a pack reads as a comment. Java allows Unicode escapes anywhere, so one can end a
+//!   comment that the Java pack takes to go on; the code after it changes no node.
+//! - Text that a file with a problem gained and could not read is counted in the body around it,
+//!   which then shows as modified.
+//! - An id that counts, such as that of a Java local class, shifts when an earlier one is added,
+//!   so the later ones show as modified.
+//! - Two bodies with the same 64-bit hash.
+//!
 //! # One snapshot per call
 //!
-//! Each call answers from one read transaction on its list (two with a base list), and its
-//! meaning comes from the commit that list was indexed from, so code and meaning always describe
+//! Each call answers from one read transaction on its list (a diff from several, each checking
+//! that neither list has moved), and its meaning comes from the commit that list was indexed from, so code and meaning always describe
 //! the same tree. A working-tree list's meaning is read from disk by the first call after the
 //! list is indexed, and kept with the [`QueryCache`] until it is indexed again; claims worked out
 //! from it keep the meaning they were worked out from, and are kept under its `system.json`
@@ -126,6 +195,7 @@
 //! [`IndexError::Rebuilt`]: crate::index::IndexError::Rebuilt
 
 mod claims;
+mod diff;
 mod meaning;
 mod screens;
 mod tree;
@@ -143,6 +213,11 @@ use crate::index::{Index, IndexError, list_name};
 use crate::schema::{Annotation, FlowType, Infra, SystemEdge, SystemEntry};
 
 use claims::Claims;
+pub use diff::{
+    ChangeCounts, ChangedField, Diff, DiffSummary, FileCounts, FileDiff, FileGap, FileProblem,
+    FileStatus, MAX_DIFF_BYTES, MAX_DIFF_READ_BYTES, NodeChange, NodeDiff, NodeSide, NotComparable,
+    ParentDiff, ParentRef,
+};
 use meaning::Meaning;
 pub use tree::MAX_TREE_BYTES;
 use tree::Tree;
@@ -371,6 +446,16 @@ pub enum Problem {
         kept: String,
         /// The file of the flow left out.
         ignored: String,
+    },
+    /// The working tree's files may differ from a commit's with nobody having edited them, so a
+    /// diff with it can call unchanged files modified or removed. On a [`Diff`] only.
+    WorktreeNotAsCommitted {
+        /// Git changes file content on checkout (line endings, LFS and the like), so files can
+        /// read as modified.
+        filters: bool,
+        /// Some tracked files are left out of the working tree (a sparse checkout), so they
+        /// read as removed.
+        sparse: bool,
     },
 }
 
@@ -854,6 +939,13 @@ pub enum QueryError {
         /// The budget that was passed, in bytes.
         limit: u64,
     },
+    /// A diff would take more than [`MAX_DIFF_BYTES`], or read more than
+    /// [`MAX_DIFF_READ_BYTES`] of stored files. Its lists are never cut short, so there is no
+    /// answer: compare two lists that are closer together.
+    DiffTooLarge {
+        /// The budget that was passed, in bytes.
+        limit: u64,
+    },
     /// A snapshot sent to [`Query::more`] no longer describes its list: the list was indexed
     /// again, the index was replaced, or the `system.json` read for it changed. Ask for the
     /// screen again.
@@ -890,6 +982,11 @@ impl fmt::Display for QueryError {
             QueryError::ScreenTooLarge { limit } => write!(
                 f,
                 "the screen would take more than {limit} bytes to work out"
+            ),
+            QueryError::DiffTooLarge { limit } => write!(
+                f,
+                "the diff would take more than {limit} bytes to work out; compare two lists that are closer \
+                 together"
             ),
             QueryError::Stale { list } => {
                 write!(
@@ -1243,6 +1340,12 @@ impl<'a> Query<'a> {
         self.answer_pair(source, base, |q, pair| {
             screens::more(q, pair, at, screen, offset)
         })
+    }
+
+    /// What differs between `base` and `source`: files, definitions, and everything around
+    /// them. Both lists must be indexed. See the module docs, Diffs.
+    pub fn diff(&mut self, source: &Source, base: &Source) -> Result<Diff, QueryError> {
+        self.answer_pair(source, Some(base), diff::diff)
     }
 
     /// The flow with id `id` at `source`.

@@ -1428,3 +1428,506 @@ fn a_group_screen_counts_exactly_what_it_makes() {
         with_base
     );
 }
+
+fn id_lookups() -> usize {
+    crate::index::query::counters::ID_LOOKUPS.with(std::cell::Cell::get)
+}
+
+/// Writes `files` over the repository at `dir`, removes `gone`, and commits.
+fn commit_files(dir: &Path, files: &[(String, String)], gone: &[&str]) {
+    for path in gone {
+        std::fs::remove_file(dir.join(path)).unwrap();
+    }
+    for (path, text) in files {
+        let full = dir.join(path);
+        std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+        std::fs::write(full, text).unwrap();
+    }
+    git(dir, &["add", "-A"]);
+    git(dir, &["commit", "-q", "-m", "more"]);
+}
+
+/// A diff loads the changed files and no other, and looks up only the ids left on one side:
+/// the same however many files did not change, between commits and with the working tree.
+#[test]
+fn diff_loads_only_changed_files() {
+    let counts = |unchanged: usize| {
+        let mut files = one_type_each("same", unchanged);
+        files.push((
+            "x/edit.mini".to_owned(),
+            "type t:E\nfn t:E#a t:E\n".to_owned(),
+        ));
+        files.push(("x/gone.mini".to_owned(), "type t:G\n".to_owned()));
+        // `t:C` stays in a file that does not change, and its other copy goes.
+        files.push(("y/kept.mini".to_owned(), "type t:C\n".to_owned()));
+        files.push(("y/copy.mini".to_owned(), "type t:C\n".to_owned()));
+        let (dir, at) = mini_repo(&format!("diff-loads-{unchanged}"), &files, ALL);
+        git(&dir, &["branch", "base"]);
+        let edit = "type t:E\nfn t:E#b t:E\n".to_owned();
+        let new = "type t:N\n".to_owned();
+        commit_files(
+            &dir,
+            &[
+                ("x/edit.mini".to_owned(), edit),
+                ("x/new.mini".to_owned(), new),
+            ],
+            &["x/gone.mini", "y/copy.mini"],
+        );
+        let handle = GitReader::open_isolated(&dir).unwrap().handle();
+        let mut index = Index::open(&at).unwrap();
+        let mut cache = QueryCache::new();
+        let mut q = Query::new(&mut index, &handle, &mut cache);
+        let base = Source::Ref("base".to_owned());
+        for source in [&base, &main_branch(), &Source::Worktree] {
+            index_mini(q.index, &handle, source);
+        }
+        [main_branch(), Source::Worktree].map(|source| {
+            let (loads, reads, lookups) = (tree_loads(), narrow_reads(), id_lookups());
+            let d = q.diff(&source, &base).unwrap();
+            assert_eq!(d.nodes.len(), 5, "{:?}", d.nodes);
+            assert_eq!(d.nodes.iter().filter(|n| n.still_held).count(), 1);
+            (
+                tree_loads() - loads,
+                narrow_reads() - reads,
+                id_lookups() - lookups,
+            )
+        })
+    };
+    // The edited file twice, and the new, the gone and the copied one once each.
+    let few = counts(10);
+    assert_eq!(few, [(5, 0, 5), (5, 0, 5)]);
+    assert_eq!(counts(1_000), few);
+}
+
+/// Runs `f` with `hook` run after each batch of files a diff compares.
+fn after_each_batch<T>(hook: impl FnMut() + 'static, f: impl FnOnce() -> T) -> T {
+    diff::tests::AFTER_BATCH.with(|h| *h.borrow_mut() = Some(Box::new(hook)));
+    let out = f();
+    diff::tests::AFTER_BATCH.with(|h| *h.borrow_mut() = None);
+    out
+}
+
+/// A list replaced between two batches of one diff starts the diff again; one replaced every
+/// time is `Changing`. No answer mixes two states of a list.
+#[test]
+fn diff_starts_again_when_a_list_moves_between_batches() {
+    let (dir, at) = mini_repo("diff-moves", &[], ALL);
+    git(&dir, &["branch", "base"]);
+    commit_files(&dir, &one_type_each("x", 100), &[]);
+    let handle = GitReader::open_isolated(&dir).unwrap().handle();
+    let mut index = Index::open(&at).unwrap();
+    let base = Source::Ref("base".to_owned());
+    index_mini(&mut index, &handle, &base);
+    index_mini(&mut index, &handle, &Source::Worktree);
+    let mut run = |replace_until: usize| {
+        let batches = std::rc::Rc::new(std::cell::Cell::new(0));
+        let (seen, dir, at) = (std::rc::Rc::clone(&batches), dir.clone(), at.clone());
+        let hook = move || {
+            seen.set(seen.get() + 1);
+            if seen.get() > replace_until {
+                return;
+            }
+            // Another process edits one file and indexes the working tree again.
+            std::fs::write(
+                dir.join("x/f099.mini"),
+                format!("type t:new{}\n", seen.get()),
+            )
+            .unwrap();
+            let handle = GitReader::open_isolated(&dir).unwrap().handle();
+            index_mini(&mut Index::open(&at).unwrap(), &handle, &Source::Worktree);
+        };
+        let mut cache = QueryCache::new();
+        let mut q = Query::new(&mut index, &handle, &mut cache);
+        let got = after_each_batch(hook, || q.diff(&Source::Worktree, &base));
+        (got, batches.get())
+    };
+    // Two batches: the first attempt stops after one, the second runs through.
+    let (got, batches) = run(1);
+    let d = got.unwrap();
+    assert_eq!((batches, d.nodes.len()), (3, 100));
+    assert!(
+        d.nodes
+            .iter()
+            .any(|n| n.compare.as_ref().unwrap().id == "t:new1")
+    );
+    let (got, batches) = run(usize::MAX);
+    assert!(
+        matches!(&got, Err(QueryError::Changing { list }) if list.starts_with("worktree:")),
+        "{got:?}"
+    );
+    assert_eq!(batches, ATTEMPTS);
+}
+
+/// A list replaced after the files were compared, or before they were looked for, is noticed by
+/// each later read too: the one for files neither list holds, and the one for ids held elsewhere.
+#[test]
+fn diff_starts_again_when_a_list_moves_around_the_batches() {
+    let mut files = one_type_each("x", 2);
+    files.push(("README.md".to_owned(), "one\n".to_owned()));
+    let (dir, at) = mini_repo("diff-moves-late", &files, ALL);
+    git(&dir, &["branch", "base"]);
+    commit_files(&dir, &[], &["x/f000.mini"]);
+    // `readme` differs from `base` in the README alone: no definition to look up.
+    git(&dir, &["checkout", "-q", "-b", "readme", "base"]);
+    commit_files(&dir, &[("README.md".to_owned(), "two\n".to_owned())], &[]);
+    git(&dir, &["checkout", "-q", "main"]);
+    let handle = GitReader::open_isolated(&dir).unwrap().handle();
+    let mut index = Index::open(&at).unwrap();
+    let named = |name: &str| Source::Ref(name.to_owned());
+    for source in [
+        named("base"),
+        named("main"),
+        named("readme"),
+        Source::Worktree,
+    ] {
+        index_mini(&mut index, &handle, &source);
+    }
+    // Rewrites one list's version, as another indexing run would.
+    let bump = move |list: String| {
+        let file = std::fs::read_dir(&at)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p.extension().is_some_and(|e| e == "sqlite"))
+            .unwrap();
+        let conn = rusqlite::Connection::open(file).unwrap();
+        let sql = "UPDATE refs SET version = version + 100 WHERE name = ?1";
+        assert_eq!(conn.execute(sql, [list]).unwrap(), 1);
+    };
+    for source in [Source::Worktree, named("main"), named("readme")] {
+        let list = list_name(&handle, &source).unwrap();
+        let prepare = |q: &mut Query<'_>| Pair {
+            compare: q.prepare(&list).unwrap(),
+            base: Some(q.prepare("refs/heads/base").unwrap()),
+        };
+        let mut cache = QueryCache::new();
+        let mut q = Query::new(&mut index, &handle, &mut cache);
+        // Nothing moved: an answer.
+        let pair = prepare(&mut q);
+        assert!(diff::diff(&mut q, &pair).unwrap().is_some(), "{list}");
+        // Moved after the only batch.
+        let (late, name) = (bump.clone(), list.clone());
+        let got = after_each_batch(move || late(name.clone()), || diff::diff(&mut q, &pair));
+        assert!(got.unwrap().is_none(), "{list}");
+        // Moved before the first read. With the working tree and no change left to compare,
+        // only the read of the two lists can tell.
+        let itself = Pair {
+            compare: q.prepare(&list).unwrap(),
+            base: Some(q.prepare(&list).unwrap()),
+        };
+        bump(list.clone());
+        if source == Source::Worktree {
+            assert!(diff::diff(&mut q, &itself).unwrap().is_none());
+        }
+    }
+}
+
+/// Sets this thread's diff budget for one test.
+fn with_diff_budget<T>(bytes: Option<usize>, f: impl FnOnce() -> T) -> T {
+    diff::tests::BUDGET.with(|b| b.set(bytes));
+    let out = f();
+    diff::tests::BUDGET.with(|b| b.set(None));
+    out
+}
+
+/// A diff past its budget is refused, wherever it passes it, and never cut short; exactly the
+/// budget still answers.
+#[test]
+fn a_diff_past_its_budget_is_refused_whole() {
+    let nested = |n: usize| -> Vec<(String, String)> {
+        (0..n)
+            .map(|i| {
+                (
+                    format!("x/sub{i:02}/f.mini"),
+                    format!("type t:T{i}\nfn t:T{i}#m t:T{i}\n"),
+                )
+            })
+            .collect()
+    };
+    let (dir, at) = mini_repo("diff-budget", &nested(20), ALL);
+    git(&dir, &["branch", "base"]);
+    git(&dir, &["mv", "x", "moved"]);
+    git(&dir, &["commit", "-q", "-m", "moved"]);
+    let handle = GitReader::open_isolated(&dir).unwrap().handle();
+    let mut index = Index::open(&at).unwrap();
+    let base = Source::Ref("base".to_owned());
+    for source in [&base, &main_branch(), &Source::Worktree] {
+        index_mini(&mut index, &handle, source);
+    }
+    for source in [main_branch(), Source::Worktree] {
+        let mut run = |bytes| {
+            let mut cache = QueryCache::new();
+            with_diff_budget(bytes, || {
+                Query::new(&mut index, &handle, &mut cache).diff(&source, &base)
+            })
+        };
+        let whole = run(None).unwrap();
+        assert_eq!(whole.summary.nodes.renamed, 40);
+        let spend = diff::tests::LAST_SPEND.with(std::cell::Cell::get);
+        assert_eq!(run(Some(spend)).unwrap(), whole);
+        for bytes in (0..spend).step_by(spend / 40).chain([spend - 1]) {
+            let got = run(Some(bytes));
+            assert!(
+                matches!(&got, Err(QueryError::DiffTooLarge { limit }) if *limit == bytes as u64),
+                "{bytes} of {spend}: {got:?}"
+            );
+        }
+    }
+    assert_eq!(MAX_DIFF_BYTES, 64 << 20);
+}
+
+/// A stored file is read once for each path that holds it, and all of that counts: a diff that
+/// would read too much is refused, though its answer is small.
+#[test]
+fn a_diff_that_reads_too_much_is_refused() {
+    let text = "type t:T\nfn t:f\n";
+    let at_paths = |n: usize, note: &str| -> Vec<(String, String)> {
+        (0..n)
+            .map(|i| (format!("x/p{i:02}.mini"), format!("{text}{note}\n")))
+            .collect()
+    };
+    let (dir, at) = mini_repo("diff-reads", &at_paths(40, "one"), ALL);
+    git(&dir, &["branch", "base"]);
+    commit_files(&dir, &at_paths(40, "two"), &[]);
+    let handle = GitReader::open_isolated(&dir).unwrap().handle();
+    let mut index = Index::open(&at).unwrap();
+    let base = Source::Ref("base".to_owned());
+    for source in [&base, &main_branch()] {
+        index_mini(&mut index, &handle, source);
+    }
+    let mut run = |bytes| {
+        diff::tests::READ_BUDGET.with(|b| b.set(bytes));
+        let mut cache = QueryCache::new();
+        let got = Query::new(&mut index, &handle, &mut cache).diff(&main_branch(), &base);
+        diff::tests::READ_BUDGET.with(|b| b.set(None));
+        got
+    };
+    let whole = run(None).unwrap();
+    assert_eq!((whole.files.len(), whole.nodes.len()), (40, 0));
+    let read = diff::tests::LAST_READ.with(std::cell::Cell::get);
+    // Two definitions a side, at every path.
+    assert!(read >= 40 * 2 * 2 * 100, "{read}");
+    assert_eq!(run(Some(read)).unwrap(), whole);
+    let got = run(Some(read - 1));
+    assert!(
+        matches!(&got, Err(QueryError::DiffTooLarge { limit }) if *limit == read as u64 - 1),
+        "{got:?}"
+    );
+    assert_eq!(MAX_DIFF_READ_BYTES, 2 << 30);
+}
+
+/// An id that many files have is looked up once, not once per file.
+#[test]
+fn diff_looks_an_id_up_once_however_many_files_have_it() {
+    let (dir, at) = mini_repo("diff-one-id", &one_type_each("y", 1), ALL);
+    git(&dir, &["branch", "base"]);
+    let same: Vec<(String, String)> = (0..50)
+        .map(|i| (format!("x{i}/Main.mini"), "type t:Main\n".to_owned()))
+        .chain([("x/y.mini".to_owned(), "type t:y000\n".to_owned())])
+        .collect();
+    commit_files(&dir, &same, &[]);
+    let handle = GitReader::open_isolated(&dir).unwrap().handle();
+    let mut index = Index::open(&at).unwrap();
+    let base = Source::Ref("base".to_owned());
+    for source in [&base, &main_branch()] {
+        index_mini(&mut index, &handle, source);
+    }
+    let mut cache = QueryCache::new();
+    let before = id_lookups();
+    let d = Query::new(&mut index, &handle, &mut cache)
+        .diff(&main_branch(), &base)
+        .unwrap();
+    assert_eq!(id_lookups() - before, 2);
+    assert_eq!(d.nodes.len(), 51);
+    for n in &d.nodes {
+        let id = &n.compare.as_ref().unwrap().id;
+        assert_eq!(n.still_held, id == "t:y000", "{id}");
+    }
+}
+
+/// The budget counts at least what the answer holds: every node, file and parent with its text.
+/// Here the directories are most of it, each path longer than the last.
+#[test]
+fn a_diff_counts_what_its_answer_holds() {
+    let deep = vec!["folder"; 120].join("/");
+    let files = [(
+        format!("{deep}/f.mini"),
+        "type t:A\nfn t:A#m t:A\n".to_owned(),
+    )];
+    let (dir, at) = mini_repo("diff-counted", &[], ALL);
+    git(&dir, &["branch", "base"]);
+    commit_files(&dir, &files, &[]);
+    let handle = GitReader::open_isolated(&dir).unwrap().handle();
+    let mut index = Index::open(&at).unwrap();
+    let base = Source::Ref("base".to_owned());
+    for source in [&base, &main_branch()] {
+        index_mini(&mut index, &handle, source);
+    }
+    let mut cache = QueryCache::new();
+    let d = Query::new(&mut index, &handle, &mut cache)
+        .diff(&main_branch(), &base)
+        .unwrap();
+    let spend = diff::tests::LAST_SPEND.with(std::cell::Cell::get);
+    let text = |at: &ParentRef| match at {
+        ParentRef::System => 0,
+        ParentRef::Container { id } => id.len(),
+        ParentRef::Group { container, dir } => container.len() + dir.len(),
+        ParentRef::Node { id, path, .. } => id.len() + path.len(),
+    };
+    let parents: usize = d
+        .parents
+        .iter()
+        .map(|p| std::mem::size_of::<ParentDiff>() + text(&p.at))
+        .sum();
+    let nodes: usize = d
+        .nodes
+        .iter()
+        .map(|n| {
+            let side = n.compare.as_ref().unwrap();
+            std::mem::size_of::<NodeDiff>() + side.id.len() + side.path.len()
+        })
+        .sum();
+    assert_eq!((d.nodes.len(), d.parents.len()), (2, 1 + 1 + 121 + 1));
+    assert!(parents > 50_000, "{parents}");
+    assert!(spend >= parents + nodes, "{spend} for {parents} + {nodes}");
+}
+
+/// When the tree of a commit can no longer be read, a file its list does not hold counts as
+/// there: nothing is called added on a guess.
+#[test]
+fn a_diff_never_guesses_that_a_file_was_not_there() {
+    let (dir, at) = mini_repo("diff-no-tree", &one_type_each("x", 1), ALL);
+    let handle = GitReader::open_isolated(&dir).unwrap().handle();
+    let mut index = Index::open(&at).unwrap();
+    let main = main_branch();
+    index_mini(&mut index, &handle, &main);
+    std::fs::write(dir.join("x/new.mini"), "type t:New\n").unwrap();
+    index_mini(&mut index, &handle, &Source::Worktree);
+    // The meaning is read, and kept, while the tree is still there.
+    let mut cache = QueryCache::new();
+    let d = Query::new(&mut index, &handle, &mut cache)
+        .diff(&Source::Worktree, &main)
+        .unwrap();
+    assert_eq!(d.nodes[0].change, NodeChange::Added);
+    remove_tree(&dir, "HEAD:x");
+    let handle = GitReader::open_isolated(&dir).unwrap().handle();
+    let d = Query::new(&mut index, &handle, &mut cache)
+        .diff(&Source::Worktree, &main)
+        .unwrap();
+    assert_eq!(d.nodes.len(), 1);
+    assert_eq!(d.nodes[0].reason, Some(NotComparable::NotIndexed));
+}
+
+/// The id of the object `rev` names in the repository at `dir`.
+fn object_id(dir: &Path, rev: &str) -> String {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["rev-parse", rev])
+        .output()
+        .unwrap();
+    String::from_utf8(out.stdout).unwrap().trim().to_owned()
+}
+
+/// Deletes the loose object `rev` names in the repository at `dir`.
+fn remove_tree(dir: &Path, rev: &str) {
+    let id = object_id(dir, rev);
+    std::fs::remove_file(dir.join(".git/objects").join(&id[..2]).join(&id[2..])).unwrap();
+}
+
+/// Whether a commit holds a file is answered for each path in one walk: links, folders and
+/// submodules are not files, and a tree that cannot be read is not an answer.
+#[test]
+fn tree_holds_answers_each_path() {
+    let files: Vec<(String, String)> = ["b/x/y.t", "b/x/z.t", "b.c", "b-d/x.t", "top"]
+        .iter()
+        .map(|p| ((*p).to_owned(), "1\n".to_owned()))
+        .collect();
+    let (dir, _) = mini_repo("tree-holds", &files, ALL);
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("top", dir.join("link")).unwrap();
+        git(&dir, &["add", "-A"]);
+        git(&dir, &["commit", "-q", "-m", "link"]);
+    }
+    let asked = [
+        "top",
+        "b/x/z.t",
+        "b",
+        "b/x",
+        "b.c",
+        "link",
+        "b/x/y.t",
+        "b/x/none.t",
+        "top/under",
+        "no/such",
+        "b-d/x.t",
+        "",
+    ];
+    let reader = GitReader::open_isolated(&dir).unwrap();
+    let handle = reader.handle();
+    let commit = handle.commit_of(&main_branch()).unwrap();
+    let held = handle.tree_holds(commit, &asked);
+    let yes = ["top", "b/x/z.t", "b.c", "b/x/y.t", "b-d/x.t"];
+    for (path, held) in asked.iter().zip(held) {
+        assert_eq!(held, Some(yes.contains(path)), "{path:?}");
+    }
+    assert!(handle.tree_holds(commit, &[]).is_empty());
+
+    // A crafted tree that names `b` many times: nothing is copied for each, and what the first
+    // one does not hold is unknown rather than missing.
+    let commit_tree = |tree: &[u8]| -> crate::git_reader::CommitId {
+        std::fs::write(dir.join(".git/raw"), tree).unwrap();
+        let run = |args: &[&str]| {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(["-c", "user.name=F", "-c", "user.email=f@example.com"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+        let id = run(&["hash-object", "-t", "tree", "--literally", "-w", ".git/raw"]);
+        run(&["commit-tree", "-m", "crafted", &id]).parse().unwrap()
+    };
+    let raw_id = |rev: &str| -> Vec<u8> {
+        let hex = object_id(&dir, rev);
+        (0..20)
+            .map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap())
+            .collect()
+    };
+    let entry = [&b"40000 b\0"[..], &raw_id("HEAD:b")].concat();
+    let many = commit_tree(&entry.repeat(20_000));
+    let paths: Vec<String> = (0..20_000).map(|i| format!("b/x/n{i:05}.t")).collect();
+    let mut asked: Vec<&str> = paths.iter().map(String::as_str).collect();
+    asked.push("b/x/y.t");
+    let held = handle.tree_holds(many, &asked);
+    assert_eq!(held.last(), Some(&Some(true)));
+    assert!(held[..20_000].iter().all(Option::is_none));
+
+    // One path named twice in a crafted tree is one changed file.
+    let blob = [&b"100644 z.mini\0"[..], &raw_id("HEAD:top")].concat();
+    let other = [&b"100644 z.mini\0"[..], &raw_id("HEAD:.arch/system.json")].concat();
+    let twice = commit_tree(&[blob, other].concat());
+    let at = dir.parent().unwrap().join("twice");
+    let mut index = Index::open(&at).unwrap();
+    let sources = [Source::Commit(twice), Source::Commit(commit)];
+    for source in &sources {
+        index_mini(&mut index, &handle, source);
+    }
+    let mut cache = QueryCache::new();
+    let d = Query::new(&mut index, &handle, &mut cache)
+        .diff(&sources[0], &sources[1])
+        .unwrap();
+    let paths: Vec<&str> = d.files.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(paths, ["z.mini"]);
+
+    // The tree of `b/x` is gone from the object store: only what is under it is unknown.
+    remove_tree(&dir, "HEAD:b/x");
+    let handle = GitReader::open_isolated(&dir).unwrap().handle();
+    assert_eq!(
+        handle.tree_holds(commit, &["b.c", "b/x/y.t", "b/x/none.t", "b/no"]),
+        [Some(true), None, None, Some(false)]
+    );
+}

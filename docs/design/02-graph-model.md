@@ -131,4 +131,30 @@ canvas (decided, decision log 26). **Proposed:** it is also an error in `validat
   inspector but do not turn a node amber).
 - **Renames (decided, decision log 26):** removed + added with an identical body hash are paired as
   renamed/moved.
-- A changed child marks its parent "contains changes" so changes are visible from higher levels.
+- **The same ID in another file:** the same path matches first. When exactly one copy is then left
+  on each side, the node moved. With more copies, each place is reported on its own, with a note
+  when the other side still holds the ID elsewhere.
+- **Not comparable:** a node is not called added or removed when its file cannot be trusted on it.
+  That is so when its file on the side it is missing from has a problem (such as a syntax error), was
+  refused by its pack, exists but was not indexed, or was stored by another pack version; and when
+  its file is gone while a new file with the same name or namespace cannot be fully read. A node on
+  both sides is not comparable when two pack versions give it different hashes, or when its body
+  hash differs while a file with a problem lost something under it. A node only a file with a
+  problem has, or one there that differs, is not comparable when the file's other version has a node
+  of the same name and kind that this one lacks: an unclosed brace gives the methods after it other IDs. These nodes are
+  counted apart and do not mark a parent as changed. What is still missed is listed in the query
+  module's docs.
+- **Every changed file in either index list is shown**, also when no node in it differs. Between
+  two commits, so is one that should have been indexed and was not, and files no pack claims are
+  counted. With `WORKTREE`, a changed file in neither list is not seen.
+- With `WORKTREE` on one side, the diff compares the two stored lists by path and git blob ID, so
+  it describes the working tree as it was last indexed.
+- Symbolic links and submodules are never read. Between two commits, changed ones are counted, so a
+  link that now leads elsewhere does not look like no change. A change outside every definition,
+  such as an import, shows only as a changed file.
+- A diff that would take more than 64 MiB, or read more than 2 GiB of stored files, is refused with
+  an error. Its lists are never cut short, because a check that reads half a list would pass what it
+  should fail.
+- A changed child marks its parent "contains changes" so changes are visible from higher levels:
+  every enclosing definition, every directory up to the root, the container and the system. A move
+  marks both the old parents and the new ones.

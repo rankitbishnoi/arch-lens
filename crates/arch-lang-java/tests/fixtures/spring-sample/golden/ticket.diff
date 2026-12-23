@@ -1,0 +1,8 @@
+# The expected node diff from main (base/) to ticket (ticket/ laid over it). Written by hand.
+# One changed node per line: <change> TAB <id> TAB <path> TAB <what changed>, sorted by ID.
+# The last field is "-" for an added or removed node.
+# ArticleService itself is not here: its own declaration and fields are the same, and a type's
+# body leaves out its methods.
+removed	java:com.acme.articles.service.ArticleService#count()	src/main/java/com/acme/articles/service/ArticleService.java	-
+modified	java:com.acme.articles.service.ArticleService#find(String)	src/main/java/com/acme/articles/service/ArticleService.java	body
+added	java:com.acme.articles.service.ArticleService#normalise(String)	src/main/java/com/acme/articles/service/ArticleService.java	-

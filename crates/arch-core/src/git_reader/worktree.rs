@@ -13,6 +13,66 @@ use super::{BlobId, Error, FileEntry, FileList, Origin, Oversized, PathFilter, R
 /// How much of a file over the ceiling is held at a time while it is hashed.
 const HASH_PIECE_BYTES: usize = 64 << 10;
 
+/// Looks up which paths have a regular file on disk, reached without a symbolic link, whether or
+/// not a listing would include it. Opens nothing. It remembers the last directory it went into,
+/// so many paths in one deep directory, in path order, look at each directory above them once.
+pub(crate) struct OnDisk<'w> {
+    workdir: &'w Path,
+    /// A directory under the working tree, no link among it and its parents; `""` for the root.
+    dir: String,
+}
+
+impl OnDisk<'_> {
+    /// Whether there is one at `path` (repository-relative, `/`-separated). A path that is not
+    /// plainly under the working tree, such as one with a `..`, has none.
+    pub(crate) fn has(&mut self, path: &str) -> std::io::Result<bool> {
+        if path.split('/').any(|part| matches!(part, "" | "." | "..")) {
+            return Ok(false);
+        }
+        let parent = path.rfind('/').map_or("", |i| &path[..i]);
+        while !is_under(parent, &self.dir) {
+            let up = self.dir.rfind('/').unwrap_or(0);
+            self.dir.truncate(up);
+        }
+        let rest = parent[self.dir.len()..].trim_start_matches('/').to_owned();
+        for part in rest.split('/').filter(|part| !part.is_empty()) {
+            let before = self.dir.len();
+            if before > 0 {
+                self.dir.push('/');
+            }
+            self.dir.push_str(part);
+            let is_dir = self.kind(&self.dir).map(|k| k.is_some_and(|k| k.is_dir()));
+            if !matches!(is_dir, Ok(true)) {
+                self.dir.truncate(before);
+                return is_dir;
+            }
+        }
+        Ok(self.kind(path)?.is_some_and(|k| k.is_file()))
+    }
+
+    /// What is at `path`, a link itself and not what it leads to; `None` when nothing is.
+    fn kind(&self, path: &str) -> std::io::Result<Option<std::fs::FileType>> {
+        match std::fs::symlink_metadata(self.workdir.join(path)) {
+            Ok(meta) => Ok(Some(meta.file_type())),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
+    }
+}
+
+/// Whether directory `path` is `dir` or under it; every one is under `""`.
+fn is_under(path: &str, dir: &str) -> bool {
+    path.strip_prefix(dir)
+        .is_some_and(|rest| dir.is_empty() || rest.is_empty() || rest.starts_with('/'))
+}
+
 /// How often a file that keeps getting shorter while it is hashed is tried before giving up.
 const HASH_ATTEMPTS: usize = 3;
 
@@ -26,15 +86,40 @@ impl ReaderHandle {
         self.repo.workdir().ok_or(Error::NoWorktree)
     }
 
-    /// Walks the working tree as git does, with `patterns` as pathspecs (none: everything), or
-    /// for the files directly in the directory `only_in`. The names are collected and counted
-    /// first, so a listing over its ceiling stops before any file is opened.
+    /// The files [`Self::walk_paths`] finds, each with its id. The names are collected and
+    /// counted first, so a listing over its ceiling stops before any file is opened.
     fn walk(
         &self,
         patterns: Vec<BString>,
         filter: &PathFilter,
         only_in: Option<&str>,
     ) -> Result<FileList, Error> {
+        let workdir = self.workdir()?.to_path_buf();
+        let (paths, skipped) = self.walk_paths(patterns, filter, only_in)?;
+        let mut entries = Vec::with_capacity(paths.len());
+        for path in paths {
+            // Listed as a regular file; if it has gone or changed type since, leave it out. An
+            // unreadable file fails the listing with `Io` rather than silently going missing.
+            if let Some(id) = hash_regular_file(&workdir, &path, self.limits.file_bytes)? {
+                entries.push(FileEntry {
+                    path,
+                    id,
+                    origin: Origin::Worktree,
+                });
+            }
+        }
+        Ok(FileList { entries, skipped })
+    }
+
+    /// Walks the working tree as git does, with `patterns` as pathspecs (none: everything), or
+    /// for the files directly in the directory `only_in`. Returns the paths found, sorted, and
+    /// how many were left out because they are not UTF-8. Opens none of the files.
+    fn walk_paths(
+        &self,
+        patterns: Vec<BString>,
+        filter: &PathFilter,
+        only_in: Option<&str>,
+    ) -> Result<(Vec<String>, usize), Error> {
         let workdir = self.workdir()?.to_path_buf();
         let index = self.repo.index_or_empty().map_err(Error::object)?;
         self.check_tracked_gitignores(&workdir, &index)?;
@@ -89,19 +174,7 @@ impl ReaderHandle {
             }
         }
         paths.sort_unstable();
-        let mut entries = Vec::with_capacity(paths.len());
-        for path in paths {
-            // Listed as a regular file; if it has gone or changed type since, leave it out. An
-            // unreadable file fails the listing with `Io` rather than silently going missing.
-            if let Some(id) = hash_regular_file(&workdir, &path, self.limits.file_bytes)? {
-                entries.push(FileEntry {
-                    path,
-                    id,
-                    origin: Origin::Worktree,
-                });
-            }
-        }
-        Ok(FileList { entries, skipped })
+        Ok((paths, skipped))
     }
 
     /// Refuses a tracked `.gitignore` over [`MAX_GITIGNORE_BYTES`] before gix's walk reads it
@@ -184,6 +257,56 @@ impl ReaderHandle {
         let literal = BString::from(format!(":(top,literal){path}"));
         let list = self.walk(vec![literal], &PathFilter::all(), None)?;
         Ok(list.entries.into_iter().find(|e| e.path == path))
+    }
+
+    /// Looks paths up on disk (see [`OnDisk`]).
+    pub(crate) fn on_disk(&self) -> Result<OnDisk<'_>, Error> {
+        Ok(OnDisk {
+            workdir: self.workdir()?,
+            dir: String::new(),
+        })
+    }
+
+    /// Whether a listing of the working tree would include each of `paths`, by the rules of
+    /// [`Self::worktree_entry`]; `None` where that cannot be told. One walk for all of them, and
+    /// no file is opened.
+    pub(crate) fn worktree_lists(&self, paths: &[&str]) -> Vec<Option<bool>> {
+        let Ok(workdir) = self.workdir() else {
+            return vec![None; paths.len()];
+        };
+        let usable: Vec<bool> = paths
+            .iter()
+            .map(|path| check_relative_path(workdir, path).is_ok())
+            .collect();
+        let literals: Vec<BString> = paths
+            .iter()
+            .zip(&usable)
+            .filter(|&(_, &usable)| usable)
+            .map(|(path, _)| BString::from(format!(":(top,literal){path}")))
+            .collect();
+        if literals.is_empty() {
+            return vec![None; paths.len()];
+        }
+        let found = self.walk_paths(literals, &PathFilter::all(), None);
+        paths
+            .iter()
+            .zip(usable)
+            .map(|(&path, usable)| {
+                let (found, _) = found.as_ref().ok()?;
+                usable.then(|| found.binary_search_by(|f| f.as_str().cmp(path)).is_ok())
+            })
+            .collect()
+    }
+
+    /// Whether git leaves some tracked files out of the working tree on purpose: a sparse
+    /// checkout, or entries marked skip-worktree by hand. Their files read as deleted.
+    pub(crate) fn worktree_is_sparse(&self) -> Result<bool, Error> {
+        let index = self.repo.index_or_empty().map_err(Error::object)?;
+        Ok(index.is_sparse()
+            || index
+                .entries()
+                .iter()
+                .any(|e| e.flags.contains(gix::index::entry::Flags::SKIP_WORKTREE)))
     }
 
     /// Reads and hashes one working-tree file, failing if it is no longer a regular file or is
@@ -559,6 +682,55 @@ mod tests {
             self.0 += n;
             Ok(n)
         }
+    }
+
+    /// Asked in path order or not, a path is there only as a regular file under the working
+    /// tree, and never past a link or a `..`.
+    #[cfg(unix)]
+    #[test]
+    fn on_disk_stays_under_the_working_tree() {
+        let root = std::env::temp_dir().join(format!("arch-core-on-disk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("work");
+        std::fs::create_dir_all(dir.join("a/b/c")).unwrap();
+        std::fs::create_dir_all(dir.join("a/bd")).unwrap();
+        for file in [
+            "work/a/bd/h",
+            "work/a/b/c/f",
+            "work/a/b/g",
+            "work/ab",
+            "outside",
+        ] {
+            std::fs::write(root.join(file), "x").unwrap();
+        }
+        std::os::unix::fs::symlink("a", dir.join("link")).unwrap();
+        std::os::unix::fs::symlink("ab", dir.join("file-link")).unwrap();
+        let mut disk = OnDisk {
+            workdir: &dir,
+            dir: String::new(),
+        };
+        for (path, there) in [
+            ("a/b/c/f", true),
+            ("a/b/c/none", false),
+            ("a/b/g", true),
+            ("a/bd/h", true),
+            ("a/b", false),
+            ("a/none/f", false),
+            ("a/b/c/f", true),
+            ("ab", true),
+            ("ab/f", false),
+            ("link/b/g", false),
+            ("file-link", false),
+            ("a/b/g", true),
+            ("../outside", false),
+            ("a/../../outside", false),
+            ("a//b/g", false),
+            ("./ab", false),
+            ("", false),
+        ] {
+            assert_eq!(disk.has(path).unwrap(), there, "{path:?}");
+        }
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

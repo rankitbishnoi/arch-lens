@@ -188,6 +188,7 @@
 //! A hung run holds the indexing lock, so every other process waits to index that repository
 //! until the hung one is stopped.
 
+pub(crate) mod changes;
 mod check;
 mod clean;
 mod encode;

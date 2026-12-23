@@ -108,12 +108,7 @@ impl PackRegistry {
 
     /// The pack that claims `path` (repository-relative, `/`-separated), if any.
     pub fn pack_for(&self, path: &str) -> Option<&dyn LanguagePack> {
-        let file_name = path.rsplit('/').next().unwrap_or(path);
-        let dot = file_name.rfind('.')?;
-        if dot == 0 || dot + 1 == file_name.len() {
-            return None;
-        }
-        let index = *self.by_extension.get(&file_name[dot + 1..])?;
+        let index = *self.by_extension.get(extension(path)?)?;
         Some(self.packs[index].as_ref())
     }
 
@@ -133,6 +128,16 @@ impl PackRegistry {
         let pack = self.pack_for(path)?;
         Some((PackStamp::of(pack), extract_with(pack, bytes)))
     }
+}
+
+/// The extension of `path`, by the rule packs are chosen by (see [`PackRegistry`]).
+pub(crate) fn extension(path: &str) -> Option<&str> {
+    let file_name = path.rsplit('/').next().unwrap_or(path);
+    let dot = file_name.rfind('.')?;
+    if dot == 0 || dot + 1 == file_name.len() {
+        return None;
+    }
+    Some(&file_name[dot + 1..])
 }
 
 /// Runs `pack` on `bytes` and applies core's checks.

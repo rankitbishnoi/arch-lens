@@ -6,7 +6,7 @@ use std::str::FromStr as _;
 
 use rusqlite::{Connection, OptionalExtension as _, params};
 
-use crate::extract::{Definition, DefinitionKind, FileExtraction};
+use crate::extract::{Definition, DefinitionKind, FileExtraction, PackError, Problem};
 use crate::git_reader::BlobId;
 
 use super::schema::POSITION_BITS;
@@ -208,7 +208,7 @@ pub(crate) fn symbol_by_id(
 
 /// The first definition with id `?1` at key `?2` or later, in a stored file that list `?3`
 /// holds. Driven from the id index, so an id the list does not hold costs one index probe.
-const NEXT_HOLDER: &str = "SELECT d.k FROM defs d WHERE d.id = ?1 AND d.k >= ?2
+pub(super) const NEXT_HOLDER: &str = "SELECT d.k FROM defs d WHERE d.id = ?1 AND d.k >= ?2
      AND EXISTS (SELECT 1 FROM ref_files f WHERE f.blob_id = (d.k >> 24) AND f.ref_id = ?3)
      ORDER BY d.k LIMIT 1";
 
@@ -511,25 +511,71 @@ pub(crate) struct FileTree {
     pub(crate) counts: Vec<(u32, u32)>,
 }
 
+/// Which pack, at which version, and which extraction format a stored file came from. Hashes and
+/// ids of two files compare only when both have the same one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Stamp {
+    pub(crate) pack: String,
+    pub(crate) pack_version: u32,
+    pub(crate) format_version: u32,
+}
+
+/// A stored file whole: its definitions, and what says how far they can be trusted.
+#[derive(Debug, Clone)]
+pub(crate) struct StoredTree {
+    pub(crate) tree: FileTree,
+    pub(crate) stamp: Stamp,
+    pub(crate) namespace: Option<String>,
+    /// What the pack or core could not handle; any flags the file.
+    pub(crate) problems: Vec<Problem>,
+    /// The pack's error, when it could not extract anything.
+    pub(crate) failed: Option<PackError>,
+    /// Roughly the bytes read for it (see [`Loaded::bytes`]).
+    pub(crate) bytes: usize,
+}
+
+/// The definitions of stored file `blob_id` (see [`stored_tree`]).
+pub(crate) fn file_tree(
+    conn: &Connection,
+    checked: &mut Checked,
+    blob_id: i64,
+) -> Result<FileTree, IndexError> {
+    Ok(stored_tree(conn, checked, blob_id)?.tree)
+}
+
 /// Stored file `blob_id`, loaded whole and checked as [`store::load`] checks it, with each
 /// definition's parent position read from its rows in the same transaction (the loaded
 /// definitions name their parent by id, which may repeat in a file). The rows are those the
 /// load read, so the two agree unless SQLite answers the same range two ways; that is checked
 /// all the same, and a disagreement is [`IndexError::Damaged`]. A file whose pack failed has no
 /// definitions.
-pub(crate) fn file_tree(
+pub(crate) fn stored_tree(
     conn: &Connection,
     checked: &mut Checked,
     blob_id: i64,
-) -> Result<FileTree, IndexError> {
+) -> Result<StoredTree, IndexError> {
     #[cfg(test)]
     counters::TREE_LOADS.with(|n| n.set(n.get() + 1));
     let loaded = store::load(conn, blob_id, checked)?.ok_or_else(|| IndexError::Damaged {
         message: format!("a list points at stored file {blob_id}, which is missing"),
     })?;
-    let definitions = match loaded.outcome {
-        StoredOutcome::Extracted(x) => x.definitions,
-        StoredOutcome::Failed(_) => return Ok(FileTree::default()),
+    let stamp = Stamp {
+        pack: loaded.pack,
+        pack_version: loaded.pack_version,
+        format_version: loaded.format_version,
+    };
+    let (definitions, namespace, problems) = match loaded.outcome {
+        StoredOutcome::Extracted(x) => (x.definitions, x.namespace, x.problems),
+        StoredOutcome::Failed(error) => {
+            return Ok(StoredTree {
+                tree: FileTree::default(),
+                stamp,
+                namespace: None,
+                problems: Vec::new(),
+                failed: Some(error),
+                bytes: loaded.bytes,
+            });
+        }
     };
     let types = definitions
         .iter()
@@ -555,10 +601,17 @@ pub(crate) fn file_tree(
         .map(|(d, p)| (d.kind, *p))
         .collect();
     let counts = subtree_counts(&shape);
-    Ok(FileTree {
-        definitions,
-        parents,
-        counts,
+    Ok(StoredTree {
+        tree: FileTree {
+            definitions,
+            parents,
+            counts,
+        },
+        stamp,
+        namespace,
+        problems,
+        failed: None,
+        bytes: loaded.bytes,
     })
 }
 
@@ -626,8 +679,10 @@ pub(crate) mod counters {
         /// Narrow reads of one stored file's rows for ordering ([`super::top_definitions`]) on
         /// this thread.
         pub(crate) static NARROW_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-        /// Stored files loaded whole by [`super::file_tree`] on this thread.
+        /// Stored files loaded whole by [`super::stored_tree`] on this thread.
         pub(crate) static TREE_LOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        /// Ids looked up by [`held_ids`](crate::index::changes::held_ids) on this thread.
+        pub(crate) static ID_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 }
 

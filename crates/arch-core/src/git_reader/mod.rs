@@ -180,6 +180,7 @@ impl FileChange {
 
 /// The changes between two sources.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ChangeList {
     /// Changed files that passed the filter, sorted by path.
     pub changes: Vec<FileChange>,
@@ -187,6 +188,10 @@ pub struct ChangeList {
     /// paths only; with a `WORKTREE` side it counts every such path on either side, changed or
     /// not, since an unreadable name cannot be compared.
     pub skipped: usize,
+    /// Changed symbolic links and submodules, which are never read: added, deleted, pointed
+    /// somewhere else, or swapped with a file (which is in `changes` too). `None` with a
+    /// `WORKTREE` side, whose listing does not say.
+    pub links: Option<usize>,
 }
 
 /// A run of changed lines. Ranges are 0-based and half-open: `before` indexes the base file's

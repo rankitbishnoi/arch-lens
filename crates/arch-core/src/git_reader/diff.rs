@@ -50,6 +50,7 @@ impl ReaderHandle {
         head: &Source,
         filter: &PathFilter,
     ) -> Result<ChangeList, Error> {
+        let mut links = None;
         let (mut changes, skipped): (Vec<FileChange>, usize) = match (base, head) {
             (Source::Worktree, Source::Worktree) => return Err(Error::InvalidSourcePair),
             (Source::Worktree, commit) => {
@@ -65,7 +66,7 @@ impl ReaderHandle {
                     origin: Origin::Commit(commit),
                 };
                 let mut changes = Vec::new();
-                let skipped = self.diff_trees(Some(ca), Some(cb), |change| {
+                let left_out = self.diff_trees(Some(ca), Some(cb), |change| {
                     changes.extend(match change {
                         BlobChange::Added(p, id) => filter
                             .matches(&p)
@@ -81,11 +82,16 @@ impl ReaderHandle {
                         }
                     });
                 })?;
-                (changes, skipped)
+                links = Some(left_out.links);
+                (changes, left_out.skipped)
             }
         };
         changes.sort_by(|a, b| a.path().cmp(b.path()));
-        Ok(ChangeList { changes, skipped })
+        Ok(ChangeList {
+            changes,
+            skipped,
+            links,
+        })
     }
 
     fn commit_to_worktree(
