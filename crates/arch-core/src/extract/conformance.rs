@@ -60,14 +60,20 @@ fn write_extraction(text: &mut String, x: &FileExtraction) {
             Some(t) => type_ref(t),
             None => "-".to_owned(),
         };
+        let arguments: Vec<String> = c
+            .arguments
+            .iter()
+            .map(|a| a.as_ref().map_or_else(|| "-".to_owned(), type_ref))
+            .collect();
         let _ = writeln!(
             text,
-            "call\t{}\t{}\t{}\t{}\t{}\t{}",
+            "call\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             opt(c.caller),
             esc(&c.name),
             some(c.receiver.as_deref()),
             receiver_type,
             c.arity,
+            arguments.join(","),
             c.line
         );
     }
@@ -89,7 +95,7 @@ fn write_definition(text: &mut String, d: &Definition) {
     let supertypes: Vec<String> = d.supertypes.iter().map(type_ref).collect();
     let _ = writeln!(
         text,
-        "def\t{}\t{kind}\t{}\t{}\t{}\t{}..{}\t{}\t{visibility}\t{}\t{}\t{}",
+        "def\t{}\t{kind}\t{}\t{}\t{}\t{}..{}\t{}\t{visibility}\t{}\t{}\t{}\t{}",
         esc(&d.id),
         esc(&d.pack_kind),
         esc(&d.label),
@@ -100,7 +106,8 @@ fn write_definition(text: &mut String, d: &Definition) {
         esc(&d.visibility_text),
         d.body_hash
             .map_or_else(|| "-".to_owned(), |h| h.to_string()),
-        supertypes.join(",")
+        supertypes.join(","),
+        d.generated_members
     );
 }
 

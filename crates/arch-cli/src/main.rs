@@ -137,7 +137,7 @@ fn cache_clean(all: bool) -> Result<(), String> {
             println!("in use: {}", path.display());
         }
         for path in &report.left {
-            println!("left: {} (not an ArchLens v2 file)", path.display());
+            println!("left: {} (not an ArchLens v3 file)", path.display());
         }
         files += report.removed.len();
         bytes += report.removed.iter().map(|(_, size)| size).sum::<u64>();

@@ -603,15 +603,18 @@ The store in `arch_core::index`, as the owner decided it on 2026-12-18 (decision
   of the canonical common git directory, so linked worktrees share one index. Folders are created
   with mode 0700, and a repository's folder that anyone else can read, write or enter is refused,
   since what is stored there is served as the repository's contents.
-- **Files:** `index-v2.current` holds the number of the live generation; `index-v2-g<N>.sqlite`
+- **Files:** `index-v3.current` holds the number of the live generation; `index-v3-g<N>.sqlite`
   (with its `-wal` and `-shm`) is generation N. Every call re-reads the pointer and moves to the
-  generation it names. A process holds a shared lock on `index-v2-g<N>.lock` while it has
-  generation N open, so a generation can be deleted only when no process has it. `v2` is the
+  generation it names. A process holds a shared lock on `index-v3-g<N>.lock` while it has
+  generation N open, so a generation can be deleted only when no process has it. `v3` is the
   version of the tables, so binaries with different versions never share a file. Version 2
-  (2026-12-20) added the summary columns and list versions below; the first run after an
-  upgrade indexes every file again, and `cache clean` leaves the `index-v1-*` files, which can be
-  deleted by hand once no older binary runs.
-- **One indexer:** an indexing run holds an exclusive lock on `index-v2.indexing.lock` from before its
+  (2026-12-20) added the summary columns and list versions below; version 3 (2026-12-23) adds
+  room for each call site's argument types, and whether other code, such as Lombok, may add members
+  to a type (extraction format 2). The first run after an upgrade indexes
+  every file again, and `cache clean` leaves the older versions' files (`index-v2-*`, including
+  `index-v2.indexing.lock`, and `index-v1-*`), which can be deleted by hand once no older binary
+  runs.
+- **One indexer:** an indexing run holds an exclusive lock on `index-v3.indexing.lock` from before its
   first lookup to its last write; a second run waits, with no time limit, then finds the first
   one's results. The pointer is written only under that lock, so it never moves during a run, and
   a generation's file is created, with its tables checkpointed into it, before the pointer names

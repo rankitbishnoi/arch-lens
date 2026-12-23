@@ -8,7 +8,9 @@ use rusqlite::{Connection, OptionalExtension as _, params};
 
 use crate::extract::{BodyHash, Definition, DefinitionKind, FileExtraction, PackError, Visibility};
 
-use super::encode::{Bad, Extras, Writer, checksum, decode_supertypes, encode_supertypes};
+use super::encode::{
+    Bad, Extras, MAX_ARGUMENTS, Writer, checksum, decode_supertypes, encode_supertypes,
+};
 use super::schema::{MAX_DEFINITIONS, POSITION_BITS};
 use super::{IndexError, StoredOutcome, tokens};
 
@@ -44,7 +46,7 @@ pub(crate) fn lookup(conn: &Connection, key: BlobKey<'_>) -> Result<Option<i64>,
 /// text-search table. Measured at up to 3.2 for ids of many words.
 pub(crate) const TEXT_FACTOR: (u64, u64) = (13, 4);
 
-/// WAL bytes per definition row on top of its text: one page. In an index that already holds
+/// WAL bytes per definition row on top of its text, its number columns included: one page. In an index that already holds
 /// many definitions, a row whose id and label land far from the last one dirties about a page
 /// of the id or label index (measured 3.7 KB a definition with names spread at random, against
 /// 170 B in an empty index), and SQLite writes every dirtied page whole.
@@ -105,11 +107,16 @@ pub(crate) fn wal_estimate(outcome: Result<&FileExtraction, &PackError>) -> u64 
         extras += (i.target.len() + i.binds.as_ref().map_or(0, String::len)) as u64 + 16;
     }
     for c in &x.calls {
-        extras += (c.name.len() + c.receiver.as_ref().map_or(0, String::len)) as u64 + 24;
+        extras += (c.name.len() + c.receiver.as_ref().map_or(0, String::len)) as u64 + 28;
         extras += c
             .receiver_type
             .as_ref()
             .map_or(0, |t| t.name.len() as u64 + 8);
+        extras += c
+            .arguments
+            .iter()
+            .map(|a| a.as_ref().map_or(1, |t| t.name.len() as u64 + 8))
+            .sum::<u64>();
     }
     for p in &x.problems {
         extras += p.message.len() as u64 + 24;
@@ -135,6 +142,7 @@ struct Row<'a> {
     visibility_text: &'a [u8],
     body_hash: Option<&'a [u8]>,
     supertypes: &'a [u8],
+    generated_members: i64,
 }
 
 /// The bytes the checksum covers: the blob row's fields, then every definition row in order,
@@ -171,6 +179,7 @@ fn checksum_bytes<'a>(
         w.bytes(row.visibility_text);
         w.opt_bytes(row.body_hash);
         w.bytes(row.supertypes);
+        w.0.extend_from_slice(&row.generated_members.to_le_bytes());
     }
     w.0
 }
@@ -257,6 +266,17 @@ fn positions(definitions: &[Definition]) -> Result<Vec<Option<i64>>, PackError> 
     Ok(out)
 }
 
+/// Refuses a file with more call arguments than can be read back.
+fn few_arguments(x: &FileExtraction) -> Result<(), PackError> {
+    let arguments: usize = x.calls.iter().map(|c| c.arguments.len()).sum();
+    if arguments > MAX_ARGUMENTS {
+        return Err(PackError::new(format!(
+            "the file's calls have {arguments} arguments; the index stores at most {MAX_ARGUMENTS}"
+        )));
+    }
+    Ok(())
+}
+
 /// Stores one file's result under `key` and returns the blob row's id. When another run stored
 /// the same key first, its row is kept and its id returned.
 pub(crate) fn insert(
@@ -266,7 +286,7 @@ pub(crate) fn insert(
 ) -> Result<i64, IndexError> {
     let empty: &[Definition] = &[];
     let (definitions, parents, extras, namespace) = match outcome {
-        Ok(x) => match positions(&x.definitions) {
+        Ok(x) => match few_arguments(x).and_then(|()| positions(&x.definitions)) {
             Ok(parents) => (
                 &x.definitions[..],
                 parents,
@@ -302,6 +322,7 @@ pub(crate) fn insert(
         visibility_text: d.visibility_text.as_bytes(),
         body_hash: body_hashes[i].as_deref().map(str::as_bytes),
         supertypes: &supertypes[i],
+        generated_members: i64::from(d.generated_members),
     });
     let ck = checksum(key.hash, &checksum_bytes(key, def_count, &extras, rows)) as i64;
 
@@ -334,8 +355,8 @@ pub(crate) fn insert(
     }
     let mut insert_def = conn.prepare_cached(
         "INSERT INTO defs(k, id, kind, pack_kind, label, parent_ord, start, end, signature,
-                          visibility, visibility_text, body_hash, supertypes)
-         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                          visibility, visibility_text, body_hash, supertypes, generated_members)
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
     )?;
     let mut insert_fts = conn.prepare_cached("INSERT INTO fts(rowid, tokens) VALUES(?1, ?2)")?;
     for (i, d) in definitions.iter().enumerate() {
@@ -354,6 +375,7 @@ pub(crate) fn insert(
             d.visibility_text,
             body_hashes[i],
             supertypes[i],
+            d.generated_members,
         ])?;
         insert_fts.execute(params![
             k,
@@ -460,6 +482,7 @@ struct OwnedRow {
     visibility_text: Vec<u8>,
     body_hash: Option<Vec<u8>>,
     supertypes: Vec<u8>,
+    generated_members: i64,
 }
 
 impl OwnedRow {
@@ -488,6 +511,7 @@ impl OwnedRow {
             visibility_text: &self.visibility_text,
             body_hash: self.body_hash.as_deref(),
             supertypes: &self.supertypes,
+            generated_members: self.generated_members,
         }
     }
 }
@@ -533,7 +557,7 @@ pub(crate) fn load(
     let low = blob_id << POSITION_BITS;
     let mut defs_stmt = conn.prepare_cached(
         "SELECT k, id, kind, pack_kind, label, parent_ord, start, end, signature, visibility,
-                visibility_text, body_hash, supertypes
+                visibility_text, body_hash, supertypes, generated_members
          FROM defs WHERE k >= ?1 AND k < ?2 ORDER BY k",
     )?;
     let mut rows = Vec::new();
@@ -556,6 +580,7 @@ pub(crate) fn load(
             visibility_text: bytes(r.get_ref(10)?, blob_id)?.to_vec(),
             body_hash: opt_bytes(r.get_ref(11)?, blob_id)?.map(<[u8]>::to_vec),
             supertypes: bytes(r.get_ref(12)?, blob_id)?.to_vec(),
+            generated_members: int(r.get_ref(13)?, blob_id)?,
         });
     }
     drop(found);
@@ -647,6 +672,11 @@ pub(crate) fn load(
                         ),
                     },
                     supertypes: decode_supertypes(&r.supertypes).map_err(bad(blob_id))?,
+                    generated_members: match r.generated_members {
+                        0 => false,
+                        1 => true,
+                        _ => return Err(damaged(blob_id, "unknown generated-members value")),
+                    },
                 });
             }
             StoredOutcome::Extracted(FileExtraction {
@@ -722,7 +752,8 @@ mod tests {
                 "class A",
                 Visibility::Public,
             )
-            .with_supertypes(vec![crate::extract::TypeRef::resolved("B")]),
+            .with_supertypes(vec![crate::extract::TypeRef::resolved("B")])
+            .with_generated_members(),
         );
         x.definitions.push(
             Definition::new(
@@ -746,9 +777,44 @@ mod tests {
             .unwrap();
         // A regression pin over the whole layout `checksum_bytes` builds: any change to it
         // makes every stored index read as damaged, so it needs a new schema version.
-        assert_eq!(format!("{:016x}", ck as u64), "e91cae6298fd12ab");
+        assert_eq!(format!("{:016x}", ck as u64), "a0198d6e9f45ae43");
         let loaded = load(&conn, id, &mut Checked::default()).unwrap().unwrap();
         assert_eq!(loaded.outcome, StoredOutcome::Extracted(x));
+        drop(conn);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn more_call_arguments_than_can_be_read_back_are_refused() {
+        let (dir, conn) = scratch("arguments");
+        let store = |n: usize, hash: u8| {
+            let mut x = FileExtraction::new();
+            for arguments in [n / 2, n - n / 2] {
+                x.calls.push(
+                    crate::extract::CallSite::new("f", 0, 0).with_arguments(vec![None; arguments]),
+                );
+            }
+            let hash = [hash; 20];
+            let key = BlobKey {
+                hash: &hash,
+                pack: "toy",
+                pack_version: 1,
+                format_version: FORMAT_VERSION,
+            };
+            // The same rows, written past the check, cannot be read back either.
+            let decoded = Extras::decode(&Extras::of(&x).encode());
+            let id = insert(&conn, key, Ok(&x)).unwrap();
+            let loaded = load(&conn, id, &mut Checked::default()).unwrap().unwrap();
+            (loaded.outcome, decoded.is_ok())
+        };
+        let (kept, decoded) = store(MAX_ARGUMENTS, 1);
+        assert!(matches!(kept, StoredOutcome::Extracted(_)) && decoded);
+        let (refused, decoded) = store(MAX_ARGUMENTS + 1, 2);
+        assert!(!decoded);
+        let StoredOutcome::Failed(e) = refused else {
+            panic!("kept too many arguments")
+        };
+        assert!(e.message.contains("at most 4194304"), "{}", e.message);
         drop(conn);
         std::fs::remove_dir_all(&dir).unwrap();
     }

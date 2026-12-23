@@ -145,6 +145,7 @@ fn pack_output_reaches_the_run_with_its_file() {
             TypeRef::unresolved("Mixin")
         ]
     );
+    assert!(full.generated_members);
 
     let go = &x.definitions[1];
     assert_eq!(go.id, "t:Full#go");
@@ -152,6 +153,7 @@ fn pack_output_reaches_the_run_with_its_file() {
     assert_eq!(go.parent.as_deref(), Some("t:Full"));
     assert_eq!(go.lines, 5..8);
     assert_eq!(go.signature, "go(int)");
+    assert!(!go.generated_members);
     assert_eq!(
         go.body_hash,
         Some(BodyHash::of(b"fn t:Full#go go pub 8 go(int) parent=t:Full"))
@@ -171,7 +173,8 @@ fn pack_output_reaches_the_run_with_its_file() {
             CallSite::new("save", 2, 6)
                 .with_caller(1)
                 .with_receiver("repo")
-                .with_receiver_type(TypeRef::resolved("com.acme.Repo")),
+                .with_receiver_type(TypeRef::resolved("com.acme.Repo"))
+                .with_arguments(vec![Some(TypeRef::resolved("long")), None]),
             CallSite::new("helper", 0, 7).with_receiver_type(TypeRef::unresolved("Thing")),
         ]
     );
@@ -372,7 +375,7 @@ fn output_digest_is_pinned_for_a_file_with_every_field() {
             &TOY,
             &[FULL.as_bytes(), b"boom\n", b"fn t:E#e e pub 1 e(a,b?\\c)\n"]
         ),
-        "cd7804e58c491de5"
+        "38f60e698a4e3245"
     );
 }
 
@@ -421,9 +424,10 @@ impl LanguagePack for SeparatorPack {
         out.imports
             .push(Import::new(text("target"), ImportKind::Type, 0).with_binds(text("binds")));
         out.calls.push(
-            CallSite::new(text("call"), 0, 0)
+            CallSite::new(text("call"), 2, 0)
                 .with_receiver(text("receiver"))
-                .with_receiver_type(TypeRef::unresolved(text("type"))),
+                .with_receiver_type(TypeRef::unresolved(text("type")))
+                .with_arguments(vec![Some(TypeRef::resolved(text("argument"))), None]),
         );
         out.problems.push(Problem::new(text("problem")));
         Ok(out)
@@ -435,7 +439,7 @@ fn output_digest_escapes_every_text_field() {
     // Pinned: a field written without escaping its separators changes this digest.
     assert_eq!(
         conformance::output_digest(&SeparatorPack, &[b"ok", b"fail"]),
-        "dbec432d7553b201"
+        "ae501d853f6528ad"
     );
 }
 
@@ -692,7 +696,7 @@ fn registry_lists_pack_versions() {
 #[test]
 fn format_version_is_exposed() {
     // Pinned: a change of format invalidates every stored result, so it is made on purpose.
-    assert_eq!(extract::FORMAT_VERSION, 1);
+    assert_eq!(extract::FORMAT_VERSION, 2);
 }
 
 // ---------------------------------------------------------------- the run

@@ -54,17 +54,27 @@
 //!   [`ReaderHandle`](crate::git_reader::ReaderHandle).
 //! - [`PackRegistry::pack_for`] and [`PackRegistry::extract`] work on one path and its bytes,
 //!   for a caller that reads files itself.
+//!
+//! # Joining calls
+//!
+//! A pack resolves what it can from one file. Joining a call site to definitions in other
+//! files happens when a ref's files are joined, through the index's symbol table: core asks
+//! the pack that extracted the file for a [`CallLinker`] ([`LanguagePack::call_linker`]), which
+//! looks definitions up through [`Symbols`] and labels each target [`CallLabel::Resolved`] or
+//! [`CallLabel::Guessed`]. The index's call edges are built this way. No pack joins calls yet.
 
 pub mod conformance;
 
 mod checks;
 mod error;
+mod link;
 mod model;
 mod pack;
 mod registry;
 mod run;
 
 pub use error::{PackError, RegistryError};
+pub use link::{CallLabel, CallLinker, CallTarget, Stop, Symbol, Symbols};
 pub use model::{
     BodyHash, CallSite, Definition, DefinitionKind, FileExtraction, Import, ImportKind,
     InvalidBodyHash, Problem, TypeRef, Visibility,
@@ -80,5 +90,5 @@ pub use run::{
 /// The version of the extraction format: the model in this module, the [`BodyHash`] function,
 /// and core's canonical order and drop rules. It changes when stored results from an earlier version can no longer be read the
 /// same way. Store it next to each pack's version, and treat a change as invalidating every
-/// pack's results.
-pub const FORMAT_VERSION: u32 = 1;
+/// pack's results. Version 2 added [`CallSite::arguments`] and [`Definition::generated_members`].
+pub const FORMAT_VERSION: u32 = 2;

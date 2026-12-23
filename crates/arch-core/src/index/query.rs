@@ -2,6 +2,7 @@
 //! one read transaction its caller opens and ends.
 
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::str::FromStr as _;
 
 use rusqlite::{Connection, OptionalExtension as _, params};
@@ -31,44 +32,67 @@ const _: () = assert!(POSITION_BITS == 24);
 const LOADED_CAP: usize = 64;
 
 /// Blobs loaded during one query, each loaded (and checked) once while it is kept.
-struct Blobs<'c> {
+pub(crate) struct Blobs<'c> {
     conn: &'c Connection,
     checked: &'c mut Checked,
-    loaded: HashMap<i64, Loaded>,
+    loaded: HashMap<i64, Rc<Loaded>>,
+    /// The most kept, or `None` when the caller bounds what it loads.
+    cap: Option<usize>,
 }
 
 impl<'c> Blobs<'c> {
-    fn new(conn: &'c Connection, checked: &'c mut Checked) -> Self {
+    pub(crate) fn new(conn: &'c Connection, checked: &'c mut Checked) -> Self {
         Self {
             conn,
             checked,
             loaded: HashMap::new(),
+            cap: Some(LOADED_CAP),
         }
     }
 
-    fn get(&mut self, blob_id: i64) -> Result<&Loaded, IndexError> {
+    /// Keeps every file it loads: for a caller that counts what it loads against its own limit,
+    /// each file once.
+    pub(crate) fn uncapped(conn: &'c Connection, checked: &'c mut Checked) -> Self {
+        Self {
+            cap: None,
+            ..Self::new(conn, checked)
+        }
+    }
+
+    pub(crate) fn get(&mut self, blob_id: i64) -> Result<&Loaded, IndexError> {
         if !self.loaded.contains_key(&blob_id) {
-            if self.loaded.len() >= LOADED_CAP {
+            if self.cap.is_some_and(|cap| self.loaded.len() >= cap) {
                 self.loaded.clear();
             }
             #[cfg(test)]
-            tests::LOADS.with(|n| n.set(n.get() + 1));
+            counters::LOADS.with(|n| n.set(n.get() + 1));
             let loaded = store::load(self.conn, blob_id, self.checked)?.ok_or_else(|| {
                 IndexError::Damaged {
                     message: format!("a list points at stored file {blob_id}, which is missing"),
                 }
             })?;
-            self.loaded.insert(blob_id, loaded);
+            self.loaded.insert(blob_id, Rc::new(loaded));
         }
         Ok(&self.loaded[&blob_id])
     }
 
+    /// Stored file `blob_id`, shared rather than copied.
+    pub(crate) fn shared(&mut self, blob_id: i64) -> Result<Rc<Loaded>, IndexError> {
+        self.get(blob_id)?;
+        Ok(self.loaded[&blob_id].clone())
+    }
+
     /// The definition at key `k`.
-    fn definition(&mut self, k: i64) -> Result<Definition, IndexError> {
+    pub(crate) fn definition(&mut self, k: i64) -> Result<Definition, IndexError> {
+        self.borrow(k).cloned()
+    }
+
+    /// The definition at key `k`, borrowed.
+    pub(crate) fn borrow(&mut self, k: i64) -> Result<&Definition, IndexError> {
         let blob_id = k >> POSITION_BITS;
         let position = (k & ((1 << POSITION_BITS) - 1)) as usize;
         match &self.get(blob_id)?.outcome {
-            StoredOutcome::Extracted(x) => x.definitions.get(position).cloned(),
+            StoredOutcome::Extracted(x) => x.definitions.get(position),
             StoredOutcome::Failed(_) => None,
         }
         .ok_or_else(|| IndexError::Damaged {
@@ -90,9 +114,9 @@ fn paths_of(conn: &Connection, ref_id: i64, blob_id: i64) -> Result<Vec<String>,
 }
 
 /// Keys of the definitions in list `ref_id` whose `column` equals `value`, in key order.
-fn keys_where(
+pub(crate) fn keys_where(
     conn: &Connection,
-    column: &str,
+    column: &'static str,
     ref_id: i64,
     value: &str,
     limit: i64,
@@ -112,15 +136,14 @@ fn keys_where(
 
 /// Fails with damage when a definition found through the id or label index does not have the
 /// id or label looked up: the index's key disagrees with the checked row it points at.
-fn check_key(
+pub(crate) fn check_key(
     blobs: &mut Blobs<'_>,
     keys: &[i64],
     wanted: &str,
     of: impl Fn(&Definition) -> &str,
 ) -> Result<(), IndexError> {
     for &k in keys {
-        let definition = blobs.definition(k)?;
-        if of(&definition) != wanted {
+        if of(blobs.borrow(k)?) != wanted {
             return Err(IndexError::Damaged {
                 message: format!(
                     "the index found definition {k} under {wanted:?}, which it does not have"
@@ -176,7 +199,7 @@ pub(crate) fn file(
     let Some(blob_id) = blob_id else {
         return Ok(None);
     };
-    let loaded = Blobs::new(conn, checked).get(blob_id)?.clone();
+    let loaded = Loaded::clone(Blobs::new(conn, checked).get(blob_id)?);
     let hex: String = loaded.hash.iter().map(|b| format!("{b:02x}")).collect();
     let blob = BlobId::from_str(&hex).map_err(|_| IndexError::Damaged {
         message: format!("stored file {blob_id} has a hash that is not a blob id"),
@@ -679,6 +702,8 @@ pub(crate) mod counters {
         /// Narrow reads of one stored file's rows for ordering ([`super::top_definitions`]) on
         /// this thread.
         pub(crate) static NARROW_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        /// Stored files loaded by [`super::Blobs::get`] on this thread.
+        pub(crate) static LOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         /// Stored files loaded whole by [`super::stored_tree`] on this thread.
         pub(crate) static TREE_LOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         /// Ids looked up by [`held_ids`](crate::index::changes::held_ids) on this thread.
@@ -688,12 +713,8 @@ pub(crate) mod counters {
 
 #[cfg(test)]
 mod tests {
+    use super::counters::LOADS;
     use super::*;
-
-    thread_local! {
-        /// Stored files loaded by [`Blobs::get`] on this thread.
-        pub(super) static LOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    }
 
     /// The plan's steps for `sql`, one `detail` line each.
     fn plan(conn: &Connection, sql: &str) -> Vec<String> {

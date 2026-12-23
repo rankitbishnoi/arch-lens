@@ -164,7 +164,13 @@ pub(crate) enum Extras {
 }
 
 /// The format of [`Extras`] bytes, written first.
-const EXTRAS_FORMAT: u8 = 1;
+/// Format 2 added each call's argument types.
+const EXTRAS_FORMAT: u8 = 2;
+
+/// The most call arguments one file may store. An unknown one is a byte in the file and 32 in
+/// memory, so without this a crafted row could take 32 times its size; no 4 MiB source file
+/// holds as many.
+pub(crate) const MAX_ARGUMENTS: usize = 4 << 20;
 
 impl Extras {
     /// Everything but the definitions of `extraction`.
@@ -218,6 +224,16 @@ impl Extras {
                         None => w.u8(0),
                     }
                     w.u32(c.arity);
+                    w.u32(len32(c.arguments.len()));
+                    for a in &c.arguments {
+                        match a {
+                            Some(t) => {
+                                w.u8(1);
+                                w.type_ref(t);
+                            }
+                            None => w.u8(0),
+                        }
+                    }
                     w.u32(c.line);
                 }
                 w.u32(len32(problems.len()));
@@ -243,8 +259,8 @@ impl Extras {
             }
             0 => {
                 let namespace = r.opt_str()?;
-                // The smallest import is 11 bytes, call 15, problem 5 (empty text, no
-                // options).
+                // The smallest import is 11 bytes, call 19, argument 1, problem 5 (empty
+                // text, no options).
                 let mut imports = Vec::new();
                 for _ in 0..r.count(11)? {
                     let target = r.str()?;
@@ -265,12 +281,21 @@ impl Extras {
                     });
                 }
                 let mut calls = Vec::new();
-                for _ in 0..r.count(15)? {
+                let mut arguments_left = MAX_ARGUMENTS;
+                for _ in 0..r.count(19)? {
                     let caller = r.opt_u32()?;
                     let name = r.str()?;
                     let receiver = r.opt_str()?;
                     let receiver_type = if r.flag()? { Some(r.type_ref()?) } else { None };
                     let arity = r.u32()?;
+                    let count = r.count(1)?;
+                    arguments_left = arguments_left
+                        .checked_sub(count)
+                        .ok_or(Bad("too many call arguments"))?;
+                    let mut arguments = Vec::new();
+                    for _ in 0..count {
+                        arguments.push(if r.flag()? { Some(r.type_ref()?) } else { None });
+                    }
                     let line = r.u32()?;
                     calls.push(CallSite {
                         caller,
@@ -278,6 +303,7 @@ impl Extras {
                         receiver,
                         receiver_type,
                         arity,
+                        arguments,
                         line,
                     });
                 }
@@ -354,7 +380,9 @@ mod tests {
                     .with_caller(1)
                     .with_receiver("repo")
                     .with_receiver_type(TypeRef::resolved("com.acme.Repo")),
-                CallSite::new("helper", 0, 8).with_receiver_type(TypeRef::unresolved("Thing")),
+                CallSite::new("helper", 2, 8)
+                    .with_receiver_type(TypeRef::unresolved("Thing"))
+                    .with_arguments(vec![Some(TypeRef::unresolved("int")), None]),
             ],
             problems: vec![Problem::new("half").at_line(9), Problem::new("whole")],
         }
@@ -398,6 +426,17 @@ mod tests {
             let extras = Extras::Extracted {
                 namespace: None,
                 imports: Vec::new(),
+                calls: vec![CallSite::new("", 0, 0).with_arguments(vec![None; n])],
+                problems: Vec::new(),
+            };
+            assert_eq!(
+                Extras::decode(&extras.encode()),
+                Ok(extras),
+                "{n} arguments"
+            );
+            let extras = Extras::Extracted {
+                namespace: None,
+                imports: Vec::new(),
                 calls: Vec::new(),
                 problems: (0..n).map(|_| Problem::new("")).collect(),
             };
@@ -435,7 +474,7 @@ mod tests {
         // the hash or the encoding changes every stored checksum and needs a new schema version.
         assert_eq!(
             format!("{:016x}", checksum(&hash, &full().encode())),
-            "1850dc5898ac7429"
+            "d10dc31785ddd445"
         );
         assert_ne!(checksum(&hash, b"a"), checksum(&[0; 20], b"a"));
     }

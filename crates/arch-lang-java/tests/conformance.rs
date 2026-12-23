@@ -17,6 +17,14 @@ fn inputs() -> Vec<Vec<u8>> {
         }
     }
     out.push(b"package p; class C { void broken( { } void after(String s) { } }".to_vec());
+    // Every sort of receiver, and types Lombok may add members to.
+    out.push(
+        b"package p; import lombok.*; import static q.U.of; import q.*; \
+          @Data class C { @Getter int x; C() { this(1); } C(int i) { super(); } \
+          void m(R r) { of(r); r.go(1, 2); this.r.go(); Outer.super.go(); new C().m(r).n(); } } \
+          class D { @Override public String toString() { return super.toString(); } }"
+            .to_vec(),
+    );
     // One file over each limit: size, parse steps, open scopes, one id, all ids.
     let long = "L".repeat(16_000);
     for source in [
@@ -59,7 +67,7 @@ fn the_parser_is_pinned_to_the_version() {
             locked_version("tree-sitter").as_str(),
             locked_version("tree-sitter-java").as_str()
         ),
-        (2, "0.27.2", "0.23.5")
+        (3, "0.27.2", "0.23.5")
     );
 }
 
@@ -79,6 +87,6 @@ fn output_is_pinned_to_the_version() {
     // then update both values together.
     assert_eq!(
         (JavaPack::VERSION, digest.as_str()),
-        (2, "163bcf81a96549a3")
+        (3, "123bc0af2dbdc20a")
     );
 }

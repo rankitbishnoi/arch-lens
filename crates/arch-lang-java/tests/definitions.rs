@@ -38,10 +38,10 @@ fn ids_of(defs: &[Definition]) -> Vec<&str> {
 }
 
 #[test]
-fn the_pack_is_java_version_2() {
+fn the_pack_is_java_version_3() {
     let pack = JavaPack::new();
     assert_eq!(pack.name(), "java");
-    assert_eq!(pack.version(), 2);
+    assert_eq!(pack.version(), 3);
     assert_eq!(pack.extensions(), ["java"]);
 }
 

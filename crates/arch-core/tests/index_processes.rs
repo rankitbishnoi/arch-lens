@@ -188,7 +188,7 @@ fn wait_for_indexing_lock_holder(at: &Path) {
     let lock = std::fs::File::options()
         .read(true)
         .write(true)
-        .open(at.join("index-v2.indexing.lock"))
+        .open(at.join("index-v3.indexing.lock"))
         .unwrap();
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
     loop {
@@ -316,7 +316,7 @@ fn an_old_generation_goes_at_the_first_run_after_its_last_holder_lets_go() {
         support::index::settled(|| idx.symbol_by_id(MAIN, "t:Alpha", 10)),
         Err(IndexError::Rebuilt { .. })
     ));
-    let old = at.join("index-v2-g1.sqlite");
+    let old = at.join("index-v3-g1.sqlite");
     assert!(old.exists(), "deleted while another process holds it");
     // A run while the child still holds it leaves it too.
     index(&mut idx, &open(&dir), &branch("main"));
@@ -333,7 +333,7 @@ fn an_old_generation_goes_at_the_first_run_after_its_last_holder_lets_go() {
         std::thread::sleep(Duration::from_millis(50));
     }
     assert!(!old.exists(), "still there once no process holds it");
-    assert!(!at.join("index-v2-g1.lock").exists());
+    assert!(!at.join("index-v3-g1.lock").exists());
 }
 
 #[test]

@@ -5,13 +5,17 @@ use std::ops::{ControlFlow, Range};
 use std::rc::Rc;
 
 use arch_core::extract::{
-    BodyHash, Definition, DefinitionKind, FileExtraction, PackError, Problem, Visibility,
+    BodyHash, CallSite, Definition, DefinitionKind, FileExtraction, Import, PackError, Problem,
+    Visibility,
 };
 use tree_sitter::{Node, ParseOptions, ParseState, Parser, Tree};
 
 use crate::limits::{IdText, Limits, NoId};
 use crate::scope::{Imports, Resolver, Scope, ScopeKind, dimension_count, text, type_segments};
 use crate::tokens::{ATOMIC, Body, COMMENTS, Signature};
+
+mod calls;
+mod generated;
 
 /// Problems of one sort kept per file; the rest are counted in one more problem.
 const MAX_REPEATED_PROBLEMS: usize = 20;
@@ -110,6 +114,15 @@ struct Pending {
     body: Option<Range<usize>>,
     signature: Signature,
     hash: Body,
+    generated_members: bool,
+    /// Numbers definitions in the order the walk opens them, so call sites can name theirs.
+    seq: usize,
+}
+
+/// A call site, with its caller named by [`Pending::seq`] until the definitions are final.
+struct PendingCall {
+    caller: Option<usize>,
+    site: CallSite,
 }
 
 /// What a class-like scope (named or anonymous) carries for its local types.
@@ -120,6 +133,8 @@ struct ClassLike<'t> {
     decl_kind: &'t str,
     /// Local types declared so far, per simple name.
     counters: HashMap<String, u32>,
+    /// Whether Lombok may add members to it, or to a type around it.
+    generated: bool,
 }
 
 impl ClassLike<'_> {
@@ -203,6 +218,18 @@ struct Walker<'b, 't> {
     ids_too_long: Passed,
     /// Below the scope limit: the outermost class-like node the walk is inside, by node id.
     class_below_limit: Option<usize>,
+    lombok: generated::Lombok,
+    /// The imports as written, for the output.
+    import_list: Vec<Import>,
+    imports_over: Passed,
+    calls: Vec<PendingCall>,
+    calls_over: Passed,
+    /// Counts the text of imports and calls.
+    call_text: IdText,
+    call_text_over: Passed,
+    next_seq: usize,
+    /// Where each finished definition went in `definitions`, by [`Pending::seq`].
+    def_index: HashMap<usize, u32>,
 }
 
 impl<'b, 't> Walker<'b, 't> {
@@ -225,6 +252,15 @@ impl<'b, 't> Walker<'b, 't> {
             scopes_too_deep: Passed::default(),
             ids_too_long: Passed::default(),
             class_below_limit: None,
+            lombok: generated::Lombok::default(),
+            import_list: Vec::new(),
+            imports_over: Passed::default(),
+            calls: Vec::new(),
+            calls_over: Passed::default(),
+            call_text: IdText::for_calls(*limits),
+            call_text_over: Passed::default(),
+            next_seq: 0,
+            def_index: HashMap::new(),
         };
         let mut file = Scope::new(ScopeKind::File);
         let mut poisoned = false;
@@ -241,7 +277,10 @@ impl<'b, 't> Walker<'b, 't> {
                         walker.ids_too_long.at(child);
                         poisoned = true;
                     }
-                    Ok(name) if !name.is_empty() => walker.package = Some(name),
+                    Ok(name) if !name.is_empty() => {
+                        walker.lombok.package(&name);
+                        walker.package = Some(name);
+                    }
                     Ok(_) => {}
                     Err(_) => {
                         walker.unreadable(child);
@@ -289,7 +328,8 @@ impl<'b, 't> Walker<'b, 't> {
         }
     }
 
-    /// Records a single-type import that qualifies names (rule D's exceptions left out).
+    /// Records an import: as written for the output, for Lombok, and, for a single-type import
+    /// that qualifies names, for rule D (its exceptions left out).
     fn import(&mut self, node: Node<'_>) {
         let mut cursor = node.walk();
         let mut is_static = false;
@@ -301,19 +341,25 @@ impl<'b, 't> Walker<'b, 't> {
                 _ => {}
             }
         }
-        if is_static || wildcard {
-            return;
-        }
         let Ok(full) = self.dotted_name(node) else {
             return;
         };
+        let readable = !name_has_error(node);
+        if readable && !full.is_empty() {
+            self.keep_import(node, &full, is_static, wildcard);
+        }
+        self.lombok.import(&full, wildcard);
+        if is_static || wildcard {
+            return;
+        }
         let Some((package, simple)) = full.rsplit_once('.') else {
             return;
         };
         if package == "java.lang" || Some(package) == self.package.as_deref() {
+            self.lombok.supplied(simple);
             return;
         }
-        let readable = (!name_has_error(node)).then(|| full.clone());
+        let readable = readable.then(|| full.clone());
         self.imports.entry(simple.to_owned()).or_insert(readable);
     }
 
@@ -361,6 +407,7 @@ impl<'b, 't> Walker<'b, 't> {
             self.token(node);
             return false;
         }
+        self.observe(node);
         if (self.is_sealed() || self.opens_scope(kind)) && self.past_scope_limit(node) {
             self.enter_below_limit(node);
         } else if TYPE_KINDS.contains(&kind) {
@@ -380,6 +427,7 @@ impl<'b, 't> Walker<'b, 't> {
                         binary: String::new(),
                         decl_kind: "",
                         counters: HashMap::new(),
+                        generated: false,
                     };
                     self.open_scope(node, scope, true, false, Some(class_like), None);
                 }
@@ -475,6 +523,9 @@ impl<'b, 't> Walker<'b, 't> {
             if let Some(frame) = self.frames.pop()
                 && let Some(def) = frame.def
             {
+                if let Ok(index) = u32::try_from(self.definitions.len()) {
+                    self.def_index.insert(def.seq, index);
+                }
                 self.definitions.push(finish_definition(def));
             }
         }
@@ -599,6 +650,13 @@ impl<'b, 't> Walker<'b, 't> {
         self.frames.last().and_then(|f| f.class_at)
     }
 
+    /// The next definition's number.
+    fn seq(&mut self) -> usize {
+        let seq = self.next_seq;
+        self.next_seq = seq.saturating_add(1);
+        seq
+    }
+
     /// The id of the nearest enclosing definition.
     fn parent_id(&self) -> Result<Option<String>, NoId> {
         let parent = self
@@ -680,6 +738,7 @@ impl<'b, 't> Walker<'b, 't> {
             .and_then(|i| self.frames.get(i))
             .and_then(|f| f.class_like.as_ref());
         let enclosing_decl = enclosing.map_or("", |c| c.decl_kind);
+        let generated = enclosing.is_some_and(|c| c.generated) || self.has_lombok_annotation(node);
         // Not worked out where nothing can come out, so a long name there is not reported.
         let binary = match &name {
             Some(name) if !excluded && !poisoned => match (member, enclosing, number) {
@@ -730,6 +789,8 @@ impl<'b, 't> Walker<'b, 't> {
                 body: node.child_by_field_name("body").map(|b| b.byte_range()),
                 signature: Signature::default(),
                 hash: Body::default(),
+                generated_members: false,
+                seq: self.seq(),
             }),
             _ => None,
         };
@@ -737,8 +798,19 @@ impl<'b, 't> Walker<'b, 't> {
             binary: binary.unwrap_or_default(),
             decl_kind: kind,
             counters: HashMap::new(),
+            generated,
         };
         self.open_scope(node, scope, false, poisoned, Some(class_like), def);
+        // Its members' annotations are read from inside its own scope.
+        let generated = generated || self.has_lombok_member(node);
+        if let Some(frame) = self.frames.last_mut() {
+            if let Some(class) = &mut frame.class_like {
+                class.generated = generated;
+            }
+            if let Some(def) = &mut frame.def {
+                def.generated_members = generated;
+            }
+        }
     }
 
     fn enter_callable(&mut self, node: Node<'t>) {
@@ -849,6 +921,8 @@ impl<'b, 't> Walker<'b, 't> {
             body: node.child_by_field_name("body").map(|b| b.byte_range()),
             signature: Signature::default(),
             hash: Body::default(),
+            generated_members: false,
+            seq: self.seq(),
         };
         let index = self.frames.len().saturating_sub(1);
         if let Some(frame) = self.frames.last_mut() {
@@ -1055,9 +1129,38 @@ impl<'b, 't> Walker<'b, 't> {
                 self.limits.id_bytes
             )
         }));
+        self.problems.extend(self.imports_over.problem(|places| {
+            format!(
+                "the file has more imports than the limit of {} in {places}; the imports there are left out",
+                self.limits.imports
+            )
+        }));
+        self.problems.extend(self.calls_over.problem(|places| {
+            format!(
+                "the file has more calls than the limit of {} in {places}; the calls there are left out",
+                self.limits.calls
+            )
+        }));
+        self.problems.extend(self.call_text_over.problem(|places| {
+            format!(
+                "the text of the imports and calls takes more than the limit of {} bytes in {places}; the ones there are left out",
+                self.limits.call_text_bytes
+            )
+        }));
+        let def_index = &self.def_index;
+        let calls = self
+            .calls
+            .into_iter()
+            .map(|c| match c.caller.and_then(|seq| def_index.get(&seq)) {
+                Some(&index) => c.site.with_caller(index),
+                None => c.site,
+            })
+            .collect();
         let mut extraction = FileExtraction::new();
         extraction.namespace = self.package;
         extraction.definitions = self.definitions;
+        extraction.imports = self.import_list;
+        extraction.calls = calls;
         extraction.problems = self.problems;
         extraction
     }
@@ -1134,6 +1237,9 @@ fn finish_definition(def: Pending) -> Definition {
     }
     if let Some(hash) = hash {
         out = out.with_body_hash(hash);
+    }
+    if def.generated_members {
+        out = out.with_generated_members();
     }
     out
 }

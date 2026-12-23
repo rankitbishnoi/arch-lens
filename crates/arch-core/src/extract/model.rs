@@ -131,10 +131,12 @@ impl FromStr for BodyHash {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub struct TypeRef {
-    /// The name: qualified the way the pack's ids are when `resolved`, as written otherwise.
+    /// The name: the type's node id when `resolved`; otherwise as far as the pack could write
+    /// it from the file, for the pack's [`CallLinker`](super::CallLinker) to look up when the
+    /// files are joined. An unresolved name is the pack's own encoding and may hold more than
+    /// the name, so it is not text to show.
     pub name: String,
-    /// Whether the pack resolved the name (through an import, the namespace or a declaration in
-    /// the file). A type reached through a wildcard import, or not known at all, is unresolved.
+    /// Whether the pack resolved the name to a node id from the file alone.
     pub resolved: bool,
 }
 
@@ -186,13 +188,18 @@ pub struct Definition {
     /// The hash of the normalised body, or `None` when there is no body (an abstract or
     /// interface method).
     pub body_hash: Option<BodyHash>,
-    /// For a type, the types it extends or implements, in source order.
+    /// For a type, the types it extends or implements, in source order. Empty when the pack
+    /// records none.
     pub supertypes: Vec<TypeRef>,
+    /// For a type, whether other code may add members to it that this file does not show, such
+    /// as an annotation processor or a macro. The pack decides from the file alone; `false`
+    /// means it saw no sign of any.
+    pub generated_members: bool,
 }
 
 impl Definition {
-    /// A definition at the top level, with no visibility text, no body hash and no
-    /// supertypes.
+    /// A definition at the top level, with no visibility text, no body hash, no
+    /// supertypes and no generated members.
     pub fn new(
         id: impl Into<String>,
         kind: DefinitionKind,
@@ -214,6 +221,7 @@ impl Definition {
             visibility_text: String::new(),
             body_hash: None,
             supertypes: Vec::new(),
+            generated_members: false,
         }
     }
 
@@ -238,6 +246,12 @@ impl Definition {
     /// Sets the supertypes.
     pub fn with_supertypes(mut self, supertypes: Vec<TypeRef>) -> Self {
         self.supertypes = supertypes;
+        self
+    }
+
+    /// Marks it as a type other code may add members to.
+    pub fn with_generated_members(mut self) -> Self {
+        self.generated_members = true;
         self
     }
 }
@@ -304,13 +318,19 @@ pub struct CallSite {
     pub caller: Option<u32>,
     /// The name called, such as `save`.
     pub name: String,
-    /// The receiver as written, such as `repo` or `this`, when there is one.
+    /// The receiver as written, such as `repo` or `this`, when there is one and the pack records it.
     pub receiver: Option<String>,
     /// The receiver's type, when the pack could tell it (a typed field, a parameter, an
     /// imported type).
     pub receiver_type: Option<TypeRef>,
     /// The number of arguments.
     pub arity: u32,
+    /// Each argument's type, in order, when the pack could tell it from the file alone; `None`
+    /// for an argument it could not. Empty when the pack records no argument types. How a pack
+    /// writes a type here (primitive types, `null`, arrays) is the pack's own contract with its
+    /// [`CallLinker`](super::CallLinker).
+    /// The index stores at most 4,194,304 in one file, and one with more as a pack failure.
+    pub arguments: Vec<Option<TypeRef>>,
     /// The 0-based line.
     pub line: u32,
 }
@@ -324,6 +344,7 @@ impl CallSite {
             receiver: None,
             receiver_type: None,
             arity,
+            arguments: Vec::new(),
             line,
         }
     }
@@ -343,6 +364,12 @@ impl CallSite {
     /// Sets the receiver's type.
     pub fn with_receiver_type(mut self, receiver_type: TypeRef) -> Self {
         self.receiver_type = Some(receiver_type);
+        self
+    }
+
+    /// Sets the argument types.
+    pub fn with_arguments(mut self, arguments: Vec<Option<TypeRef>>) -> Self {
+        self.arguments = arguments;
         self
     }
 }
