@@ -53,7 +53,8 @@ CREATE TABLE defs(
     visibility INTEGER NOT NULL,
     visibility_text TEXT NOT NULL,
     body_hash TEXT,
-    supertypes BLOB NOT NULL
+    supertypes BLOB NOT NULL,
+    generated_members INTEGER NOT NULL
 );
 CREATE INDEX defs_id ON defs(id);
 CREATE INDEX defs_label ON defs(label);
@@ -178,12 +179,13 @@ fn ensure_tables(conn: &Connection, path: &Path) -> Result<(), IndexError> {
 }
 
 /// Fails with damage when a file that says it holds this version lacks a column this version
-/// added: a file written under the version's name by other code. Otherwise every query on it
+/// or an earlier one added: a file written under the version's name by other code. Otherwise every query on it
 /// would fail with "no such column", which is reported, never rebuilt.
 fn check_columns(conn: &Connection, path: &Path) -> Result<(), IndexError> {
     for probe in [
         "SELECT types, callables, namespace, sck FROM blobs LIMIT 0",
         "SELECT version FROM refs LIMIT 0",
+        "SELECT generated_members FROM defs LIMIT 0",
     ] {
         match conn.prepare(probe) {
             Ok(_) => {}

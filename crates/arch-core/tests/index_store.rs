@@ -57,13 +57,16 @@ fn round_trip_equals_the_pack_output() {
         );
         assert_eq!(stored.outcome, StoredOutcome::Extracted(expected.clone()));
     }
-    // FULL sets every field: parent, supertypes, imports, calls, problems, namespace.
+    // FULL sets every field: parent, supertypes, generated members, imports, calls with
+    // arguments, problems, namespace.
     let full = run.files.iter().find(|f| f.path == "src/full.toy").unwrap();
     let FileOutcome::Extracted(x) = &full.outcome else {
         panic!()
     };
     assert!(x.namespace.is_some() && !x.imports.is_empty() && !x.calls.is_empty());
     assert!(!x.problems.is_empty() && x.definitions.iter().any(|d| d.parent.is_some()));
+    assert!(x.definitions.iter().any(|d| d.generated_members));
+    assert!(x.calls.iter().any(|c| !c.arguments.is_empty()));
 }
 
 #[test]

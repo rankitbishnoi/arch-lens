@@ -168,6 +168,44 @@ fn crafted_files_stay_bounded() {
             ),
             Kept(60_001, false),
         ),
+        (
+            "a call with many arguments",
+            format!(
+                "class C {{ void m() {{ f({}); }} }}",
+                vec!["a"; 250_000].join(",")
+            ),
+            Kept(2, false),
+        ),
+        (
+            "many calls",
+            format!("class C {{ void m() {{ {} }} }}", "b();".repeat(100_000)),
+            Kept(2, false),
+        ),
+        (
+            "many imports",
+            "import a.B; ".repeat(80_000) + "class C { }",
+            Kept(1, true),
+        ),
+        // Each receiver holds every one inside it: 13 GB of text, were they all read.
+        (
+            "receivers inside receivers",
+            format!(
+                "class C {{ void m() {{ {}null{}; }} }}",
+                "new T<@A(v = ".repeat(26_000),
+                ") X>().m()".repeat(26_000)
+            ),
+            Kept(2, true),
+        ),
+        (
+            "annotations deep inside types with a Lombok import",
+            format!(
+                "import lombok.*; {} @interface Z {{ }} {} {}",
+                repeat(200, |i| format!("class C{i} {{ ")),
+                "@Z int x; ".repeat(90_000),
+                "}".repeat(200)
+            ),
+            Kept(201, false),
+        ),
         // The most a file was seen to cost: as many of these as the parse limit lets through, and
         // core adds a problem for each repeat of an id.
         (

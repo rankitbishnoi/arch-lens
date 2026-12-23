@@ -20,6 +20,14 @@ pub(crate) struct Limits {
     /// All the id text written for the file in bytes: ids, parent ids, parameter types and
     /// erased bounds, whether or not they end up in the output.
     pub(crate) id_text_bytes: usize,
+    /// Imports kept per file for the output; the rest are left out of it, and still count for
+    /// ids.
+    pub(crate) imports: usize,
+    /// Call sites kept per file; the rest are left out.
+    pub(crate) calls: usize,
+    /// All the call text written for the file in bytes: imports, and calls' names and
+    /// receivers. Past it the rest of the imports and calls are left out.
+    pub(crate) call_text_bytes: usize,
 }
 
 /// The limits the pack runs with.
@@ -29,6 +37,9 @@ pub(crate) const LIMITS: Limits = Limits {
     open_scopes: 256,
     id_bytes: 16 << 10,
     id_text_bytes: 16 << 20,
+    imports: 4_096,
+    calls: 200_000,
+    call_text_bytes: 32 << 20,
 };
 
 impl Limits {
@@ -65,6 +76,15 @@ impl IdText {
         }
     }
 
+    /// Text for imports and calls, counted against the call text limit instead of the id text
+    /// one.
+    pub(crate) fn for_calls(limits: Limits) -> Self {
+        Self::new(Limits {
+            id_text_bytes: limits.call_text_bytes,
+            ..limits
+        })
+    }
+
     /// Appends `piece` to `out`, which holds an id or a part of one.
     pub(crate) fn push(&self, out: &mut String, piece: &str) -> Result<(), NoId> {
         if out.len().saturating_add(piece.len()) > self.limits.id_bytes {
@@ -77,6 +97,12 @@ impl IdText {
         }
         out.push_str(piece);
         Ok(())
+    }
+
+    /// Counts `n` bytes written elsewhere; false once the file is over its total.
+    pub(crate) fn charge(&self, n: usize) -> bool {
+        self.written.set(self.written.get().saturating_add(n));
+        !self.is_over()
     }
 
     /// Whether the file went over its total. Nothing more is written once it has.
@@ -580,5 +606,144 @@ mod tests {
             assert!(!extract(source, &limits(total)).is_flagged(), "{source}");
             assert!(refused(source, &limits(total - 1)), "{source}");
         }
+    }
+
+    fn calls(x: &FileExtraction) -> Vec<(&str, Option<&str>)> {
+        x.calls
+            .iter()
+            .map(|c| (c.name.as_str(), c.receiver.as_deref()))
+            .collect()
+    }
+
+    #[test]
+    fn call_limits_are_the_decided_values() {
+        // Decision log row 28a. A change here changes stored results: raise JavaPack::VERSION.
+        assert_eq!(
+            (LIMITS.imports, LIMITS.calls, LIMITS.call_text_bytes),
+            (4_096, 200_000, 32 << 20)
+        );
+    }
+
+    #[test]
+    fn calls_past_the_cap_are_left_out_with_one_problem() {
+        let source =
+            "class C {\n void a() { b(); }\n void b() { a(); a(); }\n void c() { a(); a(); } }";
+        let x = extract(source, &Limits { calls: 2, ..LIMITS });
+        assert_eq!(calls(&x), [("b", None), ("a", None)]);
+        assert_eq!(
+            problems(&x),
+            [(
+                "the file has more calls than the limit of 2 in 3 places; the calls there are left out",
+                Some(2)
+            )]
+        );
+        assert_eq!(
+            ids(&x),
+            ["java:C", "java:C#a()", "java:C#b()", "java:C#c()"]
+        );
+    }
+
+    #[test]
+    fn imports_past_the_limit_are_left_out() {
+        // The import left out of the output still qualifies a parameter type, so no id changes.
+        let source = "import a.A;\nimport b.*;\nimport c.C;\nclass D { void m(C c) { } }";
+        let x = extract(
+            source,
+            &Limits {
+                imports: 2,
+                ..LIMITS
+            },
+        );
+        let targets: Vec<&str> = x.imports.iter().map(|i| i.target.as_str()).collect();
+        assert_eq!(targets, ["a.A", "b"]);
+        assert_eq!(
+            problems(&x),
+            [(
+                "the file has more imports than the limit of 2 in 1 place; the imports there are left out",
+                Some(2)
+            )]
+        );
+        assert_eq!(ids(&x), ["java:D", "java:D#m(c.C)"]);
+        assert!(
+            !extract(
+                source,
+                &Limits {
+                    imports: 3,
+                    ..LIMITS
+                }
+            )
+            .is_flagged()
+        );
+    }
+
+    #[test]
+    fn call_text_past_the_limit_is_left_out_with_one_problem() {
+        // `a.B` is 3 bytes, `go` on `this.x` 8 and `go` on `new T` 7: 18 in all.
+        let source = "import a.B;\nclass C {\n void a() { this.x.go(); }\n void b() { new T().go(); }\n void c() { c(); } }";
+        let limited = |bytes| {
+            extract(
+                source,
+                &Limits {
+                    call_text_bytes: bytes,
+                    ..LIMITS
+                },
+            )
+        };
+        // The constructor call comes after the call on what it creates.
+        let whole = [
+            ("go", Some("this.x")),
+            ("go", Some("new T")),
+            ("<init>", None),
+            ("c", None),
+        ];
+        // `<init>` is 6 bytes and `c` 1.
+        let x = limited(18 + 6 + 1);
+        assert_eq!(calls(&x), whole);
+        assert!(!x.is_flagged());
+        let x = limited(17);
+        assert_eq!((x.imports.len(), calls(&x)), (1, whole[..1].to_vec()));
+        // Once over, nothing later is kept, however short.
+        assert_eq!(
+            problems(&x),
+            [(
+                "the text of the imports and calls takes more than the limit of 17 bytes in 3 places; the ones there are left out",
+                Some(3)
+            )]
+        );
+        assert_eq!(ids(&x).len(), 4);
+        // Imports count towards it too.
+        let x = limited(2);
+        assert_eq!((x.imports.len(), x.calls.len()), (0, 0));
+    }
+
+    #[test]
+    fn a_receiver_that_is_not_utf8_still_counts() {
+        // Uncounted, receivers nested in one another would be read again at every level.
+        let source = b"class C { void m() { new T<@A(v = /* \xff */ 1) X>().go(); } }";
+        let x = walk::extract(source, &LIMITS).expect("within the limits");
+        assert_eq!(calls(&x), [("go", None), ("<init>", None)]);
+        let limits = Limits {
+            call_text_bytes: 20,
+            ..LIMITS
+        };
+        let x = walk::extract(source, &limits).expect("within the limits");
+        assert_eq!((x.calls.len(), x.problems.len()), (0, 1));
+    }
+
+    #[test]
+    fn a_long_call_chain_keeps_each_receiver_small() {
+        let chain = repeat(2_000, |_| ".next()".to_owned());
+        let x = extract(
+            &format!("class C {{ C next() {{ return this{chain}; }} }}"),
+            &LIMITS,
+        );
+        assert_eq!(x.calls.len(), 2_000);
+        // Only the innermost call has a receiver; the others are on a call's result.
+        let written: Vec<&str> = x
+            .calls
+            .iter()
+            .filter_map(|c| c.receiver.as_deref())
+            .collect();
+        assert_eq!(written, ["this"]);
     }
 }

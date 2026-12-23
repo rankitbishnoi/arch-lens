@@ -190,6 +190,7 @@ fn a_file_without_this_versions_columns_is_damage() {
     for (name, change) in [
         ("blobs", "ALTER TABLE blobs DROP COLUMN sck"),
         ("refs", "ALTER TABLE refs DROP COLUMN version"),
+        ("defs", "ALTER TABLE defs DROP COLUMN generated_members"),
     ] {
         let at = indexed(&format!("index-damage-columns-{name}"));
         raw(&at).execute(change, []).unwrap();

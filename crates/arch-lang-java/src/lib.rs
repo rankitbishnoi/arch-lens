@@ -1,4 +1,5 @@
-//! Java language pack for ArchLens: turns the bytes of a `.java` file into its definitions.
+//! Java language pack for ArchLens: turns the bytes of a `.java` file into its definitions,
+//! imports and call sites.
 //!
 //! [`JavaPack`] implements [`LanguagePack`]. It reads one file at a time and sees only its bytes,
 //! so everything below is worked out from that file alone.
@@ -56,9 +57,54 @@
 //!   are public, enum constructors and local types are private, and anything else is
 //!   package-private (restricted).
 //!
+//! # Imports
+//!
+//! Every import that parsed, as written (`java.util.List`, `java.util` for `java.util.*`),
+//! `import static` as a member import, with its 0-based line.
+//!
+//! # Calls
+//!
+//! **Calls are recorded, not joined.** The pack has no
+//! [`call_linker`](LanguagePack::call_linker) yet, so no call becomes an edge to the definition
+//! it reaches, and it works out no types: a call's receiver type and argument types, and a
+//! type's supertypes, are left empty.
+//!
+//! A call site is a method invocation, `new T(..)` (with or without a class body), `this(..)` or
+//! `super(..)`; a constructor call is named `<init>`. Method references (`T::m`) are not calls.
+//! Each has its number of arguments and the 0-based line it starts on. A call belongs to the
+//! innermost definition around it: a call in a lambda, an anonymous class or an enum constant
+//! body belongs to the method around it, a call in a field initializer or an initializer block
+//! to the type, and a call in a definition the pack leaves out to the nearest one it keeps. A
+//! call in a definition dropped because its ID is already taken belongs to none.
+//!
+//! The receiver is kept as written: an identifier, `this`, `super`, `Outer.this`,
+//! `Outer.super`, a dotted name such as `this.repo` or `Outer.Inner`, or `new T`. Any other
+//! receiver, such as another call's result, is not recorded. `this(..)` and `super(..)` have
+//! the receiver `this` and `super`; `new T(..)` has none.
+//!
+//! # Generated members
+//!
+//! Lombok adds fields, methods, constructors and types that the source does not show. A type is
+//! marked [`generated_members`](arch_core::extract::Definition::generated_members) when it, one
+//! of its members, or a type around it carries an annotation that is or may be Lombok's.
+//!
+//! - Members are its fields, methods, constructors, enum constants and record components, and
+//!   the types declared directly in it. Annotations on a parameter or a local variable do not
+//!   count.
+//! - An annotation is Lombok's when it is written `lombok.…`, or when a single import from
+//!   `lombok` or a package under it brings its first name.
+//! - With an on-demand import from there (`import lombok.*;`), or in a file of such a package,
+//!   every annotation counts unless a type declared in the file, a single import or `java.lang`
+//!   supplies its name. A static import does not settle a name, since it can bring in a method.
+//!
+//! So a type can be marked that Lombok leaves alone, but not the other way round, except in a
+//! file with a syntax error, or where a name is written with unicode escapes. Other annotation
+//! processors are not recognised.
+//!
 //! # Known limits
 //!
-//! - Generated code is invisible: Lombok's methods, for example, are not definitions.
+//! - Generated code is invisible: Lombok's methods, for example, are not definitions. A type
+//!   Lombok may add to is only marked.
 //! - A member type inherited from a supertype is not seen by the lexical rule. Its name is
 //!   looked up as if it were not inherited: usually it stays as written, but when a single-type
 //!   import has the same simple name, it is written as that import.
@@ -96,6 +142,9 @@
 //! | Scopes open at once | 256 | Definitions in deeper scopes are left out |
 //! | Length of one ID | 16 KiB | That definition is left out, with everything inside it if it is a type |
 //! | ID text of the whole file | 16 MiB | The file is refused |
+//! | Imports per file | 4,096 | The imports past it are left out |
+//! | Calls per file | 200,000 | The calls past it are left out |
+//! | Call text of the whole file | 32 MiB | The imports and calls past it are left out |
 //!
 //! - A refused file is a [`PackError`]. Anything left out is one [`Problem`] per limit, with the
 //!   number of places and the first line. Both name the limit.
@@ -107,6 +156,10 @@
 //!   was kept as its parent.
 //! - ID text is every ID, parent ID, parameter type and erased bound the pack writes, whether or
 //!   not it ends up in the output.
+//! - Call text is every kept import's name and every kept call's name and receiver as written.
+//!   It never counts towards the ID text, so a file is never refused for its calls: past any of
+//!   the three limits the rest are left out, and the definitions are kept with the same IDs. An
+//!   import left out still qualifies parameter types.
 //! - The limits are fixed, and none of them is a time, so a file gives the same result on every
 //!   machine.
 //!
@@ -143,7 +196,7 @@ impl JavaPack {
     /// The pack's version. It changes whenever its output for the same bytes can change: with a
     /// limit, and with any upgrade of `tree-sitter` or `tree-sitter-java`, since the parse limit
     /// counts their steps.
-    pub const VERSION: u32 = 2;
+    pub const VERSION: u32 = 3;
 
     /// The Java pack.
     pub fn new() -> Self {

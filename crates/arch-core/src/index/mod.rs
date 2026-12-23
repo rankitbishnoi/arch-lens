@@ -27,6 +27,8 @@
 //!   commit stay the same, and gets a new one whenever either changes. A working-tree list gets
 //!   a new one on every run, since it cannot see edits to files no pack claims, such as `.arch`
 //!   files. Versions restart in a new generation.
+//! - **Call edges** are not stored: [`Index::call_edges`] joins one file's call sites to the
+//!   list's definitions when asked, through the pack that extracted the file.
 //! - **Text search** over every definition's id and label, split into words
 //!   (`placeOrder` → `place`, `order`), with an FTS5 prefix index for 2 and 3 characters.
 //!   A search returns the first 50 matches in the index's own order within the list, shown
@@ -36,13 +38,13 @@
 //!
 //! `ui` and `mcp` may both have a repository's index open. The folder holds:
 //!
-//! - `index-v2.current`, the pointer: the number of the live generation;
-//! - `index-v2-g<N>.sqlite` (with SQLite's `-wal` and `-shm`), generation N, created before the
-//!   pointer names it. The `v2` is the version of the tables, so binaries with different
+//! - `index-v3.current`, the pointer: the number of the live generation;
+//! - `index-v3-g<N>.sqlite` (with SQLite's `-wal` and `-shm`), generation N, created before the
+//!   pointer names it. The `v3` is the version of the tables, so binaries with different
 //!   versions never share a file, and another version's files are left alone;
-//! - `index-v2-g<N>.lock`, held shared by every process that has generation N open, so a
+//! - `index-v3-g<N>.lock`, held shared by every process that has generation N open, so a
 //!   generation is never deleted under a process using it;
-//! - `index-v2.indexing.lock`, held for a whole indexing run, a rebuild or a clean, and shared
+//! - `index-v3.indexing.lock`, held for a whole indexing run, a rebuild or a clean, and shared
 //!   by a check. It and the folder are never deleted, so a process opening the index never loses
 //!   its way to them.
 //!
@@ -83,10 +85,11 @@
 //! Memory: at most 4 MiB of source, from the read until its rows are written, and at most two
 //! files per worker parsed or waiting to be written, with what they extracted. A file can
 //! extract far more than its size, so the bound on results is two per worker times the most
-//! one file may extract under its pack's limits (for Java, 16 MiB of id text). A working-tree
-//! file that grows after it was listed is read up to the 4 MiB file ceiling under its smaller
-//! share, then refused as changed. Besides that, a run holds a few hundred bytes per listed
-//! path, and SQLite its 32 MiB page cache; nothing grows with the number of definitions.
+//! one file may extract under its pack's limits (for Java, 16 MiB of id text, 32 MiB of
+//! call text and 200,000 call sites of some 150 bytes each). A working-tree file that grows after it was listed is read up to the 4 MiB file
+//! ceiling under its smaller share, then refused as changed. Besides that, a run holds a few
+//! hundred bytes per listed path, and SQLite its 32 MiB page cache; nothing grows with the
+//! number of definitions.
 //! [`Progress`] reports where a run is, at most every 100 ms.
 //!
 //! # Damage
@@ -188,6 +191,7 @@
 //! A hung run holds the indexing lock, so every other process waits to index that repository
 //! until the hung one is stopped.
 
+mod calls;
 pub(crate) mod changes;
 mod check;
 mod clean;
@@ -211,6 +215,7 @@ use std::time::{Duration, Instant};
 
 use rusqlite::{Connection, TransactionBehavior};
 
+pub use crate::extract::CallLabel;
 use crate::extract::{
     Definition, DefinitionKind, FileExtraction, PackError, PackRegistry, SourcePlan, plan_source,
 };
@@ -414,6 +419,7 @@ pub struct IndexOptions {
     list_commit_paths: usize,
     rebuild_interval: Duration,
     check_pause: Duration,
+    join: calls::JoinLimits,
 }
 
 impl Default for IndexOptions {
@@ -429,6 +435,7 @@ impl Default for IndexOptions {
             list_commit_paths: 10_000,
             rebuild_interval: REBUILD_INTERVAL,
             check_pause: Duration::ZERO,
+            join: calls::JoinLimits::default(),
         }
     }
 }
@@ -512,6 +519,39 @@ impl IndexOptions {
     #[doc(hidden)]
     pub fn with_check_pause(mut self, pause: Duration) -> Self {
         self.check_pause = pause;
+        self
+    }
+
+    /// For tests and measurement only. The most text one call-edges join may work through:
+    /// calls, targets, lookup keys, definitions handed to the linker, and what the linker spends
+    /// itself (default 1 GiB).
+    #[doc(hidden)]
+    pub fn with_join_work_bytes(mut self, bytes: u64) -> Self {
+        self.join.work_bytes = bytes;
+        self
+    }
+
+    /// For tests and measurement only. The most memory, by the index's estimate, the lookups of
+    /// one call-edges join may hold besides the joined file (default 64 MiB).
+    #[doc(hidden)]
+    pub fn with_join_held_bytes(mut self, bytes: u64) -> Self {
+        self.join.held_bytes = bytes;
+        self
+    }
+
+    /// For tests and measurement only. The most memory, by the index's estimate, the edges of
+    /// one call-edges join may hold (default 256 MiB).
+    #[doc(hidden)]
+    pub fn with_join_edge_bytes(mut self, bytes: u64) -> Self {
+        self.join.edge_bytes = bytes;
+        self
+    }
+
+    /// For tests and measurement only. The most definition text one call-edges join may read
+    /// through to index stored files' members (default 1 GiB).
+    #[doc(hidden)]
+    pub fn with_join_scanned_bytes(mut self, bytes: u64) -> Self {
+        self.join.scanned_bytes = bytes;
         self
     }
 }
@@ -641,6 +681,38 @@ pub struct SearchHit {
     pub label: String,
     /// Type or callable.
     pub kind: DefinitionKind,
+}
+
+/// The calls from one definition to another, in one file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct CallEdge {
+    /// The calling definition's id.
+    pub from: String,
+    /// The called definition's id.
+    pub to: String,
+    /// `Resolved` when any of the calls is resolved, `Guessed` otherwise.
+    pub label: CallLabel,
+    /// The 0-based lines of the resolved calls, sorted, each once.
+    pub resolved_lines: Vec<u32>,
+    /// The 0-based lines of the guessed calls, sorted, each once. A line with a call of each
+    /// label is in both.
+    pub guessed_lines: Vec<u32>,
+}
+
+/// The call edges of one file ([`Index::call_edges`]).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub struct CallEdges {
+    /// One edge per (from, to), sorted by from then to.
+    pub edges: Vec<CallEdge>,
+    /// Whether a limit stopped the join early, so the edges of the calls it had not reached
+    /// are missing. See [`Index::call_edges`].
+    pub truncated: bool,
+    /// Whether the file's calls were not joined at all, so having no edges says nothing about
+    /// them: its pack failed on it or does not join calls, or it was stored by a pack, or a pack
+    /// version, that the registry given does not have.
+    pub unlinked: bool,
 }
 
 /// The generation a process has open.
@@ -1189,6 +1261,41 @@ impl Index {
     /// are searched for.
     pub fn search(&mut self, list: &str, text: &str) -> Result<Vec<SearchHit>, IndexError> {
         self.read(|conn, checked| query::search(conn, checked, list, text))
+    }
+
+    /// The call edges of the file at `path` in list `list`: its call sites joined to the
+    /// definitions of the same list, by the pack in `registry` that stored the file
+    /// ([`LanguagePack::call_linker`](crate::extract::LanguagePack::call_linker)). `None` when
+    /// the list does not hold the path. A file whose pack failed or does not join calls, and one
+    /// stored by a pack or pack version `registry` does not have, give no edges, with
+    /// [`CallEdges::unlinked`] set. **No pack joins calls yet**, the
+    /// Java pack included.
+    ///
+    /// Edges are worked out on each call, from what the list holds now, so a file's edges
+    /// and their labels can change when other files of the list change. Only edges out of this
+    /// file's definitions are found; edges into them are not.
+    ///
+    /// The file itself is held once; its pack's limits bound it (for Java, 200,000 calls and
+    /// 32 MiB of call text). Besides that the join is bounded: at most 20,000 lookups sent to
+    /// the index and 2,000,000 answered in all; a lookup by id, or by parent and label, that
+    /// finds more than 64 definitions stops the join; at most 64 MiB, by the index's estimate,
+    /// of other stored files, answers and keys held, and 256 MiB of edges, enough for an edge
+    /// from every one of 200,000 calls; at most 1 GiB of text worked through (the calls, the
+    /// targets named, lookup keys, definitions handed to the pack, and what the pack counts
+    /// itself); and at most 1 GiB of definition text read through, once per stored file, to index
+    /// its members.
+    /// Not bounded is SQLite's own search for a key, which is slow in a crafted index file with
+    /// ids or labels of megabytes.
+    /// Past any of them [`CallEdges::truncated`] is set and the edges of the calls joined so
+    /// far are returned.
+    pub fn call_edges(
+        &mut self,
+        registry: &PackRegistry,
+        list: &str,
+        path: &str,
+    ) -> Result<Option<CallEdges>, IndexError> {
+        let limits = self.options.join;
+        self.read(|conn, checked| calls::call_edges(conn, checked, registry, limits, list, path))
     }
 }
 

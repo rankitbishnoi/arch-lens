@@ -7,9 +7,9 @@ use std::path::{Path, PathBuf};
 
 use arch_core::extract::PackRegistry;
 use arch_core::git_reader::{GitReader, PathFilter, ReaderHandle, Source};
-use arch_core::index::{Index, IndexReport};
+use arch_core::index::{Index, IndexReport, StoredOutcome};
 use arch_lang_java::JavaPack;
-use support::{build_history, git, java_files, scratch};
+use support::{Version, build_history, extract, git, java_files, scratch, source};
 
 fn registry() -> PackRegistry {
     let mut registry = PackRegistry::new();
@@ -108,4 +108,24 @@ fn branch_changing_three_files_parses_three() {
     // Both lists stay; going back to main parses nothing.
     let back = index(&folder, &handle, "main");
     assert_eq!(back.parsed, 0);
+}
+
+#[test]
+fn java_calls_are_stored_but_not_joined_yet() {
+    let (dir, folder) = history("index_java_calls");
+    index(&folder, &open(&dir), "refs/heads/main");
+    let mut idx = Index::open(&folder).expect("open the index");
+    let list = "refs/heads/main";
+    let path = "src/main/java/com/acme/articles/service/ArticleService.java";
+    let stored = idx.file(list, path).unwrap().expect("the file is stored");
+    let StoredOutcome::Extracted(x) = &stored.outcome else {
+        panic!("{:?}", stored.outcome)
+    };
+    let source = source(Version::Base, path).expect("the sample has the file");
+    assert_eq!(x, &extract(source.as_bytes()));
+    assert!(!x.imports.is_empty() && !x.calls.is_empty());
+    // The answer says the calls were not joined, so the file does not look as if it calls
+    // nothing.
+    let edges = idx.call_edges(&registry(), list, path).unwrap().unwrap();
+    assert!(edges.unlinked && edges.edges.is_empty() && !edges.truncated);
 }

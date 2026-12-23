@@ -21,7 +21,7 @@
 - The Java pack limits what one file may cost (decision log 28). See "Limits of the Java pack".
 - Each parsed file's result is stored in the **on-disk index** keyed by blob content hash, so an
   unchanged file is never parsed twice, across refs and runs. The index also holds the symbol
-  table used to resolve call edges, and a full-text table for search.
+  table that call edges will be resolved with, and a full-text table for search.
 - A pack's output depends only on the file's bytes, the pack and its version: a pack never sees
   the path, so a result is stored once per (blob, pack, pack version, extraction format version)
   and reused for every path and ref that holds the blob (decision log 24). Core puts each file's
@@ -42,12 +42,20 @@ Constants in the pack, checked against the same 275,093 files (2026-12-16):
 | Scopes open at once | 256 | 170 (a parser test); the next is 40 | Definitions in deeper scopes are left out: one problem |
 | Length of one ID | 16 KiB | 5,402 bytes | That definition is left out, with everything inside it if it is a type: one problem |
 | ID text of the whole file | 16 MiB | 1.26 MB of IDs and parent IDs | Refused: a pack error |
+| Imports in the file | 4,096 | 145 in spring-framework | The imports past it are left out: one problem |
+| Calls in the file | 200,000 | 20,357 (`Hbase.java`); 8,355 in spring-framework | The calls past it are left out: one problem |
+| Call text of the whole file | 32 MiB | 105 KB in spring-framework | The imports and calls past it are left out: one problem |
 
 - The size limit repeats the reader's, for a caller that passes bytes directly. A file the reader
   refuses is reported as unreadable and never stored. A pack error is stored, and the file is not
   tried again until the pack's version changes. Raising the reader's limit does not raise the
   pack's.
 - Every message names its limit, and the run goes on to the next file.
+- The import and call limits were measured on spring-framework (9,525 files) on 2026-12-23, and the
+  calls of `Hbase.java` on 2026-12-22, not on the 275,093 files above. Call text is every kept
+  import's name and every kept call's name and receiver as written. It never counts towards the ID
+  text, so a file is never refused for its calls, and its definitions keep their IDs. The limit
+  leaves room for the types that joining calls will store (decision log 28a).
 - The pack's own memory, with core's checks, stayed under 50 MiB on 14 files of about 1 MB with long
   names, packages, imports and type bounds. The most it was seen to take is on a file packed with
   the shortest possible definitions: about 240 MiB for 1 MiB, and about 257 MiB for 1.27 MiB, just

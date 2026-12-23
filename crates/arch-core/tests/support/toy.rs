@@ -9,11 +9,12 @@ use arch_core::extract::{
 /// A pack for a line-based toy syntax. Each line is one of:
 ///
 /// - `ns <name>`
-/// - `type <id> <label> <vis> <end> [parent=<id>] [super=<A>,<B?>] [start=<n>] [body=<text>]`
-///   (`?` marks unresolved)
+/// - `type <id> <label> <vis> <end> [parent=<id>] [super=<A>,<B?>] [start=<n>] [body=<text>]
+///   [generated]` (`?` marks unresolved)
 /// - `fn <id> <label> <vis> <end> <sig> [parent=<id>] [abstract] [start=<n>] [body=<text>]`
 /// - `import <target> [static] [*] [as=<name>]`
-/// - `call <caller-index|-> <name> <arity> [recv=<r>] [type=<T>|type=<T?>]`
+/// - `call <caller-index|-> <name> <arity> [recv=<r>] [type=<T>|type=<T?>]
+///   [args=<T>,<T?>,-]` (`-` marks an argument of unknown type)
 /// - `oops <message>`: a problem on that line
 /// - `boom`: the whole file fails
 /// - `reverse`: returns the definitions in reverse order (call sites still name the same ones)
@@ -43,6 +44,14 @@ pub const OTHER: ToyPack = ToyPack {
     version: 7,
     extensions: &["alt"],
 };
+
+/// A type as the toy syntax writes it: `T`, or `T?` when unresolved.
+fn type_ref(written: &str) -> TypeRef {
+    match written.strip_suffix('?') {
+        Some(raw) => TypeRef::unresolved(raw),
+        None => TypeRef::resolved(written),
+    }
+}
 
 impl LanguagePack for ToyPack {
     fn name(&self) -> &'static str {
@@ -100,15 +109,10 @@ impl LanguagePack for ToyPack {
                         def = def.with_parent(parent);
                     }
                     if let Some(supers) = opt("super") {
-                        def = def.with_supertypes(
-                            supers
-                                .split(',')
-                                .map(|s| match s.strip_suffix('?') {
-                                    Some(raw) => TypeRef::unresolved(raw),
-                                    None => TypeRef::resolved(s),
-                                })
-                                .collect(),
-                        );
+                        def = def.with_supertypes(supers.split(',').map(type_ref).collect());
+                    }
+                    if words.contains(&"generated") {
+                        def = def.with_generated_members();
                     }
                     if let Some(body) = opt("body") {
                         def = def.with_body_hash(BodyHash::of(body.as_bytes()));
@@ -142,10 +146,14 @@ impl LanguagePack for ToyPack {
                         call = call.with_receiver(recv);
                     }
                     if let Some(ty) = opt("type") {
-                        call = call.with_receiver_type(match ty.strip_suffix('?') {
-                            Some(raw) => TypeRef::unresolved(raw),
-                            None => TypeRef::resolved(ty),
-                        });
+                        call = call.with_receiver_type(type_ref(ty));
+                    }
+                    if let Some(args) = opt("args") {
+                        call = call.with_arguments(
+                            args.split(',')
+                                .map(|a| (a != "-").then(|| type_ref(a)))
+                                .collect(),
+                        );
                     }
                     out.calls.push(call);
                 }
@@ -174,8 +182,8 @@ pub const FULL: &str = "ns com.acme\n\
          import com.acme.base.Base\n\
          import com.acme.util.Strings.join static as=j\n\
          import com.acme.other * \n\
-         type t:Full Full pub 9 super=com.acme.base.Base,Mixin?\n\
+         type t:Full Full pub 9 super=com.acme.base.Base,Mixin? generated\n\
          fn t:Full#go go pub 8 go(int) parent=t:Full\n\
-         call 1 save 2 recv=repo type=com.acme.Repo\n\
+         call 1 save 2 recv=repo type=com.acme.Repo args=long,-\n\
          call - helper 0 type=Thing?\n\
          oops half-parsed here\n";
