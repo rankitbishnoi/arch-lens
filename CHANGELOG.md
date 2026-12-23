@@ -122,8 +122,15 @@ All notable changes to ArchLens are recorded here. The format follows
   index is listed even when no definition in it differs. Between two commits, changed symbolic
   links and submodules, which are never read, are counted. A diff that would take more than 64
   MiB, or read more than 2 GiB of stored files, is refused with an error that says so, never cut
-  short. A renamed class or method still shows as removed and added, and flows and annotations are
-  not compared yet. No command shows a diff yet.
+  short. Flows and annotations are not compared yet. No command shows a diff yet.
+- `arch-core`'s diffs pair a renamed class or method with what it was, instead of showing it as
+  removed and added: two with the same body, a link between them (the same file, the same parent,
+  or the same name in two classes that stay) and no other candidate. Each pair says what linked it.
+  The members of a renamed class go with it. A class is never paired on its body alone, since all
+  classes with no fields share one.
+- Each folder, container and type in a diff counts its changed files, and those that could not be
+  fully compared. A changed import, or between two commits a new file too large to index, now marks
+  its folder and container as changed.
 - `arch-core` stores each file's imports and call sites, and can join them to the definitions of a
   branch, commit or `WORKTREE` with `Index::call_edges`, each edge labelled `resolved` or
   `guessed` with the lines of each, through a hook each language pack can implement. No pack joins

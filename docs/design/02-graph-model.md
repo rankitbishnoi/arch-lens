@@ -129,8 +129,19 @@ canvas (decided, decision log 26). **Proposed:** it is also an error in `validat
 - **Modified (proposed):** for generated nodes, a change in body hash or signature. For meaning
   data, a change in any field except bookkeeping (approval dates and the like are shown in the
   inspector but do not turn a node amber).
-- **Renames (decided, decision log 26):** removed + added with an identical body hash are paired as
-  renamed/moved.
+- **Renames (decided, decision log 26 and 33):** removed + added with an identical body hash are
+  paired as renamed/moved when something links the two and neither has another candidate. The link
+  is the same parent (or one that moved or was renamed itself), the same file, or the same name when
+  what is around each is still in both lists. Each pair says which. Two types also need members in
+  common, because every type with no fields has the same hash; under two names, each has the same
+  signature but for the name, and the same members as the other, more than half of them unchanged.
+  Two types with no members pair only under one name with one signature. Types that moved and are
+  otherwise the same are paired first, by name. Of those left, more than 16 with one body and one
+  name, or 256 with one body and one set of members, are not paired. A constructor and a method
+  never pair. What is under a renamed type goes with it by its place there, also when its body
+  changed. A pair also says whether the signature or the body changed; a signature that names the
+  renamed type besides declaring it is listed as changed, because hiding a changed annotation would
+  be worse. A node that is not comparable is never paired.
 - **The same ID in another file:** the same path matches first. When exactly one copy is then left
   on each side, the node moved. With more copies, each place is reported on its own, with a note
   when the other side still holds the ID elsewhere.
@@ -142,7 +153,7 @@ canvas (decided, decision log 26). **Proposed:** it is also an error in `validat
   hash differs while a file with a problem lost something under it. A node only a file with a
   problem has, or one there that differs, is not comparable when the file's other version has a node
   of the same name and kind that this one lacks: an unclosed brace gives the methods after it other IDs. These nodes are
-  counted apart and do not mark a parent as changed. What is still missed is listed in the query
+  counted apart and do not themselves mark a parent as changed, though their file does. What is still missed is listed in the query
   module's docs.
 - **Every changed file in either index list is shown**, also when no node in it differs. Between
   two commits, so is one that should have been indexed and was not, and files no pack claims are
@@ -150,11 +161,13 @@ canvas (decided, decision log 26). **Proposed:** it is also an error in `validat
 - With `WORKTREE` on one side, the diff compares the two stored lists by path and git blob ID, so
   it describes the working tree as it was last indexed.
 - Symbolic links and submodules are never read. Between two commits, changed ones are counted, so a
-  link that now leads elsewhere does not look like no change. A change outside every definition,
-  such as an import, shows only as a changed file.
+  link that now leads elsewhere does not look like no change.
 - A diff that would take more than 64 MiB, or read more than 2 GiB of stored files, is refused with
   an error. Its lists are never cut short, because a check that reads half a list would pass what it
   should fail.
 - A changed child marks its parent "contains changes" so changes are visible from higher levels:
   every enclosing definition, every directory up to the root, the container and the system. A move
-  marks both the old parents and the new ones.
+  marks both the old parents and the new ones. A changed file marks its directories, its container
+  and the system too, and each parent counts its changed files and those that could not be fully
+  compared: so a changed import, or a new file too large to index, is not lost. With `WORKTREE`, a
+  new file that was not indexed is not seen, so it marks nothing.

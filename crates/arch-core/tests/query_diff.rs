@@ -14,8 +14,8 @@ use arch_core::extract::PackRegistry;
 use arch_core::git_reader::Source;
 use arch_core::index::Index;
 use arch_core::query::{
-    ChangeCounts, Diff, NodeDiff, NodeKind, NodeSide, ParentRef, Problem, Query, QueryCache,
-    QueryError,
+    ChangeCounts, Diff, FileCounts, NodeDiff, NodeKind, NodeSide, ParentRef, Problem, Query,
+    QueryCache, QueryError,
 };
 use support::index::{branch, folder, index_with, open, registry};
 use support::toy::ToyPack;
@@ -107,6 +107,10 @@ fn line(n: &NodeDiff) -> String {
         (None, Some(c)) => out.push_str(&format!(" => {c}")),
         (None, None) => out.push_str(" nowhere"),
     }
+    if let Some(link) = n.linked_by {
+        let was = &n.base.as_ref().unwrap().id;
+        out.push_str(&format!(" was {was} by {}", word(link)));
+    }
     for f in &n.fields {
         out.push_str(&format!(" {}", word(f)));
     }
@@ -156,6 +160,19 @@ fn counts(c: &ChangeCounts) -> String {
     )
 }
 
+/// The files counted in one parent, as `+added ~modified -removed ?unknown`, and its mark.
+fn file_mark(d: &Diff, at: &ParentRef) -> Option<(String, bool)> {
+    let found = d.parents.iter().find(|p| p.at == *at)?;
+    Some((file_counts(&found.files), found.contains_changes))
+}
+
+fn file_counts(c: &FileCounts) -> String {
+    format!(
+        "+{} ~{} -{} ?{}",
+        c.added, c.modified, c.removed, c.not_comparable
+    )
+}
+
 fn group(container: &str, dir: &str) -> ParentRef {
     ParentRef::Group {
         container: container.to_owned(),
@@ -186,7 +203,7 @@ const BOTH_COMPARE: &str = "type t:A A pub 9 body=a\n\
     fn t:A#same same pub 9 same() parent=t:A body=1\n\
     fn t:A#sig sig pub 9 sig(long) parent=t:A body=1\n\
     fn t:A#body body pub 9 body() parent=t:A body=2\n\
-    fn t:A#new new pub 9 new() parent=t:A body=1\n";
+    fn t:A#new new pub 9 new() parent=t:A body=3\n";
 
 #[test]
 fn nodes_added_modified_removed_between_two_refs() {
@@ -274,12 +291,12 @@ fn nodes_moved_lines_are_not_a_change() {
         &[("a.toy", f)],
         &[("a.toy", &format!("import x.Y\n\n{f}"))],
     );
-    assert!(
-        d.nodes.is_empty() && d.parents.is_empty(),
-        "{:?}",
-        lines(&d)
+    assert!(d.nodes.is_empty(), "{:?}", lines(&d));
+    // The file still shows, on the folder it is in too, and the summary says so.
+    assert_eq!(
+        file_mark(&d, &group("unassigned", "")),
+        Some(("+0 ~1 -0 ?0".to_owned(), true))
     );
-    // The file still shows, and the summary says so.
     assert_eq!(files(&d), ["modified a.toy"]);
     assert_eq!(d.summary.files.modified, 1);
 }
@@ -1082,6 +1099,716 @@ fn not_comparable_warns_when_the_working_tree_is_not_as_committed() {
     assert!(d.problems.items.is_empty(), "{:?}", d.problems);
 }
 
+// ---------------------------------------------------------------------- renames
+
+/// A type with these members, each `(name, body)`; a body of `-` is none.
+fn class(name: &str, members: &[(&str, &str)]) -> String {
+    let mut out = format!("type t:{name} {name} pub 9 body=c\n");
+    for (m, body) in members {
+        let body = match *body {
+            "-" => "abstract".to_owned(),
+            body => format!("body={body}"),
+        };
+        let label = m.split('(').next().unwrap();
+        out.push_str(&format!(
+            "fn t:{name}#{m} {label} pub 9 {m} parent=t:{name} {body}\n"
+        ));
+    }
+    out
+}
+
+/// The nodes of the diff of these files, and of the diff the other way round, which must say the
+/// opposite of every line.
+fn renames(name: &str, base: &[File<'_>], compare: &[File<'_>]) -> Vec<String> {
+    let forth = diff_branches(name, base, compare);
+    let back = diff_branches(&format!("{name}-back"), compare, base);
+    let pairs = |d: &Diff, turned: bool| -> Vec<String> {
+        let mut out: Vec<String> = d
+            .nodes
+            .iter()
+            .map(|n| {
+                let mut ids = [&n.base, &n.compare].map(|s| {
+                    s.as_ref()
+                        .map_or("-".to_owned(), |s| format!("{}@{}", s.id, s.path))
+                });
+                if turned {
+                    ids.reverse();
+                }
+                let link = n.linked_by.map(word);
+                format!("{ids:?} {:?} {link:?} {:?}", n.fields, n.reason)
+            })
+            .collect();
+        out.sort();
+        out
+    };
+    assert_eq!(pairs(&forth, false), pairs(&back, true), "{name}");
+    lines(&forth)
+}
+
+#[test]
+fn renames_pair_and_ambiguous_ones_do_not() {
+    let one = |name: &str, base: &[(&str, &str)], compare: &[(&str, &str)]| {
+        renames(
+            name,
+            &[("a.toy", &class("A", base))],
+            &[("a.toy", &class("A", compare))],
+        )
+    };
+    assert_eq!(
+        one(
+            "rename-one",
+            &[("old()", "1"), ("x()", "2")],
+            &[("new()", "1"), ("x()", "2")]
+        ),
+        ["renamed t:A#new() a.toy was t:A#old() by parent"]
+    );
+    // Another parameter type is another id. That is more than a name.
+    assert_eq!(
+        one("rename-overload", &[("f(int)", "1")], &[("f(long)", "1")]),
+        ["renamed t:A#f(long) a.toy was t:A#f(int) by parent signature"]
+    );
+    // Two candidates on either side, or on both: none.
+    for (name, base, compare) in [
+        ("rename-two-to-one", &["a()", "b()"][..], &["c()"][..]),
+        ("rename-two-to-two", &["a()", "b()"], &["c()", "d()"]),
+    ] {
+        let members = |names: &[&'static str]| {
+            names
+                .iter()
+                .map(|&n| (n, "1"))
+                .collect::<Vec<(&str, &str)>>()
+        };
+        let got = one(name, &members(base), &members(compare));
+        assert_eq!(got.len(), base.len() + compare.len(), "{got:?}");
+        assert!(!got.iter().any(|l| l.contains("renamed")), "{got:?}");
+    }
+    // Another body, or none at all, is no evidence.
+    assert_eq!(
+        one("rename-edited", &[("old()", "1")], &[("new()", "2")]),
+        ["added t:A#new() => a.toy", "removed t:A#old() a.toy =>"]
+    );
+    assert_eq!(
+        one("rename-abstract", &[("old()", "-")], &[("new()", "-")]),
+        ["added t:A#new() => a.toy", "removed t:A#old() a.toy =>"]
+    );
+}
+
+/// A callable that went to another definition: the same name is enough when both definitions
+/// were there before and still are, and the same file is enough whatever the name.
+#[test]
+fn renames_of_callables_between_definitions() {
+    let k = ("k()", "k");
+    let get = ("get()", "1");
+    assert_eq!(
+        renames(
+            "rename-by-name",
+            &[
+                ("a.toy", &class("A", &[k, get])),
+                ("b.toy", &class("B", &[k]))
+            ],
+            &[
+                ("a.toy", &class("A", &[k])),
+                ("b.toy", &class("B", &[k, get]))
+            ],
+        ),
+        ["renamed t:B#get() a.toy => b.toy was t:A#get() by name"]
+    );
+    // Moved and renamed.
+    assert_eq!(
+        renames(
+            "rename-by-nothing",
+            &[
+                ("a.toy", &class("A", &[k, get])),
+                ("b.toy", &class("B", &[k]))
+            ],
+            &[
+                ("a.toy", &class("A", &[k])),
+                ("b.toy", &class("B", &[k, ("got()", "1")]))
+            ],
+        ),
+        ["removed t:A#get() a.toy =>", "added t:B#got() => b.toy"]
+    );
+    let both = |a: &[(&str, &str)], b: &[(&str, &str)]| class("A", a) + &class("B", b);
+    assert_eq!(
+        renames(
+            "rename-by-file",
+            &[("a.toy", &both(&[k, get], &[k]))],
+            &[("a.toy", &both(&[k], &[k, ("got()", "1")]))],
+        ),
+        ["renamed t:B#got() a.toy was t:A#get() by file"]
+    );
+    // From a class that was renamed, to one that was there: `A` is not in both lists.
+    let more = [k, ("x()", "x"), ("y()", "y")];
+    let got = renames(
+        "rename-out-of-renamed",
+        &[
+            (
+                "a.toy",
+                &(class("A", &more)
+                    + "type t:A$In In pub 9 parent=t:A body=i\n\
+                fn t:A$In#get() get pub 9 get() parent=t:A$In body=1\n"),
+            ),
+            ("b.toy", &class("B", &[k])),
+        ],
+        &[
+            (
+                "c.toy",
+                &(class("C", &more) + "type t:C$In In pub 9 parent=t:C body=i\n"),
+            ),
+            ("b.toy", &class("B", &[k, get])),
+        ],
+    );
+    assert!(
+        got.contains(&"added t:B#get() => b.toy".to_owned()),
+        "{got:?}"
+    );
+    assert!(
+        got.contains(&"removed t:A$In#get() a.toy =>".to_owned()),
+        "{got:?}"
+    );
+    // From a class that went, to one that was there: only the name says so.
+    assert_eq!(
+        renames(
+            "rename-from-gone",
+            &[("a.toy", &class("A", &[get])), ("b.toy", &class("B", &[k]))],
+            &[("b.toy", &class("B", &[k, get]))],
+        )
+        .iter()
+        .filter(|l| l.contains("renamed"))
+        .count(),
+        0
+    );
+}
+
+#[test]
+fn renames_same_getter_in_unrelated_types_does_not_pair() {
+    let of = |name: &str, more: &str| class(name, &[("getId()", "id"), (more, more)]);
+    let got = renames(
+        "rename-getters",
+        &[("Order.toy", &of("Order", "total()"))],
+        &[("Customer.toy", &of("Customer", "email()"))],
+    );
+    assert_eq!(got.len(), 6, "{got:?}");
+    assert!(!got.iter().any(|l| l.contains("renamed")), "{got:?}");
+}
+
+/// Types with no fields all share one body hash, so their members have to agree.
+#[test]
+fn renames_types_never_on_the_hash_alone() {
+    let none = |name: &str, a: String, b: String| {
+        let got = renames(name, &[("old.toy", &a)], &[("new.toy", &b)]);
+        assert!(
+            !got.iter().any(|l| l.contains("renamed")),
+            "{name}: {got:?}"
+        );
+    };
+    none("rename-empty", class("A", &[]), class("B", &[]));
+    // In one file too.
+    let got = renames(
+        "rename-empty-file",
+        &[("a.toy", &class("A", &[]))],
+        &[("a.toy", &class("B", &[]))],
+    );
+    assert_eq!(got, ["removed t:A a.toy =>", "added t:B => a.toy"]);
+    none(
+        "rename-other-members",
+        class("A", &[("a()", "1")]),
+        class("B", &[("b()", "1")]),
+    );
+    // One interface's two implementations: the same members, and the same constructor.
+    none(
+        "rename-handlers",
+        class("A", &[("init()", "i"), ("handle()", "1")]),
+        class("B", &[("init()", "i"), ("handle()", "2")]),
+    );
+    // One name in two places, with no member the same.
+    let there = |ns: &str, body: &str| {
+        format!(
+            "type {ns}:M M pub 9 body=c\nfn {ns}:M#run() run pub 9 run() parent={ns}:M body={body}\n"
+        )
+    };
+    none("rename-same-name", there("a", "1"), there("b", "2"));
+    // With one the same, it is one type.
+    assert_eq!(
+        renames(
+            "rename-package",
+            &[("a/M.toy", &there("a", "1"))],
+            &[("b/M.toy", &there("b", "1"))]
+        ),
+        [
+            "renamed b:M a/M.toy => b/M.toy was a:M by members",
+            "renamed b:M#run() a/M.toy => b/M.toy was a:M#run() by parent"
+        ]
+    );
+    // With no members at all, the name and the signature are all there is.
+    assert_eq!(
+        renames(
+            "rename-marker",
+            &[("a/M.toy", "type a:M M pub 1 body=c\n")],
+            &[("b/M.toy", "type b:M M pub 1 body=c\n")]
+        ),
+        ["renamed b:M a/M.toy => b/M.toy was a:M by name"]
+    );
+    // And a type is not a callable, whatever they share.
+    none(
+        "rename-kinds",
+        "type t:M M pub 1 body=c\n".to_owned(),
+        "fn u:M M pub 1 M() body=c\n".to_owned(),
+    );
+    // A name settles it before the members do: these two moved together, with the same code.
+    let twin = |ns: &str| ["A", "B"].map(|n| class(n, &[("m()", "1")]).replace("t:", ns));
+    let ([a, b], [new_a, new_b]) = (twin("a:"), twin("b:"));
+    let got = renames(
+        "rename-twins",
+        &[("a/A.toy", &a), ("a/B.toy", &b)],
+        &[("b/A.toy", &new_a), ("b/B.toy", &new_b)],
+    );
+    assert_eq!(got.len(), 4, "{got:?}");
+    assert!(
+        got[0].starts_with("renamed b:A ") && got[0].contains(" was a:A by members"),
+        "{got:?}"
+    );
+    // But one name with little in common does not win over another that is the same throughout:
+    // both could be it, so neither is.
+    let n = |ns: &str, name: &str, m: &[(&str, &str)]| {
+        class(name, &[&[("init()", "i")], m].concat()).replace("t:", ns)
+    };
+    let sums = [("twice()", "2"), ("thrice()", "3")];
+    let got = renames(
+        "rename-weak-name",
+        &[("p/Numbers.toy", &n("p:", "Numbers", &sums))],
+        &[
+            ("p/Ints.toy", &n("p:", "Ints", &sums)),
+            ("z/Numbers.toy", &n("z:", "Numbers", &[("roman()", "r")])),
+        ],
+    );
+    assert!(!got.iter().any(|l| l.contains("renamed")), "{got:?}");
+    // Two that could be the one: neither is.
+    let got = renames(
+        "rename-type-twice",
+        &[("a.toy", &class("A", &[("m()", "1")]))],
+        &[
+            ("b.toy", &class("B", &[("m()", "1")])),
+            ("c.toy", &class("C", &[("m()", "1")])),
+        ],
+    );
+    assert!(!got.iter().any(|l| l.contains("renamed")), "{got:?}");
+}
+
+/// What is under a renamed type goes with it by its place there, to any depth, also when its
+/// body names the type and so changed.
+#[test]
+fn renames_members_follow_their_type() {
+    let of = |name: &str, copy: &str, inner: &str| {
+        format!(
+            "type t:{name} {name} pub 9 body=c\n\
+             fn t:{name}#a() a pub 9 a() parent=t:{name} body=1\n\
+             fn t:{name}#b(int) b pub 9 b(int) parent=t:{name} body=2\n\
+             fn t:{name}#c() c pub 9 c() parent=t:{name} body=4\n\
+             fn t:{name}#copy({name}) copy pub 9 copy({name}):{name} parent=t:{name} body={copy}\n\
+             type t:{name}$In In pub 9 parent=t:{name} body={inner}\n\
+             fn t:{name}$In#up({name},In) up pub 9 up({name},In) parent=t:{name}$In body=up_{inner}\n"
+        )
+    };
+    let base = of("Old", "new_Old", "x");
+    let compare = of("New", "new_New", "y");
+    assert_eq!(
+        renames(
+            "rename-follow",
+            &[("Old.toy", &base)],
+            &[("New.toy", &compare)]
+        ),
+        [
+            "renamed t:New Old.toy => New.toy was t:Old by members",
+            "renamed t:New#a() Old.toy => New.toy was t:Old#a() by parent",
+            "renamed t:New#b(int) Old.toy => New.toy was t:Old#b(int) by parent",
+            "renamed t:New#c() Old.toy => New.toy was t:Old#c() by parent",
+            "renamed t:New#copy(New) Old.toy => New.toy was t:Old#copy(Old) by parent signature body",
+            "renamed t:New$In Old.toy => New.toy was t:Old$In by parent body",
+            "renamed t:New$In#up(New,In) Old.toy => New.toy was t:Old$In#up(Old,In) by parent signature body",
+        ]
+    );
+    // One that was renamed inside the renamed type is still found by its body.
+    let twice = compare
+        .replace("New#a()", "New#z()")
+        .replace(" a pub 9 a()", " z pub 9 z()");
+    let got = renames(
+        "rename-follow-twice",
+        &[("a/M.toy", &of("M", "1", "x").replace("t:M", "p:M"))],
+        &[(
+            "b/M.toy",
+            &twice.replace("t:New", "q:M").replace("New", "M"),
+        )],
+    );
+    assert!(
+        got.contains(&"renamed q:M#z() a/M.toy => b/M.toy was p:M#a() by parent".to_owned()),
+        "{got:?}"
+    );
+}
+
+/// What cannot be compared, what the other list still has elsewhere, and what two pack versions
+/// stored is never paired. The first two still count as candidates.
+#[test]
+fn renames_leave_not_comparable_alone() {
+    let k = ("k()", "k");
+    let broken = |text: String| text + "oops x\n";
+    let got = renames(
+        "rename-flagged",
+        &[("a.toy", &class("A", &[k, ("old()", "1")]))],
+        &[("a.toy", &broken(class("A", &[k, ("new()", "1")])))],
+    );
+    assert!(!got.iter().any(|l| l.contains("renamed")), "{got:?}");
+    // Into a new file with a problem, where nothing says that the file moved.
+    let got = renames(
+        "rename-flagged-new",
+        &[("Old.toy", &class("Old", &[("m()", "1")]))],
+        &[("New.toy", &broken(class("New", &[("m()", "1")])))],
+    );
+    assert!(!got.iter().any(|l| l.contains("renamed")), "{got:?}");
+
+    // Its own file is gone and a broken one of its name came, so it may be in that one, however
+    // like it another new type is.
+    let m = |name: &str| class(name, &[("m()", "1")]);
+    let got = renames(
+        "rename-may-have-moved",
+        &[("a/Old.toy", &m("Old"))],
+        &[("b/Old.toy", "oops x\n"), ("c/New.toy", &m("New"))],
+    );
+    assert_eq!(got.len(), 4, "{got:?}");
+    assert!(!got.iter().any(|l| l.contains("renamed")), "{got:?}");
+
+    // `t:A#old()` is still at another path, so it was not renamed, and `t:A#new()` may be its
+    // copy: so `t:A#gone()` is not paired with that either.
+    let a = |m: &[(&str, &str)]| class("A", m);
+    let kept = a(&[k, ("old()", "1")]);
+    let got = renames(
+        "rename-held",
+        &[
+            ("x/a.toy", &a(&[k, ("old()", "1"), ("gone()", "1")])),
+            ("y/a.toy", &kept),
+        ],
+        &[("x/a.toy", &a(&[k, ("new()", "1")])), ("y/a.toy", &kept)],
+    );
+    assert_eq!(
+        got,
+        [
+            "removed t:A#gone() x/a.toy =>",
+            "added t:A#new() => x/a.toy",
+            "removed t:A#old() x/a.toy => held",
+        ]
+    );
+    let got = renames(
+        "rename-held-alone",
+        &[("x/a.toy", &a(&[k, ("old()", "1")])), ("y/a.toy", &kept)],
+        &[("x/a.toy", &a(&[k, ("new()", "1")])), ("y/a.toy", &kept)],
+    );
+    assert_eq!(got.len(), 2, "{got:?}");
+
+    let name = "rename-versions";
+    let dir = repo(
+        name,
+        &[("Old.toy", &class("Old", &[("m()", "1")]))],
+        &[("New.toy", &class("New", &[("m()", "1")]))],
+    );
+    let handle = open(&dir);
+    let mut idx = Index::open(folder(name)).unwrap();
+    index_with(&mut idx, &handle, &branch("base"), &registry());
+    index_with(&mut idx, &handle, &branch("main"), &next_version());
+    let d = diff_of(&dir, &mut idx, &branch("main"), &branch("base"));
+    assert_eq!(counts(&d.summary.nodes), "+2 ~0 -2 >0 ?0");
+    index_with(&mut idx, &handle, &branch("base"), &next_version());
+    let d = diff_of(&dir, &mut idx, &branch("main"), &branch("base"));
+    assert_eq!(counts(&d.summary.nodes), "+0 ~0 -0 >2 ?0");
+}
+
+/// More types alike than are told apart: none is paired, however well their members match.
+#[test]
+fn renames_of_very_many_alike_are_not_made() {
+    let files = |ns: &str, n: usize| -> Vec<(String, String)> {
+        (0..n)
+            .map(|i| {
+                let id = format!("{ns}{i}:M");
+                let text = format!(
+                    "type {id} M pub 9 body=c\nfn {id}#m{i}() m{i} pub 9 m{i}() parent={id} body={i}\n"
+                );
+                (format!("{ns}/{i}.toy"), text)
+            })
+            .collect()
+    };
+    fn of(v: &[(String, String)]) -> Vec<File<'_>> {
+        v.iter().map(|(p, t)| (p.as_str(), t.as_str())).collect()
+    }
+    for (n, want) in [(16, 32), (17, 0)] {
+        let (base, compare) = (files("a", n), files("b", n));
+        let d = diff_branches(&format!("rename-many-{n}"), &of(&base), &of(&compare));
+        assert_eq!(d.summary.nodes.renamed, want, "{n}");
+    }
+    // Any number of names, each once, are no trouble: with no members, and with the same ones.
+    for (what, member) in [("empty", false), ("alike", true)] {
+        let of_side = |side: &str| -> Vec<(String, String)> {
+            (0..20)
+                .map(|i| {
+                    let id = format!("{side}:C{i}");
+                    let mut text = format!("type {id} C{i} pub 9 body=c\n");
+                    if member {
+                        text.push_str(&format!("fn {id}#m() m pub 9 m() parent={id} body=1\n"));
+                    }
+                    (format!("{side}/C{i}.toy"), text)
+                })
+                .collect()
+        };
+        let (base, compare) = (of_side("a"), of_side("b"));
+        let d = diff_branches(&format!("rename-many-{what}"), &of(&base), &of(&compare));
+        assert_eq!(
+            counts(&d.summary.nodes),
+            format!("+0 ~0 -0 >{} ?0", if member { 40 } else { 20 })
+        );
+    }
+}
+
+/// Classes that implement one interface have the same members. When many move and one method of
+/// each is edited, their names still tell them apart.
+#[test]
+fn renames_of_many_edited_classes_with_the_same_members() {
+    let of_side = |side: &str, edit: &str| -> Vec<(String, String)> {
+        (0..40)
+            .map(|i| {
+                let id = format!("{side}:H{i}");
+                let text = format!(
+                    "type {id} H{i} pub 9 body=c\n\
+                     fn {id}#name() name pub 9 name() parent={id} body=n{i}\n\
+                     fn {id}#handle() handle pub 9 handle() parent={id} body=h{i}{edit}\n"
+                );
+                (format!("{side}/H{i}.toy"), text)
+            })
+            .collect()
+    };
+    fn of(v: &[(String, String)]) -> Vec<File<'_>> {
+        v.iter().map(|(p, t)| (p.as_str(), t.as_str())).collect()
+    }
+    let (base, compare) = (of_side("p", ""), of_side("q", "x"));
+    let d = diff_branches("rename-many-edited", &of(&base), &of(&compare));
+    assert_eq!(counts(&d.summary.nodes), "+0 ~0 -0 >120 ?0");
+}
+
+/// Many of one name and body on one side only are candidates for nobody: they leave a rename that
+/// has one candidate alone.
+#[test]
+fn renames_beside_many_alike_that_went() {
+    let k = ("k()", "k");
+    let get = ("get()", "1");
+    let names: Vec<String> = (0..20).map(|i| format!("C{i}")).collect();
+    let texts =
+        |last: (&'static str, &'static str), rest: &[(&str, &str)]| -> Vec<(String, String)> {
+            let of = |(i, n): (usize, &String)| {
+                let text = if i == 0 {
+                    class(n, &[k, last])
+                } else {
+                    class(n, rest)
+                };
+                (format!("{n}.toy"), text)
+            };
+            names.iter().enumerate().map(of).collect()
+        };
+    fn of(v: &[(String, String)]) -> Vec<File<'_>> {
+        v.iter().map(|(p, t)| (p.as_str(), t.as_str())).collect()
+    }
+    let (base, compare) = (texts(get, &[k, get]), texts(("key()", "1"), &[k]));
+    let got = renames("rename-beside-many", &of(&base), &of(&compare));
+    assert_eq!(got.len(), 20, "{got:?}");
+    assert_eq!(got[0], "renamed t:C0#key() C0.toy was t:C0#get() by parent");
+}
+
+/// A definition whose type moved and kept its id is under the same parent at both places. One
+/// outside any type needs its file to be there on both sides.
+#[test]
+fn renames_under_what_moved_and_outside_types() {
+    let k = ("k()", "k");
+    assert_eq!(
+        renames(
+            "rename-in-moved",
+            &[("a/A.toy", &class("A", &[k, ("old()", "1")]))],
+            &[("b/A.toy", &class("A", &[k, ("new()", "1")]))],
+        ),
+        [
+            "renamed t:A a/A.toy => b/A.toy",
+            "renamed t:A#k() a/A.toy => b/A.toy",
+            "renamed t:A#new() a/A.toy => b/A.toy was t:A#old() by parent",
+        ]
+    );
+    let f = |ns: &str| format!("fn {ns}:f f pub 9 f() body=1\n");
+    let g = |ns: &str| format!("fn {ns}:g g pub 9 g() body=2\n");
+    assert_eq!(
+        renames(
+            "rename-loose",
+            &[("a.toy", &(f("a") + &g("a"))), ("b.toy", &g("b"))],
+            &[("a.toy", &g("a")), ("b.toy", &(g("b") + &f("b")))],
+        ),
+        ["renamed b:f a.toy => b.toy was a:f by name"]
+    );
+    assert_eq!(
+        renames(
+            "rename-loose-gone",
+            &[("a.toy", &f("a"))],
+            &[("b.toy", &f("b"))]
+        ),
+        ["removed a:f a.toy =>", "added b:f => b.toy"]
+    );
+}
+
+/// A type inside a renamed one goes with it, even when another place in the file now has one
+/// that is more like it.
+#[test]
+fn renames_take_the_outermost_type_first() {
+    let of = |name: &str, body: u8| {
+        class(name, &[("a()", "1"), ("b()", "2"), ("c()", "3")])
+            + &format!(
+                "type t:{name}$In In pub 9 parent=t:{name} body=in\n\
+                 fn t:{name}$In#m() m pub 9 m() parent=t:{name}$In body=m{body}\n"
+            )
+    };
+    let other = "type t:Other Other pub 9 body=o\n";
+    let gained = format!(
+        "{other}type t:Other$In In pub 9 parent=t:Other body=in\n\
+         fn t:Other$In#m() m pub 9 m() parent=t:Other$In body=m1\n"
+    );
+    let got = renames(
+        "rename-outermost",
+        &[("a.toy", &(of("Old", 1) + other))],
+        &[("a.toy", &(of("New", 2) + &gained))],
+    );
+    for want in [
+        "renamed t:New$In a.toy was t:Old$In by parent",
+        "renamed t:New$In#m() a.toy was t:Old$In#m() by parent body",
+        "added t:Other$In => a.toy",
+        "added t:Other$In#m() => a.toy",
+    ] {
+        assert!(got.contains(&want.to_owned()), "{want}: {got:?}");
+    }
+}
+
+/// A rename counts once in each parent on either side.
+#[test]
+fn renames_mark_the_parents_on_both_sides() {
+    let of = |name: &str| class(name, &[("m()", "1")]);
+    let d = diff_branches(
+        "rename-parents",
+        &[("x/a.toy", &of("Old"))],
+        &[("x/a.toy", &of("New"))],
+    );
+    assert_eq!(counts(&d.summary.nodes), "+0 ~0 -0 >2 ?0");
+    for id in ["t:Old", "t:New"] {
+        let at = node(id, NodeKind::Type, "x/a.toy");
+        assert_eq!(mark(&d, &at), marked("+0 ~0 -0 >1 ?0"), "{id}");
+    }
+    let x = group("unassigned", "x");
+    assert_eq!(mark(&d, &x), marked("+0 ~0 -0 >2 ?0"));
+    assert_eq!(mark(&d, &ParentRef::System), marked("+0 ~0 -0 >2 ?0"));
+}
+
+/// Every callable pair is what the rule gives when each removed one is held against each added
+/// one, on many small repositories made at random.
+#[test]
+fn renames_agree_with_trying_every_pair() {
+    #[derive(Clone, PartialEq)]
+    struct Fun {
+        class: usize,
+        name: usize,
+        body: usize,
+    }
+    let mut seed = 7_u64;
+    let mut roll = |n: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % n as u64) as usize
+    };
+    let mut pairs = 0;
+    let mut base: Vec<(String, String)> = Vec::new();
+    let mut compare = base.clone();
+    let mut want: Vec<String> = Vec::new();
+    // Each round is a set of classes of its own, in one repository.
+    for round in 0..60 {
+        // Six classes, two to a file; each may be on both sides or on one.
+        let on: Vec<[bool; 2]> = (0..6)
+            .map(|_| [[true, true], [true, true], [true, false], [false, true]][roll(4)])
+            .collect();
+        let mut funs: [Vec<Fun>; 2] = [Vec::new(), Vec::new()];
+        for (side, funs) in funs.iter_mut().enumerate() {
+            for (class, on) in on.iter().enumerate() {
+                for name in 0..4 {
+                    if on[side] && roll(3) == 0 {
+                        let body = roll(6);
+                        funs.push(Fun { class, name, body });
+                    }
+                }
+            }
+        }
+        for (side, out) in [&mut base, &mut compare].into_iter().enumerate() {
+            for file in 0..3 {
+                let mut text = String::new();
+                for class in [2 * file, 2 * file + 1] {
+                    if on[class][side] {
+                        let id = format!("r{round}:C{class}");
+                        // No body hash, so no class is taken for another one.
+                        text.push_str(&format!("type {id} C{class} pub 9\n"));
+                        for f in funs[side].iter().filter(|f| f.class == class) {
+                            let (n, b) = (f.name, f.body);
+                            text.push_str(&format!(
+                                "fn {id}#f{n} f{n} pub 9 f{n}() parent={id} body=r{round}b{b}\n"
+                            ));
+                        }
+                    }
+                }
+                if !text.is_empty() {
+                    out.push((format!("r{round}/{file}.toy"), text));
+                }
+            }
+        }
+        let [old, new] = &funs;
+        let is_in =
+            |f: &Fun, all: &[Fun]| all.iter().any(|g| g.class == f.class && g.name == f.name);
+        let gone: Vec<&Fun> = old.iter().filter(|f| !is_in(f, new)).collect();
+        let came: Vec<&Fun> = new.iter().filter(|f| !is_in(f, old)).collect();
+        let linked = |a: &Fun, b: &Fun| {
+            let stay = on[a.class] == [true; 2] && on[b.class] == [true; 2];
+            a.body == b.body && (a.class / 2 == b.class / 2 || a.name == b.name && stay)
+        };
+        for a in &gone {
+            let to: Vec<&&Fun> = came.iter().filter(|b| linked(a, b)).collect();
+            if let [b] = to[..]
+                && gone.iter().filter(|a| linked(a, b)).count() == 1
+            {
+                pairs += 1;
+                want.push(format!(
+                    "r{round}:C{}#f{} r{round}:C{}#f{}",
+                    a.class, a.name, b.class, b.name
+                ));
+            }
+        }
+    }
+    fn of(v: &[(String, String)]) -> Vec<File<'_>> {
+        v.iter().map(|(p, t)| (p.as_str(), t.as_str())).collect()
+    }
+    let d = diff_branches("rename-all-pairs", &of(&base), &of(&compare));
+    let mut got: Vec<String> = d
+        .nodes
+        .iter()
+        .filter(|n| n.linked_by.is_some())
+        .map(|n| {
+            format!(
+                "{} {}",
+                n.base.as_ref().unwrap().id,
+                n.compare.as_ref().unwrap().id
+            )
+        })
+        .collect();
+    got.sort();
+    want.sort();
+    assert!(pairs > 40, "{pairs}");
+    assert_eq!(got, want);
+}
+
 // ---------------------------------------------------------------------- parents
 
 const SYSTEM: &str = r#"{ "containers": [
@@ -1201,7 +1928,14 @@ fn parents_follow_each_sides_containers() {
         &[
             (".arch/system.json", &to_two),
             ("one/a.toy", "type t:A A pub 1 body=2\n"),
+            ("one/new/b.toy", ""),
         ],
+    );
+    // One that is on one side only has that side's container only.
+    let new = |id| file_mark(&d, &group(id, "one/new"));
+    assert_eq!(
+        (new("sys:one"), new("sys:two")),
+        (None, marked("+1 ~0 -0 ?0"))
     );
     for id in ["sys:one", "sys:two"] {
         let at = ParentRef::Container { id: id.to_owned() };
@@ -1211,8 +1945,16 @@ fn parents_follow_each_sides_containers() {
             marked("+0 ~1 -0 >0 ?0"),
             "{id}"
         );
+        // So does the file, and once in the system.
+        let added = u8::from(id == "sys:two");
+        assert_eq!(
+            file_mark(&d, &at),
+            marked(&format!("+{added} ~1 -0 ?0")),
+            "{id}"
+        );
     }
     assert_eq!(mark(&d, &ParentRef::System), marked("+0 ~1 -0 >0 ?0"));
+    assert_eq!(file_mark(&d, &ParentRef::System), marked("+1 ~1 -0 ?0"));
 }
 
 /// A type that gained a type around it: a change under it counts in both, once.
@@ -1235,18 +1977,68 @@ fn parents_that_differ_between_the_sides_each_count_once() {
     }
 }
 
-/// What cannot be compared is counted, and does not say that something changed.
+/// What cannot be compared is counted, and does not say that something changed in the definition
+/// around it. The file did change, so what holds the file is marked.
 #[test]
-fn parents_of_what_cannot_be_compared_are_not_marked_changed() {
+fn parents_of_what_cannot_be_compared_are_marked_for_their_file_only() {
     let d = diff_branches(
         "diff-parents-unknown",
         &[("a.toy", TWO)],
         &[("a.toy", "type t:A A pub 9 body=1\noops x\n")],
     );
     assert_eq!(lines(&d), ["not_comparable t:A#m a.toy => (flagged)"]);
-    let unknown = Some(("+0 ~0 -0 >0 ?1".to_owned(), false));
-    assert_eq!(mark(&d, &ParentRef::System), unknown);
-    assert_eq!(mark(&d, &node("t:A", NodeKind::Type, "a.toy")), unknown);
+    let unknown = "+0 ~0 -0 >0 ?1".to_owned();
+    let a = node("t:A", NodeKind::Type, "a.toy");
+    assert_eq!(mark(&d, &a), Some((unknown.clone(), false)));
+    assert_eq!(mark(&d, &ParentRef::System), Some((unknown, true)));
+    for at in [a, ParentRef::System] {
+        assert_eq!(file_mark(&d, &at).unwrap().0, "+0 ~1 -0 ?1", "{at:?}");
+    }
+}
+
+/// A changed file marks what holds it when no definition says so: a changed import, a file too
+/// large to index, and one no container claims. A README marks nothing.
+#[test]
+fn parents_count_changed_files() {
+    let system = (".arch/system.json", SYSTEM);
+    let a = "type t:A A pub 1\n";
+    let big = huge("type t:Big Big pub 1\n");
+    let d = diff_branches(
+        "diff-parents-files",
+        &[
+            system,
+            ("one/x/a.toy", &format!("import p.One\n{a}")),
+            ("one/x/gone.toy", "import p.One\n"),
+            ("two/README.md", "one\n"),
+            ("lib/same.toy", a),
+        ],
+        &[
+            system,
+            ("one/x/a.toy", &format!("import p.Two\n{a}")),
+            ("one/y/big.toy", &big),
+            ("two/README.md", "two\n"),
+            ("lib/same.toy", a),
+            ("lib/half.toy", "oops x\n"),
+        ],
+    );
+    assert!(d.nodes.is_empty(), "{:?}", lines(&d));
+    let container = |id: &str| ParentRef::Container { id: id.to_owned() };
+    for (at, want) in [
+        (ParentRef::System, "+2 ~1 -1 ?2"),
+        (container("sys:one"), "+1 ~1 -1 ?1"),
+        (container("unassigned"), "+1 ~0 -0 ?1"),
+        (group("sys:one", ""), "+1 ~1 -1 ?1"),
+        (group("sys:one", "one"), "+1 ~1 -1 ?1"),
+        (group("sys:one", "one/x"), "+0 ~1 -1 ?0"),
+        (group("sys:one", "one/y"), "+1 ~0 -0 ?1"),
+        (group("unassigned", "lib"), "+1 ~0 -0 ?1"),
+        (group("unassigned", ""), "+1 ~0 -0 ?1"),
+    ] {
+        assert_eq!(file_mark(&d, &at), marked(want), "{at:?}");
+        assert_eq!(mark(&d, &at), marked("+0 ~0 -0 >0 ?0"), "{at:?}");
+    }
+    assert_eq!(d.parents.len(), 9);
+    assert_eq!(file_counts(&d.summary.files), "+2 ~1 -1 ?2");
 }
 
 // ---------------------------------------------------------------------- the answer
@@ -1326,12 +2118,17 @@ fn diff_json_shape_is_pinned() {
     let counts = serde_json::json!({
         "added": 0, "modified": 1, "removed": 0, "renamed": 0, "notComparable": 0
     });
-    let parent = |at: serde_json::Value| serde_json::json!({ "at": at, "counts": counts, "containsChanges": true });
+    let files = serde_json::json!({ "added": 0, "modified": 1, "removed": 0, "notComparable": 1 });
+    let parent = |at: serde_json::Value| {
+        serde_json::json!({
+            "at": at, "counts": counts, "files": files, "containsChanges": true
+        })
+    };
     let want = serde_json::json!({
         "snapshots": null,
         "summary": {
             "nodes": counts,
-            "files": { "added": 0, "modified": 1, "removed": 0, "notComparable": 1 }
+            "files": files
         },
         "files": [{
             "path": "a.toy", "change": "modified", "base": null,
@@ -1342,7 +2139,7 @@ fn diff_json_shape_is_pinned() {
         }],
         "nodes": [{
             "change": "modified", "base": side, "compare": side, "fields": ["body"],
-            "reason": null, "stillHeld": false
+            "linkedBy": null, "reason": null, "stillHeld": false
         }],
         "parents": [
             parent(serde_json::json!({ "parent": "system" })),
@@ -1406,7 +2203,8 @@ fn parents_agree_with_counting_each_change_by_itself() {
     let n = &d.summary.nodes;
     assert!(n.removed > 0 && n.modified > 0 && n.renamed > 0, "{n:?}");
 
-    let mut want: std::collections::BTreeMap<String, [u64; 4]> = Default::default();
+    // Four counts of definitions, then three of files.
+    let mut want: std::collections::BTreeMap<String, [u64; 7]> = Default::default();
     for change in &d.nodes {
         let mut held: std::collections::BTreeSet<String> = Default::default();
         for side in [&change.base, &change.compare].into_iter().flatten() {
@@ -1436,7 +2234,32 @@ fn parents_agree_with_counting_each_change_by_itself() {
             want.entry(parent).or_default()[slot] += 1;
         }
     }
-    let got: std::collections::BTreeMap<String, [u64; 4]> = d
+    for file in &d.files {
+        let slot = match word(file.change).as_str() {
+            "added" => 4,
+            "modified" => 5,
+            "removed" => 6,
+            other => panic!("{other}"),
+        };
+        let container = match file.path.split_once('/') {
+            Some(("one", _)) => "sys:one",
+            Some(("two", _)) => "sys:two",
+            _ => "unassigned",
+        };
+        let mut held = vec!["system".to_owned(), format!("container {container}")];
+        let mut dir = file.path.as_str();
+        while let Some(i) = dir.rfind('/') {
+            dir = &dir[..i];
+            held.push(format!("group {container} {dir}"));
+        }
+        held.push(format!("group {container} "));
+        for (parent, counts) in &mut want {
+            if held.contains(parent) || parent.ends_with(&format!(" {}", file.path)) {
+                counts[slot] += 1;
+            }
+        }
+    }
+    let got: std::collections::BTreeMap<String, [u64; 7]> = d
         .parents
         .iter()
         .map(|p| {
@@ -1447,8 +2270,13 @@ fn parents_agree_with_counting_each_change_by_itself() {
                 ParentRef::Node { id, path, .. } => format!("node {id} {path}"),
                 other => panic!("{other:?}"),
             };
-            let c = &p.counts;
-            (at, [c.added, c.modified, c.removed, c.renamed])
+            let (c, f) = (&p.counts, &p.files);
+            (
+                at,
+                [
+                    c.added, c.modified, c.removed, c.renamed, f.added, f.modified, f.removed,
+                ],
+            )
         })
         .collect();
     assert_eq!(got.len(), d.parents.len(), "each parent once");
@@ -1505,6 +2333,28 @@ fn changed_links_are_counted() {
     let d = diff_of(&dir, &mut idx, &branch("main"), &branch("base"));
     assert_eq!(files(&d), ["removed file.toy"]);
     assert_eq!(d.changed_links, Some(3));
+}
+
+/// With the working tree, the two stored lists are all there is to go by: a new file too large to
+/// index is in neither, so it is not seen and marks nothing. Between two commits it is.
+#[test]
+fn a_new_file_too_large_is_not_seen_in_the_working_tree() {
+    let name = "diff-worktree-big";
+    let a = ("a.toy", "type t:A A pub 1\n");
+    let big = huge("");
+    let dir = repo(name, &[a], &[a, ("q/big.toy", &big)]);
+    let handle = open(&dir);
+    let mut idx = Index::open(folder(name)).unwrap();
+    for source in [&branch("base"), &branch("main"), &Source::Worktree] {
+        index_with(&mut idx, &handle, source, &registry());
+    }
+    let d = diff_of(&dir, &mut idx, &branch("main"), &branch("base"));
+    assert_eq!(
+        file_mark(&d, &group("unassigned", "q")),
+        marked("+1 ~0 -0 ?1")
+    );
+    let d = diff_of(&dir, &mut idx, &Source::Worktree, &branch("base"));
+    assert!(d.files.is_empty() && d.parents.is_empty(), "{:?}", d.files);
 }
 
 /// A list that was never indexed is named.
