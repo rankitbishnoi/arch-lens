@@ -25,7 +25,7 @@ use crate::index::IndexError;
 use crate::index::changes::{changed_paths, held_extensions};
 
 use super::meaning::Meaning;
-use super::views::{problems, unchanged};
+use super::views::{held_in, problems, unchanged};
 use super::{
     Capped, MAX_PROBLEMS, NodeKind, Pair, Prepared, Problem, Query, QueryError, Snapshots,
     UNASSIGNED,
@@ -52,9 +52,6 @@ pub const MAX_DIFF_READ_BYTES: usize = 2 << 30;
 
 /// The files compared in one read transaction.
 const BATCH_FILES: usize = 64;
-
-/// The ids looked up in one read transaction.
-const BATCH_IDS: usize = 1024;
 
 /// The most files that are on disk but not in the working tree's list to look up in one walk. Past
 /// it the working tree has moved on since it was indexed, and the rest count as not indexed.
@@ -562,18 +559,10 @@ impl<'p> Sides<'p> {
 
     /// The commit side `side`'s list was indexed from; `None` for the working tree.
     fn commit(&self, side: usize) -> Result<Option<Source>, QueryError> {
-        match &self.0[side].state.commit {
-            None => Ok(None),
-            Some(hex) => match hex.parse() {
-                Ok(commit) => Ok(Some(Source::Commit(commit))),
-                Err(_) => Err(QueryError::Index(IndexError::Damaged {
-                    message: format!(
-                        "list {:?} names a commit that is not one: {hex:?}",
-                        self.list(side)
-                    ),
-                })),
-            },
-        }
+        Ok(match self.0[side].source()? {
+            Source::Worktree => None,
+            commit => Some(commit),
+        })
     }
 }
 
@@ -839,7 +828,7 @@ fn look_up_held(
     let mut ids: Vec<&str> = lookups.iter().map(|l| l.id(files, from)).collect();
     ids.sort_unstable();
     ids.dedup();
-    let Some(held_there) = meaning::held_in(q, sides, side, &ids)? else {
+    let Some(held_there) = held_in(q, sides.0[side], &ids)? else {
         return Ok(false);
     };
     for lookup in lookups {

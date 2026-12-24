@@ -24,6 +24,8 @@
 //!   container; the hits' annotations come once, by node id, in [`SearchResults::annotations`].
 //! - [`Query::diff`]: what differs between two lists: files, definitions, annotations, flows and
 //!   `system.json`, and every parent that holds a change (see Diffs).
+//! - [`Query::validate`]: what in the `.arch` files does not hold: files that cannot be used, flow
+//!   steps and annotations whose node is not there (see Validation).
 //!
 //! Not here yet: lines between boxes, change counts below Level 1 and on pages, planned nodes on
 //! these screens, and groups under inferred build units. A diff does not cover calls yet.
@@ -243,6 +245,60 @@
 //!   so the later ones show as modified.
 //! - Two bodies with the same 64-bit hash.
 //!
+//! # Validation
+//!
+//! [`Query::validate`] checks one list and the `.arch` files that go with it.
+//!
+//! - *Files.* Every file of the six kinds that cannot be read or does not match its schema is in
+//!   [`Validation::files`], with where and what the error is. A file gives its first error only.
+//! - *Steps and annotations.* An id is there when the list holds a definition with it or
+//!   `system.json` declares it. One a ticket plans to add is still missing, and names the ticket.
+//! - *New ids.* With a base list, and only when something is missing, the two lists are compared, and
+//!   a missing id that was renamed since names what it became ([`MissingNode::renamed_to`]). For a
+//!   check of a branch the base is its merge-base with the default branch. An id that the base does
+//!   not hold either gets none. A diff that is refused leaves the rest of the report as it is, and
+//!   [`Renames::NotCompared`] says why.
+//!
+//! **In doubt.** A missing id is not said to be gone when something that could not be read may have
+//! it ([`MissingNode::doubt`]): `system.json` when that cannot be used; what a diff with the base
+//! calls not comparable; and a source file that was not fully read (it has a problem, its pack
+//! failed, or it is not in the list) when that file declares the id's namespace or its name is a
+//! word of the id. An id's namespace is the longest one any file of the list declares that the id
+//! starts with. The finding stays in the report. A name in doubt can have a new id too.
+//!
+//! What this cannot reach is a definition in such a file under another name than its own, when the
+//! file's namespace is not known either, or was read wrong because of the problem. No doubt is marked
+//! then, but every file that was not fully read is in [`Validation::unread_sources`]. So an id without
+//! a doubt is known to be gone only when the total there, `unchecked_sources` and `skipped_paths` are
+//! all 0.
+//!
+//! **Bounds.** Each list of findings stops at [`MAX_FINDINGS`], and all lists together at
+//! [`MAX_VALIDATION_BYTES`]: files first, in at most half of it, then steps, then annotations, each
+//! finding with its entry in [`Validation::missing`] or not at all, then the unread sources and the
+//! problems. [`Validation::summary`] counts all findings, listed or not. Looking for doubts reads at most [`MAX_VALIDATION_READ_BYTES`] of stored files, those that
+//! match an id first; an id that a file past it may hold is in doubt. The diff has its own limits.
+//!
+//! What it cannot tell:
+//!
+//! - Code in a language no pack reads: ids for it are reported as missing. So is code in a language
+//!   of which neither list holds a single file, though its files may only be too large.
+//! - Definitions behind a symbolic link or in a submodule, and those in a working-tree folder that
+//!   cannot be read, are reported as missing. So are those a sparse checkout leaves out, but then
+//!   [`Problem::WorktreeNotAsCommitted`] says so.
+//! - Members that only the compiler or a tool writes, such as a record's accessors or Lombok's
+//!   getters: they are in no list, so ids for them are reported as missing.
+//! - Files left out of indexing on purpose count as not indexed.
+//! - A pack whose ids do not start with the namespace of their file: only the file's name can then put
+//!   an id in doubt.
+//! - Renames the diff does not pair (see Diffs, Renames) give no new id.
+//! - The steps of a flow, and an annotation, that another file declared first.
+//! - What an `.arch` file declares that is a symbolic link, in a linked folder or in a submodule: it
+//!   is never read, and not counted.
+//! - Whether a relation in `system.json` names entries that exist, and files under `.arch/` whose
+//!   name is of none of the six kinds.
+//! - With the working tree, the list is as it was last indexed and the `.arch` files as the first call
+//!   after that read them: index it again before validating.
+//!
 //! # One snapshot per call
 //!
 //! Each call answers from one read transaction on its list (a diff from several, each checking
@@ -296,6 +352,7 @@ mod diff;
 mod meaning;
 mod screens;
 mod tree;
+mod validate;
 mod views;
 
 use std::collections::{BTreeMap, HashSet};
@@ -320,6 +377,11 @@ pub use diff::{
 use meaning::Meaning;
 pub use tree::MAX_TREE_BYTES;
 use tree::Tree;
+pub use validate::{
+    BrokenStep, Doubt, DoubtReason, FileError, MAX_FINDINGS, MAX_UNREAD_SOURCES,
+    MAX_VALIDATION_BYTES, MAX_VALIDATION_READ_BYTES, MissingNode, OrphanedAnnotation, RenamedTo,
+    Renames, UnreadSource, Validation, ValidationSummary,
+};
 
 /// The id of the box for code no container claims.
 pub const UNASSIGNED: &str = "unassigned";
@@ -338,6 +400,10 @@ pub const MAX_SCREEN_BYTES: usize = 64 << 20;
 
 /// The most problems returned.
 pub const MAX_PROBLEMS: usize = 100;
+
+/// The longest JSON Pointer, field or message in a [`FileError`], in bytes; past it the text is cut
+/// and ends in an ellipsis.
+pub const MAX_ERROR_TEXT: usize = 4 << 10;
 
 /// The most tickets named on one flow step end.
 pub const MAX_PLANNED_BY: usize = 16;
@@ -438,6 +504,13 @@ impl<T> Capped<T> {
             out.push(item, bound);
         }
         out
+    }
+
+    /// Counts one more item and puts it first, so the bound never hides it.
+    fn push_first(&mut self, item: T, bound: usize) {
+        self.total += 1;
+        self.items.insert(0, item);
+        self.items.truncate(bound);
     }
 
     fn push(&mut self, item: T, bound: usize) {
@@ -547,8 +620,9 @@ pub enum Problem {
         ignored: String,
     },
     /// The working tree's files may differ from a commit's with nobody having edited them, so a
-    /// diff with it can call unchanged files modified or removed. On a [`Diff`], and on the
-    /// answer of [`Query::level1_with_changes`].
+    /// diff with it can call unchanged files modified or removed. On a [`Diff`], on the answer of
+    /// [`Query::level1_with_changes`], and, for a sparse checkout in which something is missing, on
+    /// a [`Validation`].
     WorktreeNotAsCommitted {
         /// Git changes file content on checkout (line endings, LFS and the like), so files can
         /// read as modified.
@@ -563,6 +637,35 @@ pub enum Problem {
         /// Why, as [`Query::diff`] would say it.
         message: String,
     },
+}
+
+impl Problem {
+    /// The text it holds, in bytes.
+    fn bytes(&self) -> usize {
+        let text: &[&String] = match self {
+            Problem::File { path, message } => &[path, message],
+            Problem::Glob {
+                container,
+                pattern,
+                message,
+            } => &[container, pattern, message],
+            Problem::LongContainerId { container, .. }
+            | Problem::ReservedContainerId { container }
+            | Problem::DuplicateContainer { container } => &[container],
+            Problem::ClaimedTwice {
+                path,
+                container,
+                also,
+            } => &[path, container, also],
+            Problem::DuplicateAnnotation { id, kept, ignored }
+            | Problem::DuplicateFlow { id, kept, ignored } => &[id, kept, ignored],
+            Problem::ChangesNotCounted { message } => &[message],
+            Problem::TooManyPatterns { .. }
+            | Problem::TooManyFiles { .. }
+            | Problem::WorktreeNotAsCommitted { .. } => &[],
+        };
+        text.iter().map(|t| t.len()).sum()
+    }
 }
 
 /// One container on Level 1, or the Unassigned box.
@@ -1411,7 +1514,24 @@ struct Prepared {
     meaning: Arc<Meaning>,
 }
 
+/// What list `list` was indexed from: the commit `commit`, or the working tree.
+fn source_of(list: &str, commit: Option<&str>) -> Result<Source, QueryError> {
+    let Some(hex) = commit else {
+        return Ok(Source::Worktree);
+    };
+    hex.parse().map(Source::Commit).map_err(|_| {
+        QueryError::Index(IndexError::Damaged {
+            message: format!("list {list:?} names a commit that is not one: {hex:?}"),
+        })
+    })
+}
+
 impl Prepared {
+    /// What the list was indexed from: that commit, not what its ref leads to by now.
+    fn source(&self) -> Result<Source, QueryError> {
+        source_of(&self.list, self.state.commit.as_deref())
+    }
+
     fn snapshot(&self) -> Snapshot {
         self.snapshot_with(&self.meaning)
     }
@@ -1525,6 +1645,17 @@ impl<'a> Query<'a> {
         self.answer_pair(source, Some(base), diff::diff)
     }
 
+    /// What in the `.arch` files at `source` does not hold: files that cannot be used, flow steps
+    /// and annotations whose node is not there. With a `base` list, the new ids of definitions
+    /// renamed since; it costs a diff when anything is missing. See the module docs, Validation.
+    pub fn validate(
+        &mut self,
+        source: &Source,
+        base: Option<&Source>,
+    ) -> Result<Validation, QueryError> {
+        self.answer_pair(source, base, validate::validate)
+    }
+
     /// The flow with id `id` at `source`.
     pub fn flow(&mut self, source: &Source, id: &str) -> Result<FlowSlice, QueryError> {
         self.answer(source, |q, p| views::flow(q, p, id))
@@ -1627,23 +1758,14 @@ impl<'a> Query<'a> {
                 list: list.to_owned(),
             })?;
         let generation = self.index.generation();
-        let (meaning_key, source) = match &state.commit {
-            Some(hex) => {
-                let commit = hex.parse().map_err(|_| {
-                    QueryError::Index(IndexError::Damaged {
-                        message: format!("list {list:?} names a commit that is not one: {hex:?}"),
-                    })
-                })?;
-                (MeaningKey::Commit(hex.clone()), Source::Commit(commit))
-            }
-            None => (
-                MeaningKey::Worktree {
-                    list: list.to_owned(),
-                    generation,
-                    version: state.version,
-                },
-                Source::Worktree,
-            ),
+        let source = source_of(list, state.commit.as_deref())?;
+        let meaning_key = match &state.commit {
+            Some(hex) => MeaningKey::Commit(hex.clone()),
+            None => MeaningKey::Worktree {
+                list: list.to_owned(),
+                generation,
+                version: state.version,
+            },
         };
         let meaning = match self.cache.meaning(&meaning_key) {
             Some(m) => m,

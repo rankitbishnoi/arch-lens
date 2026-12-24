@@ -1,13 +1,14 @@
 //! The answers: each reads the list in one transaction, checks that the list is still the one
 //! its meaning was read for, and returns `None` to start again when it is not.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use rusqlite::Connection;
 
 use crate::extract::DefinitionKind;
 use crate::index::IndexError;
+use crate::index::changes::held_ids;
 use crate::index::lists;
 use crate::schema::Annotation;
 
@@ -35,7 +36,11 @@ fn same_state(conn: &Connection, list: &str, state: &lists::ListState) -> Result
 
 /// The meaning's problems, capped, followed by `more`.
 pub(super) fn problems(meaning: &Meaning, more: Option<&Capped<Problem>>) -> Capped<Problem> {
-    let mut out = meaning.problems.clone();
+    let kept = &meaning.problems;
+    let mut out = Capped {
+        items: kept.items.iter().map(|p| (**p).clone()).collect(),
+        total: kept.total,
+    };
     if let Some(more) = more {
         for p in &more.items {
             out.push(p.clone(), MAX_PROBLEMS);
@@ -62,19 +67,55 @@ fn paths_of(
     })?)
 }
 
+/// The ids looked up in one read transaction.
+pub(super) const BATCH_IDS: usize = 1024;
+
+/// Which of `ids` `p`'s list holds. `None` when the list has moved.
+pub(super) fn held_in<'i>(
+    q: &mut Query<'_>,
+    p: &Prepared,
+    ids: &[&'i str],
+) -> Result<Option<HashSet<&'i str>>, QueryError> {
+    let mut out = HashSet::new();
+    for batch in ids.chunks(BATCH_IDS) {
+        let held = q.index.read(|conn, _| {
+            if !unchanged(conn, p)? {
+                return Ok(None);
+            }
+            held_ids(conn, &p.list, batch).map(Some)
+        })?;
+        let Some(held) = held else {
+            return Ok(None);
+        };
+        out.extend(
+            batch
+                .iter()
+                .zip(held)
+                .filter_map(|(&id, h)| h.then_some(id)),
+        );
+    }
+    Ok(Some(out))
+}
+
+/// What `id` is as a step's end, or as the subject of an annotation, given whether the list
+/// holds a definition with it.
+pub(super) fn end_status(meaning: &Meaning, id: &str, held: bool) -> EndStatus {
+    if held {
+        EndStatus::Exists
+    } else if meaning.system_ids.contains(id) {
+        EndStatus::System
+    } else {
+        EndStatus::Missing
+    }
+}
+
 /// The paths found for `id`; none when the lookup left it out.
 fn held<'p>(paths: &'p HashMap<String, Vec<String>>, id: &str) -> &'p [String] {
     paths.get(id).map_or(&[], Vec::as_slice)
 }
 
 fn end(meaning: &Meaning, id: &str, paths: &[String]) -> StepEnd {
-    let status = if !paths.is_empty() {
-        EndStatus::Exists
-    } else if meaning.system_ids.contains(id) {
-        EndStatus::System
-    } else {
-        EndStatus::Missing
-    };
+    let status = end_status(meaning, id, !paths.is_empty());
     let path = paths.first().cloned();
     StepEnd {
         id: id.to_owned(),

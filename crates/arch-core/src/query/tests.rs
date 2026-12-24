@@ -278,7 +278,8 @@ fn meaning_holds_each_path_and_ticket_id_once() {
     assert_eq!(m.tickets["T-2"].title, "t");
 }
 
-/// A pack for `.mini` files: each line is `type <id> [<parent>]` or `fn <id> [<parent>]`.
+/// A pack for `.mini` files: each line is `type <id> [<parent>]` or `fn <id> [<parent>]`, `ns <name>`
+/// or `oops`, a problem.
 struct Mini;
 
 impl crate::extract::LanguagePack for Mini {
@@ -302,6 +303,11 @@ impl crate::extract::LanguagePack for Mini {
         let mut out = FileExtraction::new();
         for line in String::from_utf8_lossy(bytes).lines() {
             let words: Vec<&str> = line.split_whitespace().collect();
+            match words[..] {
+                ["ns", name] => out.namespace = Some(name.to_owned()),
+                ["oops"] => out.problems.push(crate::extract::Problem::new("oops")),
+                _ => {}
+            }
             let kind = match words.first() {
                 Some(&"type") => DefinitionKind::Type,
                 Some(&"fn") => DefinitionKind::Callable,
@@ -2464,4 +2470,445 @@ fn more_annotated_definitions_than_one_batch_are_all_marked() {
         .collect();
     marked.sort_unstable();
     assert_eq!(marked, names);
+}
+
+thread_local! {
+    /// Fewer findings listed, fewer bytes of them, and less read for doubts, for this thread's
+    /// tests.
+    pub(super) static FINDINGS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    pub(super) static VALIDATION_BYTES: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    pub(super) static VALIDATION_READ: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` with `limit` set to `to`.
+fn limited<T>(
+    limit: &'static std::thread::LocalKey<std::cell::Cell<Option<usize>>>,
+    to: usize,
+    f: impl FnOnce() -> T,
+) -> T {
+    limit.with(|l| l.set(Some(to)));
+    let out = f();
+    limit.with(|l| l.set(None));
+    out
+}
+
+/// A repository of `files`, indexed, with a call that validates `main`.
+fn validating(name: &str, files: &[(String, String)]) -> impl FnMut() -> Validation + use<> {
+    let (dir, at) = mini_repo(name, files, "{}");
+    let handle = GitReader::open_isolated(&dir).unwrap().handle();
+    let mut index = Index::open(&at).unwrap();
+    index_mini(&mut index, &handle, &main_branch());
+    let mut cache = QueryCache::new();
+    move || {
+        Query::new(&mut index, &handle, &mut cache)
+            .validate(&main_branch(), None)
+            .unwrap()
+    }
+}
+
+/// Ten of each kind of finding: broken files, broken steps, and orphaned annotations, all on ids of
+/// their own; and a source file whose name is in every id but the annotations'.
+fn ten_of_each() -> Vec<(String, String)> {
+    let steps: Vec<String> = (0..10)
+        .map(|i| format!(r#"{{ "from": "t:Lost.s{i}", "to": "t:Lost.s{i}" }}"#))
+        .collect();
+    let flow = format!(
+        r#"{{ "flows": [{{ "id": "f", "type": "api", "steps": [{}] }}] }}"#,
+        steps.join(", ")
+    );
+    let ids: Vec<String> = (0..10).map(|i| format!("t:Lost.a{i}")).collect();
+    let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+    let mut files: Vec<(String, String)> = (0..10)
+        .map(|i| (format!(".arch/flows/bad{i}.arch.json"), "{".to_owned()))
+        .collect();
+    files.push((".arch/flows/f.arch.json".to_owned(), flow));
+    files.push(described(&ids, "d"));
+    files.push(("x/a.mini".to_owned(), "type t:A\n".to_owned()));
+    // Too large to read, so it is not in the list.
+    files.push(("x/Lost.mini".to_owned(), "#".repeat(5 << 20)));
+    files
+}
+
+fn lengths(v: &Validation) -> [usize; 4] {
+    [
+        v.files.len(),
+        v.steps.len(),
+        v.annotations.len(),
+        v.missing.len(),
+    ]
+}
+
+#[test]
+fn validate_lists_stop_with_exact_totals() {
+    let mut run = validating("validate-cut", &ten_of_each());
+    let whole = run();
+    assert_eq!(lengths(&whole), [10, 10, 10, 20]);
+    assert!(whole.complete);
+    let cut = limited(&FINDINGS, 4, &mut run);
+    assert_eq!(lengths(&cut), [4, 4, 4, 8]);
+    assert_eq!(cut.summary, whole.summary);
+    assert_eq!((cut.summary.files, cut.summary.steps), (10, 10));
+    assert_eq!(
+        (cut.summary.annotations, cut.summary.steps_in_doubt),
+        (10, 10)
+    );
+    assert!(!cut.complete);
+    // A list that is exactly full is not cut.
+    assert!(limited(&FINDINGS, 10, &mut run).complete);
+    // What is listed is the start of the whole list.
+    assert_eq!(cut.steps[..], whole.steps[..4]);
+    assert_eq!(cut.annotations[..], whole.annotations[..4]);
+}
+
+/// What `v` holds by its own strings, as the bound counts them.
+fn listed_bytes(v: &Validation) -> usize {
+    use std::mem::size_of;
+    let string = size_of::<String>();
+    let text = |t: &Option<String>| t.as_ref().map_or(0, String::len);
+    let files = v.files.iter().map(|e| size_of::<FileError>() + e.bytes());
+    let steps = v.steps.iter().map(|s| {
+        size_of::<BrokenStep>() + s.file.len() + s.flow.len() + text(&s.from) + text(&s.to)
+    });
+    let annotations = v
+        .annotations
+        .iter()
+        .map(|a| size_of::<OrphanedAnnotation>() + a.file.len() + a.id.len());
+    let missing = v.missing.iter().map(|(id, n)| {
+        let renamed = n.renamed_to.items.iter();
+        let planned = n.planned_by.items.iter();
+        string
+            + id.len()
+            + size_of::<MissingNode>()
+            + n.doubt.as_ref().map_or(0, |d| d.path.len())
+            + renamed
+                .map(|r| size_of::<RenamedTo>() + r.id.len() + r.path.len())
+                .sum::<usize>()
+            + planned.map(|t| string + t.len()).sum::<usize>()
+    });
+    let unread = v.unread_sources.items.iter();
+    files
+        .chain(steps)
+        .chain(annotations)
+        .chain(missing)
+        .sum::<usize>()
+        + unread
+            .map(|s| size_of::<UnreadSource>() + s.path.len())
+            .sum::<usize>()
+}
+
+/// The bound counts every string of the report: with exactly what the report holds, all of it is
+/// listed, and with one byte less, the last of it is not.
+#[test]
+fn validate_counts_every_string() {
+    let mut files = ten_of_each();
+    let plan = r#"{ "id": "T-1", "kind": "ticket", "title": "t", "plan": { "nodes": { "add": ["t:Lost.a3"] } }, "result": null }"#;
+    files.push((".arch/tickets/T-1.json".to_owned(), plan.to_owned()));
+    let mut run = validating("validate-bytes", &files);
+    let whole = run();
+    let holds = listed_bytes(&whole);
+    assert_eq!(whole.unread_sources.items.len(), 1);
+    assert_eq!(limited(&VALIDATION_BYTES, holds, &mut run), whole);
+    // The one that is left out is the last, a source file.
+    let less = limited(&VALIDATION_BYTES, holds - 1, &mut run);
+    assert_eq!(lengths(&less), lengths(&whole));
+    let unread = &less.unread_sources;
+    assert_eq!((unread.items.len(), unread.total), (0, 1));
+}
+
+/// Wherever the bytes run out, a finding is listed with what is known of its ids, or not at all.
+#[test]
+fn validate_a_cut_keeps_each_findings_doubt() {
+    let mut run = validating("validate-cut-doubt", &ten_of_each());
+    let whole = run();
+    let holds = listed_bytes(&whole);
+    let (mut before, mut most) = (0, 0);
+    for bytes in (0..holds).step_by(97) {
+        let v = limited(&VALIDATION_BYTES, bytes, &mut run);
+        assert!(listed_bytes(&v) <= bytes);
+        assert_eq!(v.summary, whole.summary);
+        let ids = v.steps.iter().flat_map(|s| [&s.from, &s.to]).flatten();
+        let ids: Vec<&String> = ids.chain(v.annotations.iter().map(|a| &a.id)).collect();
+        for id in &ids {
+            assert_eq!(v.missing[*id], whole.missing[*id]);
+            assert!(v.missing[*id].doubt.is_some());
+        }
+        assert_eq!(v.missing.len(), v.steps.len() + v.annotations.len());
+        let listed = v.files.len() + ids.len();
+        assert!(v.files.len() >= before);
+        let sources = v.unread_sources.items.len() as u64 == v.unread_sources.total;
+        assert_eq!(v.complete, sources && lengths(&v) == lengths(&whole));
+        before = v.files.len();
+        most = most.max(listed);
+    }
+    assert!(most > whole.files.len());
+}
+
+/// Broken files take at most half of the room, so that they never hide every step.
+#[test]
+fn validate_broken_files_leave_room_for_the_rest() {
+    let mut files = ten_of_each();
+    let bad = (0..300).map(|i| (format!(".arch/flows/more{i:03}.arch.json"), "{".to_owned()));
+    files.extend(bad);
+    let mut run = validating("validate-half", &files);
+    let v = limited(&VALIDATION_BYTES, 40_000, &mut run);
+    let held: usize = v
+        .files
+        .iter()
+        .map(|e| std::mem::size_of::<FileError>() + e.bytes())
+        .sum();
+    assert!(v.files.len() > 50 && held <= 20_000, "{held}");
+    assert_eq!(
+        (v.summary.files, v.steps.len(), v.annotations.len()),
+        (310, 10, 10)
+    );
+}
+
+#[test]
+fn validate_says_when_files_were_left_out() {
+    let flow = |id: &str| format!(r#"{{ "flows": [{{ "id": "{id}", "type": "api" }}] }}"#);
+    let files = [
+        (".arch/flows/a.arch.json".to_owned(), flow("a")),
+        (".arch/flows/b.arch.json".to_owned(), flow("b")),
+        described(&["t:gone"], "d"),
+        (".arch/config.json".to_owned(), "{".to_owned()),
+    ];
+    let mut run = validating("validate-left-out", &files);
+    assert_eq!(run().left_out, 0);
+    let mut run = validating("validate-left-out", &files);
+    let v = limited(&MEANING_FILES, 2, &mut run);
+    assert_eq!((v.left_out, v.complete), (2, false));
+    assert!(v.annotations.is_empty());
+    // `config.json` is outside that budget.
+    assert_eq!(v.summary.files, 1);
+    assert!(matches!(
+        v.problems.items[0],
+        Problem::TooManyFiles { ignored: 2, .. }
+    ));
+}
+
+/// Past the reading limit, an id that a file not looked at may hold is in doubt, and those files are
+/// counted; the ones that match an id are looked at first.
+#[test]
+fn validate_past_the_reading_budget_is_not_checked() {
+    let mut files = one_type_each("same", 200);
+    files.push(("z/Lost.mini".to_owned(), "type t:Kept\n".to_owned()));
+    files.push(described(&["t:Lost", "t:Gone"], "d"));
+    let mut run = validating("validate-reading", &files);
+    let doubt = |v: &Validation, id: &str| v.missing[id].doubt.as_ref().map(|d| d.reason);
+    let v = run();
+    assert_eq!((v.unchecked_sources, v.complete), (0, true));
+    assert_eq!((doubt(&v, "t:Lost"), doubt(&v, "t:Gone")), (None, None));
+    // One file is enough to pass one byte: the one whose name is in an id.
+    let v = limited(&VALIDATION_READ, 1, &mut run);
+    assert_eq!((v.unchecked_sources, v.complete), (200, false));
+    assert_eq!((doubt(&v, "t:Lost"), doubt(&v, "t:Gone")), (None, None));
+    let v = limited(&VALIDATION_READ, 0, &mut run);
+    assert_eq!(v.unchecked_sources, 201);
+    assert_eq!(doubt(&v, "t:Lost"), Some(DoubtReason::NotChecked));
+    assert_eq!(doubt(&v, "t:Gone"), None);
+    assert_eq!(v.summary.annotations_in_doubt, 1);
+}
+
+/// The same for a file that shares the id's namespace. One that was looked at says more than one that
+/// was not, whichever of the two links it is by.
+#[test]
+fn validate_past_the_reading_budget_doubts_the_namespace() {
+    let files = [
+        ("x/a.mini".to_owned(), "ns acme\ntype t:acme.A\n".to_owned()),
+        described(&["t:acme.Gone"], "d"),
+    ];
+    let mut run = validating("validate-reading-space", &files);
+    let doubt = |v: &Validation| {
+        v.missing["t:acme.Gone"]
+            .doubt
+            .clone()
+            .map(|d| (d.reason, d.path))
+    };
+    assert_eq!(doubt(&run()), None);
+    let v = limited(&VALIDATION_READ, 0, &mut run);
+    let not_checked = Some((DoubtReason::NotChecked, "x/a.mini".to_owned()));
+    assert_eq!(doubt(&v), not_checked);
+    let files = [
+        ("x/a.mini".to_owned(), "ns acme\noops\n".to_owned()),
+        ("y/Gone.mini".to_owned(), "type t:B\n".to_owned()),
+        described(&["t:acme.Gone"], "d"),
+    ];
+    let mut run = validating("validate-reading-both", &files);
+    let v = limited(&VALIDATION_READ, 1, &mut run);
+    assert_eq!(v.unchecked_sources, 1);
+    assert_eq!(
+        doubt(&v),
+        Some((DoubtReason::Flagged, "x/a.mini".to_owned()))
+    );
+    // Of those that match nothing, one with no namespace is looked at first.
+    let files = [
+        ("x/a.mini".to_owned(), "ns other\noops\n".to_owned()),
+        ("y/b.mini".to_owned(), "oops\n".to_owned()),
+        described(&["t:acme.Gone"], "d"),
+    ];
+    let mut run = validating("validate-reading-order", &files);
+    let v = limited(&VALIDATION_READ, 1, &mut run);
+    let unread: Vec<&str> = v.unread_sources.items.iter().map(|f| &*f.path).collect();
+    assert_eq!((unread, v.unchecked_sources), (vec!["y/b.mini"], 1));
+}
+
+/// A diff that is refused leaves the report without new ids, and it says why.
+#[test]
+fn renamed_not_compared_when_the_diff_is_refused() {
+    let class = |id: &str| format!("type {id} label=T body=c\nfn {id}#m {id} label=m body=m\n");
+    let files = [
+        ("x/a.mini".to_owned(), class("t:Old")),
+        described(&["t:Old"], "d"),
+    ];
+    let new = [("x/a.mini".to_owned(), class("t:New"))];
+    let (_dir, _at, mut index, handle) = two_branches("validate-refused", &files, &new);
+    let base = Source::Ref("base".to_owned());
+    let mut cache = QueryCache::new();
+    let mut q = Query::new(&mut index, &handle, &mut cache);
+    let whole = q.validate(&main_branch(), Some(&base)).unwrap();
+    assert_eq!(whole.renames, Renames::Compared);
+    assert_eq!(whole.missing["t:Old"].renamed_to.items[0].id, "t:New");
+    let v = with_diff_budget(Some(10), || q.validate(&main_branch(), Some(&base))).unwrap();
+    let Renames::NotCompared { message } = &v.renames else {
+        panic!("{:?}", v.renames);
+    };
+    assert!(message.contains("10 bytes"), "{message}");
+    assert_eq!(v.summary, whole.summary);
+    assert_eq!(v.missing["t:Old"].renamed_to.total, 0);
+}
+
+/// Each part of a validation notices a list replaced since the call was prepared.
+#[test]
+fn a_validation_over_a_replaced_list_starts_again() {
+    let files = [
+        ("x/a.mini".to_owned(), "type t:A\n".to_owned()),
+        described(&["t:Gone"], "d"),
+    ];
+    let (dir, _at, mut index, handle) =
+        two_branches("validate-replaced", &files, &one_type_each("more", 1));
+    let mut cache = QueryCache::new();
+    let mut q = Query::new(&mut index, &handle, &mut cache);
+    let pair = Pair {
+        compare: q.prepare("refs/heads/main").unwrap(),
+        base: None,
+    };
+    let missing = validate::Missing::find(&mut q, &pair).unwrap().unwrap();
+    assert!(validate::validate(&mut q, &pair).unwrap().is_some());
+    change(&dir, 1);
+    index_mini(q.index, &handle, &main_branch());
+    assert!(validate::validate(&mut q, &pair).unwrap().is_none());
+    // Also when it moves after the ids were looked up.
+    let got = validate::report(&mut q, &pair, &missing, Renames::NoBase, None);
+    assert!(got.unwrap().is_none());
+}
+
+/// Each missing id is looked up once however many steps name it, and each stored file is loaded
+/// once however many paths hold it.
+#[test]
+fn a_validation_costs_what_is_there_once() {
+    let steps = vec![r#"{ "from": "t:Gone", "to": "t:Also" }"#; 500].join(", ");
+    let flow = format!(r#"{{ "flows": [{{ "id": "f", "type": "api", "steps": [{steps}] }}] }}"#);
+    let mut files: Vec<(String, String)> = (0..300)
+        .map(|i| (format!("p{i}/a.mini"), "type t:A\n".to_owned()))
+        .collect();
+    files.push((".arch/flows/f.arch.json".to_owned(), flow));
+    let mut run = validating("validate-once", &files);
+    let loads = || crate::index::query::counters::LOADS.with(std::cell::Cell::get);
+    let (ids, files) = (id_lookups(), loads());
+    let v = run();
+    assert_eq!(v.summary.steps, 500);
+    assert_eq!((id_lookups() - ids, loads() - files), (2, 1));
+}
+
+thread_local! {
+    /// Run once after the walk that looks for files that may hold a missing id.
+    static AFTER_WALK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub(super) fn after_walk() {
+    if let Some(f) = AFTER_WALK.with(|f| f.borrow_mut().take()) {
+        f();
+    }
+}
+
+/// A list that moves while the files are looked at starts the call again: the one asked about, and
+/// the base, which is only asked for its extensions.
+#[test]
+fn a_validation_notices_a_list_that_moves_while_it_looks_for_doubts() {
+    let files = [
+        ("x/a.mini".to_owned(), "type t:A\n".to_owned()),
+        ("README.md".to_owned(), "read me\n".to_owned()),
+        described(&["t:Gone"], "d"),
+    ];
+    let (_dir, at, mut index, handle) =
+        two_branches("validate-moves", &files, &one_type_each("more", 1));
+    let base = Source::Ref("base".to_owned());
+    let file = std::fs::read_dir(&at)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.extension().is_some_and(|e| e == "sqlite"))
+        .unwrap();
+    for moved in ["refs/heads/main", "refs/heads/base"] {
+        let mut cache = QueryCache::new();
+        let mut q = Query::new(&mut index, &handle, &mut cache);
+        let pair = Pair {
+            compare: q.prepare("refs/heads/main").unwrap(),
+            base: Some(q.prepare("refs/heads/base").unwrap()),
+        };
+        let missing = validate::Missing::find(&mut q, &pair).unwrap().unwrap();
+        let mut report = || {
+            validate::report(&mut q, &pair, &missing, Renames::NoBase, None)
+                .unwrap()
+                .is_some()
+        };
+        assert!(report(), "{moved}");
+        let file = file.clone();
+        let bump = move || {
+            let conn = rusqlite::Connection::open(file).unwrap();
+            let sql = "UPDATE refs SET version = version + 100 WHERE name = ?1";
+            assert_eq!(conn.execute(sql, [moved]).unwrap(), 1);
+        };
+        AFTER_WALK.with(|f| *f.borrow_mut() = Some(Box::new(bump)));
+        assert!(!report(), "{moved}");
+    }
+    assert!(
+        Query::new(&mut index, &handle, &mut QueryCache::new())
+            .validate(&main_branch(), Some(&base))
+            .is_ok()
+    );
+}
+
+/// Each list that is cut makes the report incomplete by itself.
+#[test]
+fn validate_is_incomplete_when_any_one_list_is_cut() {
+    let bad = |n: usize| (format!(".arch/flows/bad{n}.arch.json"), "{".to_owned());
+    let steps = |n: usize| {
+        let steps = vec![r#"{ "from": "t:x", "to": "t:x" }"#; n].join(", ");
+        let text =
+            format!(r#"{{ "flows": [{{ "id": "f", "type": "api", "steps": [{steps}] }}] }}"#);
+        (".arch/flows/f.arch.json".to_owned(), text)
+    };
+    let sets = [
+        ("files", vec![bad(0), bad(1), bad(2)]),
+        ("steps", vec![steps(3)]),
+        ("annotations", vec![described(&["t:x", "t:y", "t:z"], "d")]),
+    ];
+    for (what, files) in sets {
+        let mut run = validating(&format!("validate-one-cut-{what}"), &files);
+        assert!(limited(&FINDINGS, 3, &mut run).complete, "{what}");
+        assert!(!limited(&FINDINGS, 2, &mut run).complete, "{what}");
+    }
+    // Too large to read, and one more of them than are listed.
+    let huge = "#".repeat(5 << 20);
+    let mut files = vec![described(&["t:x"], "d")];
+    files.extend(one_type_each("x", 1));
+    files.extend((0..=MAX_UNREAD_SOURCES).map(|i| (format!("y/f{i:03}.mini"), huge.clone())));
+    let v = validating("validate-unread-cut", &files)();
+    let unread = &v.unread_sources;
+    assert_eq!(unread.items.len(), MAX_UNREAD_SOURCES);
+    assert_eq!(
+        (unread.total, v.complete),
+        (MAX_UNREAD_SOURCES as u64 + 1, false)
+    );
 }

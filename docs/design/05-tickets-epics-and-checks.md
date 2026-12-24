@@ -63,6 +63,29 @@ Report sections:
 | Unauthorised approval | Approval changed by a commit author not in `approvers.json` (when enforcement is on) |
 | Schema errors | Invalid `.arch` files |
 
+### What validation reports
+
+`Query::validate` in `arch-core` gives the three findings that need no plan: broken flow steps,
+orphaned meaning and schema errors. The other findings, the command and the MCP tool come later.
+
+- **Base.** The caller works out the merge-base with the default branch and indexes it. For
+  uncommitted work on the default branch that is `HEAD`. The base is only used to name the new ID of
+  a renamed node, and only when something is missing.
+- **Without a base** the report is complete except for new IDs, and says so. When the comparison is
+  refused because it is too large, the report says why and still lists the rest.
+- **In doubt (decision log 35).** A missing ID that may be in a file that could not be read is marked
+  as in doubt, with the file and the reason. The finding stays in the report. When anything is
+  missing, every source file that was not fully read is listed too (the first 100, with the total),
+  because a broken package line can hide which IDs a file holds. A missing ID with no doubt is
+  known to be gone only when there is no such file.
+- **Schema errors.** One error per file, from every file of the six kinds, with its JSON Pointer.
+  Fixing it can show the next one.
+- **Length.** The first 5,000 findings of each kind, within 16 MiB, with exact totals. Files with
+  errors take at most half of the 16 MiB, so they never hide every broken step. A check decides on
+  the totals.
+- The report does not say what blocks. That is for `strictness`, below, and whether a finding in
+  doubt blocks is not decided yet.
+
 The reviewer agent reads the report through MCP and explains it to the developer, who reviews the
 architecture change rather than the raw diff. A "test suite" view of the same data: the plan is
 the expectation, the PR is the actual, every finding is a failed assertion.

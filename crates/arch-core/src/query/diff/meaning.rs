@@ -10,18 +10,14 @@ use schemars::JsonSchema;
 use serde::Serialize;
 
 use crate::index::IndexError;
-use crate::index::changes::held_ids;
 use crate::index::query::unchecked_paths;
 use crate::schema::{Annotation, Flow, Relation, Step, SystemFile};
 
-use super::super::meaning::{Declares, Meaning, Unusable};
-use super::super::views::PATHS_PER_ID;
+use super::super::meaning::{Declares, Meaning, SYSTEM_FILE, Unusable};
+use super::super::views::{BATCH_IDS, PATHS_PER_ID, held_in};
 use super::super::{Presence, Query, QueryError, UNASSIGNED};
 use super::nodes::{self, Annotated, ComparedFile, Settled};
-use super::{BASE, BATCH_FILES, BATCH_IDS, Budget, COMPARE, Read, Sides, TooLarge, other};
-
-/// Where `system.json` is.
-const SYSTEM_FILE: &str = ".arch/system.json";
+use super::{BASE, BATCH_FILES, Budget, COMPARE, Read, Sides, TooLarge, other};
 
 /// What happened to something the meaning layer declares.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, JsonSchema)]
@@ -852,7 +848,7 @@ pub(super) fn find_nodes(
             .map(|a| a.id.as_str())
             .collect();
         for side in [COMPARE, BASE] {
-            let Some(found) = held_in(q, sides, side, &ids)? else {
+            let Some(found) = held_in(q, sides.0[side], &ids)? else {
                 return Ok(false);
             };
             held[side] = found.into_iter().map(str::to_owned).collect();
@@ -868,34 +864,6 @@ pub(super) fn find_nodes(
         };
     }
     Ok(true)
-}
-
-/// Which of `ids` side `side`'s list holds. `None` when a list has moved.
-pub(super) fn held_in<'i>(
-    q: &mut Query<'_>,
-    sides: Sides<'_>,
-    side: usize,
-    ids: &[&'i str],
-) -> Result<Option<HashSet<&'i str>>, QueryError> {
-    let mut out = HashSet::new();
-    for batch in ids.chunks(BATCH_IDS) {
-        let held = q.index.read(|conn, _| {
-            if !sides.unchanged(conn)? {
-                return Ok(None);
-            }
-            held_ids(conn, sides.list(side), batch).map(Some)
-        })?;
-        let Some(held) = held else {
-            return Ok(None);
-        };
-        out.extend(
-            batch
-                .iter()
-                .zip(held)
-                .filter_map(|(&id, h)| h.then_some(id)),
-        );
-    }
-    Ok(Some(out))
 }
 
 /// The definitions whose annotation changed by more than bookkeeping, by the id they have on the

@@ -1,10 +1,12 @@
 //! The query layer at full scale: a million definitions in 50,000 files, timed cold (a fresh
 //! index connection and query cache for every sample) and warm (one cache, many calls), and
 //! once more beside an indexing writer; and diffs of 10, 500 and 5,000 changed files over the same
-//! corpus, with the most memory each held. Slow; run by hand in release, and the figures go into
+//! corpus, with the most memory each held; and validation with nothing, a thousand and half a million
+//! ids missing. Slow; run by hand in release, and the figures go into
 //! 09 · Tech Stack and Resource Budget. One test at a time:
 //! `cargo test -p arch-core --locked --release --test query_bench full_scale -- --ignored --nocapture`
-//! `cargo test -p arch-core --locked --release --test query_bench diffs_at_scale -- --ignored --nocapture`.
+//! `cargo test -p arch-core --locked --release --test query_bench diffs_at_scale -- --ignored --nocapture`
+//! `cargo test -p arch-core --locked --release --test query_bench validation_at_scale -- --ignored --nocapture`.
 
 #![allow(
     clippy::disallowed_methods,
@@ -697,6 +699,168 @@ fn diffs_at_scale() {
                 sqlite as f64 / 1e6,
             );
         }
+    }
+    println!("load average after: {}", load_average());
+}
+
+/// Validation over the main corpus, whose files each declare their package, as Java's do. `main` has
+/// everything its annotations and steps name. `renamed` gave 500 classes another name, which leaves
+/// 1,000 annotated ids missing (and the steps that name them). `plain` is the same with no package
+/// declared, and `one` with a single one, so that every file may hold what is missing. `short` names
+/// as many short ids as the meaning layer's 16 MiB hold. Cold is a fresh index connection and cache
+/// for each sample, warm the same ones again.
+#[test]
+#[ignore = "slow: validation at a million definitions"]
+fn validation_at_scale() {
+    const SAMPLES: usize = 15;
+    const RENAMED: usize = 500;
+    let dir = init("query-bench-validation");
+    // Fewer files (6,000 at least) prove that the rows run; only full scale gives figures.
+    let total = std::env::var("ARCH_LENS_BENCH_FILES")
+        .map_or(FILES, |n| n.parse().expect("a number of files"));
+    let (code, ids) = corpus(total);
+    println!("{total} files");
+    let chosen: Vec<usize> = (0..RENAMED).map(|i| i * (total / RENAMED)).collect();
+    let mut meaning_files = meaning(&ids);
+    let annotated: Vec<String> = chosen
+        .iter()
+        .flat_map(|&f| [ids[f].clone(), format!("{}#m1", ids[f])])
+        .map(|id| format!(r#""{id}": {{ "description": "Annotated {id}" }}"#))
+        .collect();
+    let all = annotated.join(", ");
+    meaning_files.push((
+        "tools/.arch.json".to_owned(),
+        format!(r#"{{ "module": "tools", "annotations": {{ {all} }} }}"#),
+    ));
+    meaning_files.push((".arch/system.json".to_owned(), system(false)));
+    let with_namespace = |of: &dyn Fn(&str) -> String| -> Vec<(String, String)> {
+        let each = code.iter().map(|(path, text)| {
+            let package = path.rsplit_once('/').unwrap().0.replace('/', ".");
+            (path.clone(), of(&package) + text)
+        });
+        each.chain(meaning_files.iter().cloned()).collect()
+    };
+    let rename = |files: &[(String, String)]| -> Vec<(String, String)> {
+        let each = chosen.iter().map(|&f| {
+            let (path, text) = &files[f];
+            let new = ids[f].replace(".C", ".R");
+            (path.clone(), text.replace(&ids[f], &new))
+        });
+        each.collect()
+    };
+    let main_files = with_namespace(&|package| format!("ns {package}\n"));
+    let plain = with_namespace(&|_| String::new());
+    let one = with_namespace(&|_| "ns svc0\n".to_owned());
+    let mut stream = Stream::new();
+    stream.commit("main", None, &main_files);
+    stream.commit("renamed", Some("refs/heads/main"), &rename(&main_files));
+    for (name, files) in [("plain", &plain), ("one", &one)] {
+        let mut files = files.clone();
+        for (path, text) in rename(&files) {
+            let at = files.iter().position(|(p, _)| *p == path).unwrap();
+            files[at].1 = text;
+        }
+        stream.commit(name, None, &files);
+    }
+    // Four letters each, written so that a file stays under its 1 MiB.
+    let letters = |mut n: usize| -> String {
+        let mut out = String::new();
+        for _ in 0..4 {
+            out.push(char::from(b'a' + (n % 26) as u8));
+            n /= 26;
+        }
+        out
+    };
+    let short: Vec<(String, String)> = (0..17)
+        .map(|f| {
+            let steps: Vec<String> = (0..36_000)
+                .map(|s| {
+                    let n = (f * 36_000 + s) * 2;
+                    format!(r#"{{"from":"{}","to":"{}"}}"#, letters(n), letters(n + 1))
+                })
+                .collect();
+            let steps = steps.join(",");
+            (
+                format!(".arch/flows/a{f:02}.arch.json"),
+                format!(r#"{{"flows":[{{"id":"s{f}","type":"api","steps":[{steps}]}}]}}"#),
+            )
+        })
+        .collect();
+    stream.commit("short", Some("refs/heads/main"), &short);
+    stream.run(&dir);
+    git(&dir, &["checkout", "-q", "renamed"]);
+
+    let at = folder("query-bench-validation");
+    let handle = open(&dir);
+    let branches = ["main", "renamed", "plain", "one", "short"].map(branch);
+    for source in branches.iter().chain([&Source::Worktree]) {
+        Index::open(&at)
+            .unwrap()
+            .index_source(&handle, source, &PathFilter::all(), &registry())
+            .unwrap();
+    }
+    let [main, renamed, plain, one, short] = &branches;
+    let rows: [(&str, &Source, Option<&Source>); 8] = [
+        ("nothing missing", main, None),
+        ("nothing missing, with a base", main, Some(renamed)),
+        ("1,000 missing, no base", renamed, None),
+        ("1,000 missing, 500 files changed", renamed, Some(main)),
+        ("the same, WORKTREE", &Source::Worktree, Some(main)),
+        ("1,000 missing, no namespaces", plain, None),
+        ("1,000 missing, one namespace", one, None),
+        ("16 MiB of short ids", short, None),
+    ];
+    println!("load average before: {}", load_average());
+    println!(
+        "{:<34} {:>8} {:>9} {:>9} {:>24} {:>24} {:>9} {:>10}",
+        "validate",
+        "findings",
+        "in doubt",
+        "unchecked",
+        "cold p50/p99/max ms",
+        "warm p50/p99/max ms",
+        "peak MB",
+        "SQLite MB"
+    );
+    for (what, source, base) in rows {
+        let (mut cold, mut warm) = (Vec::new(), Vec::new());
+        // SAFETY: plain calls into SQLite's memory statistics.
+        unsafe { rusqlite::ffi::sqlite3_memory_highwater(1) };
+        let mut peak = 0;
+        let mut found = (0, 0, 0);
+        for _ in 0..SAMPLES {
+            let before = NOW.load(Relaxed);
+            PEAK.store(before, Relaxed);
+            let mut idx = Index::open(&at).unwrap();
+            let mut cache = QueryCache::new();
+            let mut q = Query::new(&mut idx, &handle, &mut cache);
+            for samples in [&mut cold, &mut warm] {
+                let t = Instant::now();
+                let v = q.validate(source, base).unwrap();
+                samples.push(t.elapsed());
+                let s = &v.summary;
+                found = (
+                    s.steps + s.annotations,
+                    s.steps_in_doubt + s.annotations_in_doubt,
+                    v.unchecked_sources,
+                );
+                assert_eq!(found.0 == 0, what.starts_with("nothing"), "{what}");
+            }
+            peak = peak.max(PEAK.load(Relaxed) - before);
+        }
+        // SAFETY: as above.
+        let sqlite = unsafe { rusqlite::ffi::sqlite3_memory_highwater(0) };
+        let (c, w) = (stats(cold), stats(warm));
+        println!(
+            "{what:<34} {:>8} {:>9} {:>9} {:>24} {:>24} {:>9.1} {:>10.1}",
+            found.0,
+            found.1,
+            found.2,
+            format!("{}/{}/{}", ms(c.0), ms(c.1), ms(c.2)),
+            format!("{}/{}/{}", ms(w.0), ms(w.1), ms(w.2)),
+            peak as f64 / 1e6,
+            sqlite as f64 / 1e6,
+        );
     }
     println!("load average after: {}", load_average());
 }
