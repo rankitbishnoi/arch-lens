@@ -211,6 +211,7 @@ fn folded(entries: &[Entry]) -> Option<More> {
         files: entries.iter().map(|e| e.counts.files).sum(),
         types: entries.iter().map(|e| e.counts.types).sum(),
         callables: entries.iter().map(|e| e.counts.callables).sum(),
+        changes: None,
     })
 }
 
@@ -396,6 +397,7 @@ fn container_box(e: &Entry) -> ContainerBox {
         types: e.counts.types,
         callables: e.counts.callables,
         presence: e.presence,
+        changes: None,
     }
 }
 
@@ -431,6 +433,7 @@ pub(super) fn level1(q: &mut Query<'_>, pair: &Pair) -> Result<Option<Level1>, Q
         edges: Capped::of(system.edges.iter().cloned(), MAX_ITEMS),
         containers: containers.iter().map(container_box).collect(),
         more,
+        changes: None,
         problems: problems(meaning, Some(&lists.compare.twice)),
     }))
 }

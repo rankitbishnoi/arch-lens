@@ -565,9 +565,11 @@ fn full_scale() {
 }
 
 /// Diffs over the main corpus, against `main` indexed: `n` files with one method's signature
-/// changed, and 5,000 files with every definition changed, each between two commits and with the
-/// branch checked out as the working tree. Cold is a fresh index connection and cache for each
-/// sample, warm the same ones again (a diff itself is not kept).
+/// changed, 5,000 files with every definition changed, and every annotation changed with no code,
+/// each between two commits and with the branch checked out as the working tree. Cold is a fresh
+/// index connection and cache for each sample, warm the same ones again (a diff itself is not kept).
+/// Each has a row for Level 1 with the change counts too, which are kept, beside one for Level 1
+/// without them.
 #[test]
 #[ignore = "slow: diffs at a million definitions"]
 fn diffs_at_scale() {
@@ -579,10 +581,16 @@ fn diffs_at_scale() {
     let (code, ids) = corpus(total);
     println!("{total} files");
     let mut main_files = code.clone();
-    main_files.extend(meaning(&ids));
+    let meaning_files = meaning(&ids);
+    main_files.extend(meaning_files.iter().cloned());
     main_files.push((".arch/system.json".to_owned(), system(false)));
     let mut stream = Stream::new();
     stream.commit("main", None, &main_files);
+    let annotated: Vec<(String, String)> = meaning_files
+        .into_iter()
+        .filter(|(path, _)| path.ends_with("/.arch.json"))
+        .map(|(path, text)| (path, text.replace("Annotated", "Changed")))
+        .collect();
     // Spread over the whole corpus, not one directory.
     let some = |n: usize| (0..n).map(move |i| i * (total / n));
     let one_each = |n: usize| -> Vec<(String, String)> {
@@ -606,6 +614,7 @@ fn diffs_at_scale() {
         ("d500", one_each(500)),
         ("d5000", one_each(5_000)),
         ("every", every),
+        ("annotated", annotated),
     ];
     for (name, files) in &branches {
         stream.commit(name, Some("refs/heads/main"), files);
@@ -624,7 +633,7 @@ fn diffs_at_scale() {
     index(&main);
     println!("load average before: {}", load_average());
     println!(
-        "{:<28} {:>8} {:>22} {:>22} {:>9} {:>10}",
+        "{:<34} {:>8} {:>22} {:>22} {:>9} {:>10}",
         "diff", "nodes", "cold p50/p99/max ms", "warm p50/p99/max ms", "peak MB", "SQLite MB"
     );
     for (name, files) in &branches {
@@ -632,7 +641,12 @@ fn diffs_at_scale() {
         let commit = branch(name);
         index(&commit);
         index(&Source::Worktree);
-        for (side, source) in [("commits", &commit), ("WORKTREE", &Source::Worktree)] {
+        // The module files are not code, so no list holds them.
+        let code_files = files.iter().filter(|(p, _)| p.ends_with(".toy")).count();
+        let rows = [("commits", &commit), ("WORKTREE", &Source::Worktree)]
+            .into_iter()
+            .flat_map(|side| ["", "level1 ", "plain level1 "].map(|what| (what, side)));
+        for (what, (side, source)) in rows {
             let (mut cold, mut warm) = (Vec::new(), Vec::new());
             let mut nodes = String::new();
             // SAFETY: plain calls into SQLite's memory statistics.
@@ -646,11 +660,23 @@ fn diffs_at_scale() {
                 let mut q = Query::new(&mut idx, &handle, &mut cache);
                 for samples in [&mut cold, &mut warm] {
                     let t = Instant::now();
+                    if !what.is_empty() {
+                        let l = match what {
+                            "level1 " => q.level1_with_changes(source, &main),
+                            _ => q.level1(source, Some(&main)),
+                        }
+                        .unwrap();
+                        samples.push(t.elapsed());
+                        nodes = l
+                            .changes
+                            .map_or("-".to_owned(), |c| c.nodes.modified.to_string());
+                        continue;
+                    }
                     let got = q.diff(source, &main);
                     samples.push(t.elapsed());
                     nodes = match got {
                         Ok(d) => {
-                            assert_eq!(d.files.len(), files.len());
+                            assert_eq!(d.files.len(), code_files);
                             d.nodes.len().to_string()
                         }
                         Err(QueryError::DiffTooLarge { .. }) => "refused".to_owned(),
@@ -663,8 +689,8 @@ fn diffs_at_scale() {
             let sqlite = unsafe { rusqlite::ffi::sqlite3_memory_highwater(0) };
             let (c, w) = (stats(cold), stats(warm));
             println!(
-                "{:<28} {nodes:>8} {:>22} {:>22} {:>9.1} {:>10.1}",
-                format!("{name}, {side}"),
+                "{:<34} {nodes:>8} {:>22} {:>22} {:>9.1} {:>10.1}",
+                format!("{what}{name}, {side}"),
                 format!("{}/{}/{}", ms(c.0), ms(c.1), ms(c.2)),
                 format!("{}/{}/{}", ms(w.0), ms(w.1), ms(w.2)),
                 peak as f64 / 1e6,

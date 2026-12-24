@@ -838,19 +838,54 @@ memory per cache entry. The benchmark checks each answer's box counts and prints
 holds; no run of it on a quiet machine yet. These figures predate the per-screen budget (64 MiB)
 and the tree budget (256 MiB).
 
-### Diffs (not measured yet)
+### Diffs
 
-`crates/arch-core/tests/query_bench.rs::diffs_at_scale` times `Query::diff` over the corpus above
-(50,000 files, 1,000,000 definitions), with the changed files spread over the whole tree: one
-method changed in each of 10, 500 and 5,000 files, and all 20 definitions changed in each of 5,000.
-Each is compared between two commits, and with the branch checked out as the working tree, cold and
-warm, with the most memory held. The figures go here once it has run on a quiet machine.
+`Query::diff` over the corpus above (50,000 files, 1,000,000 definitions), with the changed files
+spread over the whole tree: one method changed in each of 10, 500 and 5,000 files, all 20
+definitions changed in each of 5,000, and every annotation changed with no code. Each is compared
+between two commits, and with the branch checked out as the working tree.
+`crates/arch-core/tests/query_bench.rs::diffs_at_scale`, release build, on the machine above, toy
+pack. Cold and warm are 15 samples each: a fresh index connection and query cache, then the same ones
+again (a diff itself is not kept). Beside each diff is Level 1 with that diff's counts
+(`Query::level1_with_changes`) and Level 1 with a base list and no counts. Times in ms, p50 / p99 /
+max; with 15 samples the p99 is the largest. The machine was shared with other work: load average
+13.3 before and 8.0 after, 7.4 when the run started.
 
-What to expect from how it works: between two commits the time follows the change, except that a
-changed file in neither list, such as a README, has the paths of both lists read once. With
-`WORKTREE` on a side, each call also walks both stored lists, and walks the working tree once for
-`.gitattributes` files. The 64 MiB budget (decision log 32) counts what the answer holds, not the
-working copies made on the way or the allocator's overhead.
+| Change | Sides | Nodes | Diff, cold | Diff, warm | Level 1 with counts, cold | Level 1 + base, cold | Most memory, MB |
+|---|---|---|---|---|---|---|---|
+| 10 files, one method each | two commits | 10 | 122.7 / 128.7 / 128.7 | 1.3 / 1.4 / 1.4 | 206.2 / 208.7 / 208.7 | 204.0 / 204.6 / 204.6 | 4.5 |
+| 10 files, one method each | `WORKTREE` | 10 | 689.4 / 1474.2 / 1474.2 | 299.5 / 1807.7 / 1807.7 | 780.1 / 1103.1 / 1103.1 | 523.6 / 1383.7 / 1383.7 | 4.3 |
+| 500 files, one method each | two commits | 500 | 156.5 / 188.3 / 188.3 | 31.1 / 31.8 / 31.8 | 240.5 / 247.5 / 247.5 | 203.8 / 226.7 / 226.7 | 4.7 |
+| 500 files, one method each | `WORKTREE` | 500 | 675.7 / 929.3 / 929.3 | 304.4 / 326.3 / 326.3 | 803.1 / 826.7 / 826.7 | 471.6 / 489.8 / 489.8 | 4.9 |
+| 5,000 files, one method each | two commits | 5,000 | 534.6 / 637.2 / 637.2 | 334.0 / 404.2 / 404.2 | 583.5 / 661.7 / 661.7 | 219.5 / 228.5 / 228.5 | 15.9 |
+| 5,000 files, one method each | `WORKTREE` | 5,000 | 1032.1 / 1125.7 / 1125.7 | 613.8 / 668.4 / 668.4 | 1129.6 / 4666.9 / 4666.9 | 709.7 / 1726.6 / 1726.6 | 15.9 |
+| 5,000 files, all 20 definitions | two commits | 100,000 | 550.8 / 578.1 / 578.1 | 392.9 / 400.6 / 400.6 | 672.0 / 726.2 / 726.2 | 214.4 / 215.6 / 215.6 | 92.5 |
+| 5,000 files, all 20 definitions | `WORKTREE` | 100,000 | 1113.9 / 1198.7 / 1198.7 | 708.1 / 807.3 / 807.3 | 1295.0 / 1787.9 / 1787.9 | 605.1 / 1982.9 / 1982.9 | 92.5 |
+| No file, 1,008 annotations | two commits | 1,008 | 197.0 / 421.3 / 421.3 | 68.1 / 148.7 / 148.7 | 292.3 / 335.4 / 335.4 | 215.3 / 225.3 / 225.3 | 5.3 |
+| No file, 1,008 annotations | `WORKTREE` | 1,008 | 576.1 / 1163.2 / 1163.2 | 75.5 / 96.4 / 96.4 | 576.0 / 724.7 / 724.7 | 448.2 / 479.6 / 479.6 | 5.3 |
+
+"Most memory" is what the Rust code held at once during the diff, cold and warm; SQLite held up to
+10.3 MB more. Warm, Level 1 takes 0.2 to 0.6 ms at p50 with the counts or without, since they are
+kept.
+
+**Reading the figures:**
+
+- Between two commits the time follows the change: 1.3 ms warm for 10 files, 334 for 5,000. A cold
+  call adds the meaning of both sides, about 120 ms.
+- With `WORKTREE` on a side, a diff with changed files costs 300 to 700 ms even when warm, because
+  each call walks both stored lists and walks the working tree once for `.gitattributes` files. How
+  long that walk takes varies: in a smaller run on a busy machine the process spent most of its time
+  waiting for folders to open, most likely on the machine's security scanner.
+- The first Level 1 with counts costs about a Level 1 and a warm diff. After that it costs what plain
+  Level 1 does.
+- 100,000 changed definitions are within the 64 MiB budget (decision log 32) and took 93 MB: the
+  budget counts what the answer holds, not the working copies made on the way or the allocator's
+  overhead.
+- The meaning of both sides is compared whole on each call, so that step follows the size of the
+  `.arch` files.
+
+**Not measured:** Linux; a quiet machine; real Java repositories; a changed file in neither list, such
+as a README, which has the paths of both lists read once between two commits.
 
 ## Resource budget (revised)
 
@@ -858,7 +893,7 @@ working copies made on the way or the allocator's overhead.
 |---|---|
 | Idle CPU | **0%**: hard requirement. Work happens only on file events or requests |
 | Target repo size | **50k+ source files** (owner decision). Benchmarked on a ~2.4k-file private Java service and ~10k and 20k–40k-file public Java repos |
-| RAM (`ui`, `mcp`) | Tens of MB at any repo size: the graph lives in the index, memory holds only the current view. Listing a source, and parsing a large file, pass that for a moment: see "What reading costs" below. The query layer has its own ceilings: one screen's boxes at most 64 MiB while they are worked out, a container's directory tree at most 256 MiB, one diff at most 64 MiB, and the query cache about 64 MiB of claims and trees between calls (plus what the last call used). These are counted bytes; resident memory can be 1.5 to 3 times as much for trees of many small directories, not yet measured. Measured and reported |
+| RAM (`ui`, `mcp`) | Tens of MB at any repo size: the graph lives in the index, memory holds only the current view. Listing a source, and parsing a large file, pass that for a moment: see "What reading costs" below. The query layer has its own ceilings: one screen's boxes at most 64 MiB while they are worked out, a container's directory tree at most 256 MiB, one diff at most 64 MiB, and the query cache about 64 MiB of claims, trees and Level 1's change counts between calls (plus what the last call used). A diff itself is never kept, only its counts per container, for the last four. These are counted bytes; resident memory can be 1.5 to 3 times as much for trees of many small directories, not yet measured. Measured and reported |
 | First open of a repo | Parse every file in parallel, once (rough guess: seconds for ~2k files, 1–3 minutes for 50k), with progress shown |
 | Disk | Index size grows with the repo (rough guess: hundreds of MB at 50k files), plus up to 256 MB of WAL while indexing; reported, and cleanable with a command |
 | Re-open / switch ref | Only changed blobs parsed |

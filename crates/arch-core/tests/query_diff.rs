@@ -14,8 +14,8 @@ use arch_core::extract::PackRegistry;
 use arch_core::git_reader::Source;
 use arch_core::index::Index;
 use arch_core::query::{
-    ChangeCounts, Diff, FileCounts, NodeDiff, NodeKind, NodeSide, ParentRef, Problem, Query,
-    QueryCache, QueryError,
+    ChangeCounts, DeclaredCounts, Diff, FileCounts, Level1, NodeDiff, NodeKind, NodeSide,
+    ParentRef, Problem, Query, QueryCache, QueryError, StepSide,
 };
 use support::index::{branch, folder, index_with, open, registry};
 use support::toy::ToyPack;
@@ -2119,6 +2119,9 @@ fn diff_json_shape_is_pinned() {
         "added": 0, "modified": 1, "removed": 0, "renamed": 0, "notComparable": 0
     });
     let files = serde_json::json!({ "added": 0, "modified": 1, "removed": 0, "notComparable": 1 });
+    let declared = serde_json::json!({
+        "added": 0, "modified": 0, "removed": 0, "bookkeeping": 0, "notComparable": 0
+    });
     let parent = |at: serde_json::Value| {
         serde_json::json!({
             "at": at, "counts": counts, "files": files, "containsChanges": true
@@ -2128,7 +2131,11 @@ fn diff_json_shape_is_pinned() {
         "snapshots": null,
         "summary": {
             "nodes": counts,
-            "files": files
+            "files": files,
+            "annotations": declared,
+            "flows": declared,
+            "flowSteps": { "added": 0, "modified": 0, "removed": 0 },
+            "system": declared
         },
         "files": [{
             "path": "a.toy", "change": "modified", "base": null,
@@ -2149,10 +2156,14 @@ fn diff_json_shape_is_pinned() {
                 "parent": "node", "id": "t:A", "kind": "type", "path": "a.toy"
             })),
         ],
+        "annotations": [],
+        "flows": [],
+        "system": [],
         "otherFiles": 0,
         "skippedPaths": 0,
         "changedLinks": 0,
-        "problems": { "items": [], "total": 0 }
+        "problems": { "items": [], "total": 0 },
+        "baseProblems": { "items": [], "total": 0 }
     });
     assert_eq!(json, want);
 }
@@ -2371,4 +2382,1001 @@ fn diff_of_a_list_that_is_not_indexed() {
         matches!(&got, Err(QueryError::NotIndexed { list }) if list == "refs/heads/base"),
         "{got:?}"
     );
+}
+
+// ---------------------------------------------------------------------- the meaning layer
+
+/// One line per flow and per step of it that differs.
+fn flow_lines(d: &Diff) -> Vec<String> {
+    let mut out = Vec::new();
+    for f in &d.flows {
+        let mut line = format!("{} {}", word(f.change), f.id);
+        for field in &f.fields {
+            line.push_str(&format!(" {}", word(field)));
+        }
+        if f.reordered {
+            line.push_str(" reordered");
+        }
+        if let Some(r) = f.reason {
+            line.push_str(&format!(" ({})", word(r)));
+        }
+        out.push(line);
+        for s in &f.steps {
+            let side = |s: &Option<StepSide>| {
+                s.as_ref().map(|s| {
+                    let label = s.label.as_deref().unwrap_or("-");
+                    format!("{}:{}>{}:{label}", s.position, s.from, s.to)
+                })
+            };
+            let ends: Vec<String> = [side(&s.base), side(&s.compare)]
+                .into_iter()
+                .flatten()
+                .collect();
+            out.push(format!("  {} {}", word(s.change), ends.join(" => ")));
+        }
+    }
+    out
+}
+
+/// One line per annotation that differs.
+fn annotation_lines(d: &Diff) -> Vec<String> {
+    d.annotations
+        .iter()
+        .map(|a| {
+            let mut line = format!("{} {}", word(a.change), a.id);
+            if let Some(was) = &a.base_id {
+                line.push_str(&format!(" was {was}"));
+            }
+            for field in &a.fields {
+                line.push_str(&format!(" {}", word(field)));
+            }
+            if let Some(r) = a.reason {
+                line.push_str(&format!(" ({})", word(r)));
+            }
+            line.push_str(&match a.node {
+                Some(p) => format!(" in {}", word(p)),
+                None => " in none".to_owned(),
+            });
+            line
+        })
+        .collect()
+}
+
+/// One line per entry of `system.json` that differs.
+fn system_lines(d: &Diff) -> Vec<String> {
+    d.system
+        .iter()
+        .map(|s| {
+            let at = serde_json::to_value(&s.at).unwrap();
+            let name = |k: &str| at[k].as_str().unwrap_or_default().to_owned();
+            let id = match at["entry"] == "relation" {
+                true => format!("{}-{}-{}", name("from"), name("relation"), name("to")),
+                false => name("id"),
+            };
+            let mut line = format!("{} {} {id}", word(s.change), name("entry"));
+            for field in &s.fields {
+                line.push_str(&format!(" {}", word(field)));
+            }
+            if let Some(r) = s.reason {
+                line.push_str(&format!(" ({})", word(r)));
+            }
+            line
+        })
+        .collect()
+}
+
+/// The counts of a declared kind, as `+added ~modified -removed =bookkeeping ?unknown`.
+fn declared(c: &DeclaredCounts) -> String {
+    format!(
+        "+{} ~{} -{} ={} ?{}",
+        c.added, c.modified, c.removed, c.bookkeeping, c.not_comparable
+    )
+}
+
+/// A flow file with one flow `id`, whose other keys are `rest` and whose steps are `steps`, each
+/// `from>to` or `from>to:label`.
+fn flow(id: &str, rest: &str, steps: &[&str]) -> String {
+    format!("{{ \"flows\": [{}] }}", one_flow(id, rest, steps))
+}
+
+fn one_flow(id: &str, rest: &str, steps: &[&str]) -> String {
+    let steps: Vec<String> = steps
+        .iter()
+        .map(|s| {
+            let (ends, label) = match s.split_once(':') {
+                Some((ends, label)) => (ends, format!(", \"label\": \"{label}\"")),
+                None => (*s, String::new()),
+            };
+            let (from, to) = ends.split_once('>').unwrap();
+            format!("{{ \"from\": \"{from}\", \"to\": \"{to}\"{label} }}")
+        })
+        .collect();
+    format!(
+        "{{ \"id\": \"{id}\", {rest} \"steps\": [{}] }}",
+        steps.join(", ")
+    )
+}
+
+/// A module file with these annotations, each an id and the annotation's JSON.
+fn module(annotations: &[(&str, &str)]) -> String {
+    let each: Vec<String> = annotations
+        .iter()
+        .map(|(id, a)| format!("\"{id}\": {a}"))
+        .collect();
+    format!(
+        "{{ \"module\": \"m\", \"annotations\": {{ {} }} }}",
+        each.join(", ")
+    )
+}
+
+const API: &str = "\"type\": \"api\",";
+const FLOWS: &str = ".arch/flows/f.arch.json";
+
+#[test]
+fn flows_steps_added_relabelled_removed() {
+    let old = flow("api:x", API, &["a>b:one", "b>c", "c>d:gone", "a>b:two"]);
+    let new = flow("api:x", API, &["a>b:one", "b>c:now", "a>b:two", "d>e"]);
+    let d = diff_branches("diff-flow-steps", &[(FLOWS, &old)], &[(FLOWS, &new)]);
+    assert_eq!(
+        flow_lines(&d),
+        [
+            "modified api:x steps",
+            "  modified 1:b>c:- => 1:b>c:now",
+            "  added 3:d>e:-",
+            "  removed 2:c>d:gone",
+        ]
+    );
+    assert_eq!(declared(&d.summary.flows), "+0 ~1 -0 =0 ?0");
+    let steps = &d.summary.flow_steps;
+    assert_eq!((steps.added, steps.modified, steps.removed), (1, 1, 1));
+    // A flow is in no box, and its file is not code.
+    assert!(d.parents.is_empty() && d.nodes.is_empty() && d.files.is_empty());
+
+    // A whole flow comes or goes with every step it has, also into another file.
+    let two = ("svc/.arch.json", {
+        let one = one_flow("api:y", API, &["p>q", "q>r"]);
+        format!("{{ \"module\": \"m\", \"flows\": [{one}] }}")
+    });
+    let base = [(FLOWS, old.as_str())];
+    let compare = [(two.0, two.1.as_str())];
+    let d = diff_branches("diff-flow-whole", &base, &compare);
+    assert_eq!(
+        flow_lines(&d),
+        [
+            "removed api:x",
+            "  removed 0:a>b:one",
+            "  removed 1:b>c:-",
+            "  removed 2:c>d:gone",
+            "  removed 3:a>b:two",
+            "added api:y",
+            "  added 0:p>q:-",
+            "  added 1:q>r:-",
+        ]
+    );
+    assert_eq!(d.flows[1].compare.as_deref(), Some("svc/.arch.json"));
+    assert_eq!((&d.flows[1].base, &d.flows[0].compare), (&None, &None));
+}
+
+#[test]
+fn flows_reordered_is_modified() {
+    let run = |name: &str, old: &[&str], new: &[&str]| {
+        let (old, new) = (flow("f", API, old), flow("f", API, new));
+        flow_lines(&diff_branches(name, &[(FLOWS, &old)], &[(FLOWS, &new)]))
+    };
+    assert_eq!(
+        run(
+            "diff-flow-order",
+            &["a>b", "b>c", "c>d"],
+            &["b>c", "a>b", "c>d"]
+        ),
+        ["modified f steps reordered"]
+    );
+    // A step put in between moves the others along, and is all that is said.
+    assert_eq!(
+        run("diff-flow-between", &["a>b", "b>c"], &["a>b", "x>y", "b>c"]),
+        ["modified f steps", "  added 1:x>y:-"]
+    );
+    // One of two alike goes: the first stays the first.
+    assert_eq!(
+        run("diff-flow-alike", &["a>b", "b>c", "a>b"], &["a>b", "b>c"]),
+        ["modified f steps", "  removed 2:a>b:-"]
+    );
+}
+
+/// Each part of a flow besides its steps counts, tickets and approvals only as bookkeeping. One
+/// declared in another file is the same flow.
+#[test]
+fn flows_fields_and_bookkeeping() {
+    let approved = "\"approvals\": { \"arch\": { \"status\": \"approved\", \"by\": \"a@b.c\", \"date\": \"2026-01-01\" } },";
+    let plain = flow("f", API, &["a>b"]);
+    let run = |name: &str, rest: &str| {
+        let new = flow("f", rest, &["a>b"]);
+        let d = diff_branches(name, &[(FLOWS, &plain)], &[(FLOWS, &new)]);
+        (flow_lines(&d), declared(&d.summary.flows))
+    };
+    let modified = "+0 ~1 -0 =0 ?0".to_owned();
+    let bookkeeping = "+0 ~0 -0 =1 ?0".to_owned();
+    for (name, rest, line, counts) in [
+        (
+            "type",
+            "\"type\": \"event\",".to_owned(),
+            "modified f type",
+            &modified,
+        ),
+        (
+            "label",
+            format!("{API} \"label\": \"L\","),
+            "modified f label",
+            &modified,
+        ),
+        (
+            "tags",
+            format!("{API} \"tags\": [\"t\"],"),
+            "modified f tags",
+            &modified,
+        ),
+        (
+            "tickets",
+            format!("{API} \"tickets\": [\"AB-1\"],"),
+            "bookkeeping f tickets",
+            &bookkeeping,
+        ),
+        (
+            "approvals",
+            format!("{API} {approved}"),
+            "bookkeeping f approvals",
+            &bookkeeping,
+        ),
+        (
+            "both",
+            format!("{API} \"label\": \"L\", {approved}"),
+            "modified f label approvals",
+            &modified,
+        ),
+    ] {
+        let got = run(&format!("diff-flow-field-{name}"), &rest);
+        assert_eq!(got, (vec![line.to_owned()], counts.clone()), "{name}");
+    }
+    let elsewhere = [(".arch/flows/g.arch.json", plain.as_str())];
+    let d = diff_branches("diff-flow-elsewhere", &[(FLOWS, &plain)], &elsewhere);
+    assert_eq!(flow_lines(&d), Vec::<String>::new());
+}
+
+const MEANT: &str = "type t:A A pub 9 body=a\nfn t:A#m m pub 9 m() parent=t:A body=1\n\
+    fn t:A#n n pub 9 n() parent=t:A body=2\n";
+const MODULE: &str = "svc/.arch.json";
+const SVC: &str = r#"{ "containers": [{ "id": "c:svc", "label": "Svc", "paths": ["svc/**"] }] }"#;
+
+/// Every part of an annotation but the bookkeeping marks its node, though no code changed, and
+/// the node marks everything around it.
+#[test]
+fn meaning_change_marks_the_node() {
+    let code = ("svc/a/x.toy", MEANT);
+    let system = (".arch/system.json", SVC);
+    let old = module(&[("t:A#m", r#"{ "description": "old" }"#)]);
+    for (field, new) in [
+        ("description", r#"{ "description": "new" }"#),
+        ("tags", r#"{ "description": "old", "tags": ["t"] }"#),
+        (
+            "lifecycle",
+            r#"{ "description": "old", "lifecycle": "live" }"#,
+        ),
+        (
+            "infra",
+            r#"{ "description": "old", "infra": ["infra:db"] }"#,
+        ),
+        (
+            "docs",
+            r#"{ "description": "old", "links": { "docs": ["d.md"] } }"#,
+        ),
+    ] {
+        let new = module(&[("t:A#m", new)]);
+        let d = diff_branches(
+            &format!("diff-meaning-{field}"),
+            &[code, system, (MODULE, &old)],
+            &[code, system, (MODULE, &new)],
+        );
+        assert_eq!(
+            annotation_lines(&d),
+            [format!("modified t:A#m {field} in both")]
+        );
+        assert_eq!(lines(&d), ["modified t:A#m svc/a/x.toy meaning"]);
+        assert_eq!(counts(&d.summary.nodes), "+0 ~1 -0 >0 ?0");
+        assert_eq!(declared(&d.summary.annotations), "+0 ~1 -0 =0 ?0");
+        // No file changed, and still all of these hold a change.
+        assert!(d.files.is_empty());
+        let one = marked("+0 ~1 -0 >0 ?0");
+        for at in [
+            ParentRef::System,
+            ParentRef::Container {
+                id: "c:svc".to_owned(),
+            },
+            group("c:svc", ""),
+            group("c:svc", "svc"),
+            group("c:svc", "svc/a"),
+            node("t:A", NodeKind::Type, "svc/a/x.toy"),
+        ] {
+            assert_eq!(mark(&d, &at), one, "{at:?}");
+            assert_eq!(file_mark(&d, &at), marked("+0 ~0 -0 ?0"));
+        }
+        assert_eq!(d.parents.len(), 6);
+        // Both sides are whole.
+        let n = &d.nodes[0];
+        assert_eq!(n.base, n.compare);
+        assert_eq!(n.base.as_ref().unwrap().container.as_deref(), Some("c:svc"));
+    }
+}
+
+/// Approvals, tickets and pull requests are listed and mark nothing, whichever way they change,
+/// also in an annotation that holds nothing else.
+#[test]
+fn meaning_bookkeeping_is_listed_only() {
+    let code = ("svc/a/x.toy", MEANT);
+    let approval = |status: &str, date: &str| {
+        format!(
+            r#""approvals": {{ "arch": {{ "status": "{status}", "by": "a@b.c", "date": "{date}" }} }}"#
+        )
+    };
+    let first = format!("{{ {} }}", approval("approved", "2026-01-01"));
+    let later = format!("{{ {} }}", approval("approved", "2026-02-02"));
+    let refused = format!("{{ {} }}", approval("changes_requested", "2026-01-01"));
+    let tickets = r#"{ "links": { "tickets": ["AB-1"] } }"#;
+    let prs = r#"{ "links": { "prs": ["https://example.com/1"] } }"#;
+    for (name, old, new, fields) in [
+        ("first", None, Some(first.as_str()), "approvals"),
+        (
+            "date",
+            Some(first.as_str()),
+            Some(later.as_str()),
+            "approvals",
+        ),
+        (
+            "status",
+            Some(first.as_str()),
+            Some(refused.as_str()),
+            "approvals",
+        ),
+        ("gone", Some(first.as_str()), None, "approvals"),
+        ("tickets", None, Some(tickets), "tickets"),
+        ("prs", Some(tickets), Some(prs), "tickets prs"),
+    ] {
+        let file =
+            |a: Option<&str>| module(&a.map(|a| ("t:A#m", a)).into_iter().collect::<Vec<_>>());
+        let (old, new) = (file(old), file(new));
+        let d = diff_branches(
+            &format!("diff-bookkeeping-{name}"),
+            &[code, (MODULE, &old)],
+            &[code, (MODULE, &new)],
+        );
+        assert_eq!(
+            annotation_lines(&d),
+            [format!("bookkeeping t:A#m {fields} in both")]
+        );
+        assert_eq!(declared(&d.summary.annotations), "+0 ~0 -0 =1 ?0");
+        assert!(d.nodes.is_empty() && d.parents.is_empty(), "{name}");
+    }
+    // With a description beside it, the node is marked, and the approval is still named.
+    let new = module(&[(
+        "t:A#m",
+        &format!(
+            r#"{{ "description": "d", {} }}"#,
+            approval("approved", "2026-01-01")
+        ),
+    )]);
+    let none = module(&[]);
+    let d = diff_branches(
+        "diff-bookkeeping-beside",
+        &[code, (MODULE, &none)],
+        &[code, (MODULE, &new)],
+    );
+    assert_eq!(
+        annotation_lines(&d),
+        ["added t:A#m description approvals in both"]
+    );
+    assert_eq!(lines(&d), ["modified t:A#m svc/a/x.toy meaning"]);
+    // An empty annotation says nothing.
+    let empty = module(&[("t:A#m", "{}")]);
+    let d = diff_branches(
+        "diff-bookkeeping-empty",
+        &[code, (MODULE, &none)],
+        &[code, (MODULE, &empty)],
+    );
+    assert!(d.annotations.is_empty() && d.nodes.is_empty());
+}
+
+/// What the annotation change adds to a definition whose code changed, moved, was renamed, came
+/// or went, or cannot be compared.
+#[test]
+fn meaning_beside_a_change_in_the_code() {
+    let said = |text: &str, ids: &[&str]| {
+        let a = format!(r#"{{ "description": "{text}" }}"#);
+        module(&ids.iter().map(|id| (*id, a.as_str())).collect::<Vec<_>>())
+    };
+    let run = |name: &str, old: (&str, &str), new: (&str, &str), ids: [&[&str]; 2]| {
+        let (o, n) = (said("old", ids[0]), said("new", ids[1]));
+        let d = diff_branches(name, &[old, (MODULE, &o)], &[new, (MODULE, &n)]);
+        (lines(&d), annotation_lines(&d))
+    };
+    // Its body changed too, and one beside it did not.
+    let edited = MEANT.replace("body=1", "body=9");
+    let (nodes, listed) = run(
+        "diff-meaning-body",
+        ("a.toy", MEANT),
+        ("a.toy", &edited),
+        [&["t:A#m", "t:A#n"], &["t:A#m", "t:A#n"]],
+    );
+    assert_eq!(
+        nodes,
+        [
+            "modified t:A#m a.toy body meaning",
+            "modified t:A#n a.toy meaning"
+        ]
+    );
+    assert_eq!(listed.len(), 2);
+    // It moved: then more than its place changed. The two that only moved still only moved.
+    let (nodes, _) = run(
+        "diff-meaning-moved",
+        ("a.toy", MEANT),
+        ("b.toy", MEANT),
+        [&["t:A#m"], &["t:A#m"]],
+    );
+    assert_eq!(
+        nodes,
+        [
+            "renamed t:A a.toy => b.toy",
+            "modified t:A#m a.toy => b.toy meaning",
+            "renamed t:A#n a.toy => b.toy",
+        ]
+    );
+    // It came, or went: the annotation came or went with it, which the node says already.
+    let without = "type t:A A pub 9 body=a\nfn t:A#n n pub 9 n() parent=t:A body=2\n";
+    let (nodes, listed) = run(
+        "diff-meaning-added",
+        ("a.toy", without),
+        ("a.toy", MEANT),
+        [&[], &["t:A#m"]],
+    );
+    assert_eq!(nodes, ["added t:A#m => a.toy"]);
+    assert_eq!(listed, ["added t:A#m description in compare"]);
+    // Its code cannot be compared, but its annotation can.
+    let broken = format!("{}oops x\n", without);
+    let (nodes, listed) = run(
+        "diff-meaning-flagged",
+        ("a.toy", MEANT),
+        ("a.toy", &broken),
+        [&["t:A#m"], &["t:A#m"]],
+    );
+    assert_eq!(nodes, ["not_comparable t:A#m a.toy => meaning (flagged)"]);
+    assert_eq!(listed, ["modified t:A#m description in base"]);
+    let broken = format!("{}oops x\n", without.replace("body=a", "body=b"));
+    let (nodes, _) = run(
+        "diff-meaning-flagged-both",
+        ("a.toy", MEANT),
+        ("a.toy", &broken),
+        [&["t:A"], &["t:A"]],
+    );
+    assert_eq!(
+        nodes,
+        [
+            "modified t:A a.toy meaning (flagged)",
+            "not_comparable t:A#m a.toy => (flagged)"
+        ]
+    );
+    // About nothing that is there: listed, and marks nothing.
+    let (nodes, listed) = run(
+        "diff-meaning-orphan",
+        ("a.toy", MEANT),
+        ("a.toy", MEANT),
+        [&["t:Gone"], &["t:Gone"]],
+    );
+    assert_eq!(nodes, Vec::<String>::new());
+    assert_eq!(listed, ["modified t:Gone description in none"]);
+}
+
+/// An annotation follows the definition it is about to its new name, and one left behind under
+/// the old name is about nothing.
+#[test]
+fn meaning_follows_a_rename() {
+    let before = "type t:A A pub 9 body=a\nfn t:A#m m pub 9 m() parent=t:A body=1\n";
+    let after = "type t:A A pub 9 body=a\nfn t:A#z z pub 9 z() parent=t:A body=1\n";
+    let run = |name: &str, old: &[(&str, &str)], new: &[(&str, &str)]| {
+        let (old, new) = (module(old), module(new));
+        let d = diff_branches(
+            name,
+            &[("a.toy", before), (MODULE, &old)],
+            &[("a.toy", after), (MODULE, &new)],
+        );
+        (lines(&d), annotation_lines(&d))
+    };
+    let (one, two) = (r#"{ "description": "1" }"#, r#"{ "description": "2" }"#);
+    let plain = "renamed t:A#z a.toy was t:A#m by parent";
+    let meant = format!("{plain} meaning");
+    let got = run("diff-follow-same", &[("t:A#m", one)], &[("t:A#z", one)]);
+    assert_eq!(got, (vec![plain.to_owned()], vec![]));
+    let got = run("diff-follow-new", &[("t:A#m", one)], &[("t:A#z", two)]);
+    let listed = "modified t:A#z was t:A#m description in both";
+    assert_eq!(got, (vec![meant.clone()], vec![listed.to_owned()]));
+    // It stayed under the old id: the definition has lost it.
+    let got = run("diff-follow-left", &[("t:A#m", one)], &[("t:A#m", one)]);
+    let listed = "removed t:A#z was t:A#m description in both";
+    assert_eq!(got, (vec![meant.clone()], vec![listed.to_owned()]));
+    // Written under the new id before the code had it: the definition gains it.
+    let got = run("diff-follow-early", &[("t:A#z", one)], &[("t:A#z", one)]);
+    let listed = "added t:A#z was t:A#m description in both";
+    assert_eq!(got, (vec![meant], vec![listed.to_owned()]));
+    // The one left behind changed too, which marks nothing more.
+    let got = run(
+        "diff-follow-both",
+        &[("t:A#m", one)],
+        &[("t:A#m", two), ("t:A#z", one)],
+    );
+    let listed = "modified t:A#m description in base";
+    assert_eq!(got, (vec![plain.to_owned()], vec![listed.to_owned()]));
+    // The mirror of it: one that was there early, for nothing, is no longer what it says.
+    let got = run(
+        "diff-follow-over",
+        &[("t:A#m", one), ("t:A#z", two)],
+        &[("t:A#z", one)],
+    );
+    let listed = "modified t:A#z description in compare";
+    assert_eq!(got, (vec![plain.to_owned()], vec![listed.to_owned()]));
+}
+
+/// A definition renamed at two paths still has one annotation, listed once.
+#[test]
+fn meaning_of_a_rename_at_two_paths_is_listed_once() {
+    let file = |t: &str, name: &str| {
+        format!("type {t} T pub 9 body=a\nfn t:A#{name} {name} pub 9 {name}() parent={t} body=1\n")
+    };
+    let (old, new) = (
+        module(&[("t:A#m", r#"{ "description": "1" }"#)]),
+        module(&[("t:A#z", r#"{ "description": "2" }"#)]),
+    );
+    let d = diff_branches(
+        "diff-follow-twice",
+        &[
+            ("a.toy", &file("t:P", "m")),
+            ("b.toy", &file("t:Q", "m")),
+            (MODULE, &old),
+        ],
+        &[
+            ("a.toy", &file("t:P", "z")),
+            ("b.toy", &file("t:Q", "z")),
+            (MODULE, &new),
+        ],
+    );
+    assert_eq!(
+        annotation_lines(&d),
+        ["modified t:A#z was t:A#m description in both"]
+    );
+    assert_eq!(
+        lines(&d),
+        [
+            "renamed t:A#z a.toy was t:A#m by parent meaning",
+            "renamed t:A#z b.toy was t:A#m by parent meaning",
+        ]
+    );
+}
+
+/// A definition at several paths is marked at each that has it on both sides.
+#[test]
+fn meaning_marks_every_place() {
+    let (old, new) = (
+        module(&[("t:A", r#"{ "tags": ["x"] }"#)]),
+        module(&[("t:A", r#"{ "tags": ["y"] }"#)]),
+    );
+    let d = diff_branches(
+        "diff-meaning-places",
+        &[
+            ("a.toy", MEANT),
+            ("b.toy", MEANT),
+            ("c.toy", MEANT),
+            (MODULE, &old),
+        ],
+        &[
+            ("a.toy", MEANT),
+            ("b.toy", &format!("{MEANT}import x\n")),
+            ("d.toy", "type t:A A pub 9 body=a\n"),
+            (MODULE, &new),
+        ],
+    );
+    let of_a: Vec<String> = lines(&d)
+        .into_iter()
+        .filter(|l| l.split(' ').nth(1) == Some("t:A"))
+        .collect();
+    assert_eq!(
+        of_a,
+        [
+            "modified t:A a.toy meaning",
+            "modified t:A b.toy meaning",
+            "modified t:A c.toy => d.toy meaning",
+        ]
+    );
+}
+
+#[test]
+fn meaning_of_the_system_compares_by_id() {
+    let old = r#"{
+        "actors": [{ "id": "sys:u", "label": "User" }, { "id": "sys:gone", "label": "G" }],
+        "external": [{ "id": "ext:p", "label": "Pay" }],
+        "containers": [
+            { "id": "c:a", "label": "A", "paths": ["a/**"] },
+            { "id": "c:b", "label": "B", "kind": "service" },
+            { "id": "c:same", "label": "Same" }
+        ],
+        "infra": [{ "id": "infra:db", "label": "Db", "kind": "database" }],
+        "edges": [
+            { "from": "c:a", "to": "infra:db", "relation": "reads" },
+            { "from": "c:b", "to": "infra:db", "relation": "uses" }
+        ]
+    }"#;
+    let new = r#"{
+        "actors": [{ "id": "sys:u", "label": "Buyer" }],
+        "external": [{ "id": "ext:p", "label": "Pay" }, { "id": "ext:q", "label": "Q" }],
+        "containers": [
+            { "id": "c:same", "label": "Same" },
+            { "id": "c:a", "label": "A", "paths": ["a/**", "z/**"] },
+            { "id": "c:b", "label": "Bee", "kind": "worker" }
+        ],
+        "infra": [{ "id": "infra:db", "label": "Db", "kind": "cache" }],
+        "edges": [
+            { "from": "c:b", "to": "infra:db", "relation": "uses" },
+            { "from": "c:a", "to": "infra:db", "relation": "writes" }
+        ]
+    }"#;
+    let at = ".arch/system.json";
+    let d = diff_branches("diff-system", &[(at, old)], &[(at, new)]);
+    assert_eq!(
+        system_lines(&d),
+        [
+            "removed actor sys:gone",
+            "modified actor sys:u label",
+            "added external ext:q",
+            "modified container c:a paths",
+            "modified container c:b label kind",
+            "modified infra infra:db kind",
+            "removed relation c:a-reads-infra:db",
+            "added relation c:a-writes-infra:db",
+        ]
+    );
+    assert_eq!(declared(&d.summary.system), "+2 ~4 -2 =0 ?0");
+    // The entries are what Level 0 holds.
+    assert_eq!(d.parents.len(), 1);
+    assert_eq!(mark(&d, &ParentRef::System), marked("+0 ~0 -0 >0 ?0"));
+}
+
+/// Two actors with one id both show on Level 0, so a change in the second is one. Of two
+/// containers with one id only the first has a box.
+#[test]
+fn meaning_of_the_system_with_repeated_ids() {
+    let system = |second: &str| {
+        format!(
+            r#"{{
+                "actors": [{{ "id": "u", "label": "One" }}, {{ "id": "u", "label": "{second}" }}],
+                "containers": [{{ "id": "c", "label": "One" }}, {{ "id": "c", "label": "{second}" }}]
+            }}"#
+        )
+    };
+    let at = ".arch/system.json";
+    let d = diff_branches(
+        "diff-system-repeated",
+        &[(at, &system("Two"))],
+        &[(at, &system("Three"))],
+    );
+    assert_eq!(system_lines(&d), ["modified actor u label"]);
+    // A change in the first of them is one too.
+    let first = |label: &str| {
+        format!(
+            r#"{{ "actors": [{{ "id": "u", "label": "{label}" }}, {{ "id": "u", "label": "Two" }}] }}"#
+        )
+    };
+    let d = diff_branches(
+        "diff-system-repeated-first",
+        &[(at, &first("One"))],
+        &[(at, &first("Uno"))],
+    );
+    assert_eq!(system_lines(&d), ["modified actor u label"]);
+}
+
+/// What a file that cannot be used on one side declared is not comparable there, in either
+/// direction, and marks nothing; what the other files say is still compared.
+#[test]
+fn meaning_file_unreadable_is_not_comparable() {
+    let code = ("a.toy", MEANT);
+    let one = |text: &str| format!(r#"{{ "description": "{text}" }}"#);
+    let flows = one_flow("f", API, &["a>b"]);
+    let whole = format!(
+        r#"{{ "module": "m", "annotations": {{ "t:A#m": {} }}, "flows": [{flows}] }}"#,
+        one("x")
+    );
+    let stays = [
+        module(&[("t:A#n", &one("old"))]),
+        module(&[("t:A#n", &one("new"))]),
+    ];
+    let broken = whole.replacen("\"module\"", "\"modul\"", 1);
+    let system = ".arch/system.json";
+    let base = [
+        code,
+        ("p/.arch.json", whole.as_str()),
+        ("q/.arch.json", &stays[0]),
+        (system, SVC),
+    ];
+    let compare = [
+        code,
+        ("p/.arch.json", broken.as_str()),
+        ("q/.arch.json", &stays[1]),
+        (system, "{"),
+    ];
+    for (name, base, compare) in [
+        ("diff-unreadable", base, compare),
+        ("diff-unreadable-back", compare, base),
+    ] {
+        let d = diff_branches(name, &base, &compare);
+        assert_eq!(
+            annotation_lines(&d),
+            [
+                "not_comparable t:A#m (unreadable) in both",
+                "modified t:A#n description in both"
+            ]
+        );
+        assert_eq!(flow_lines(&d), ["not_comparable f (unreadable)"]);
+        assert_eq!(
+            system_lines(&d),
+            ["not_comparable container c:svc (unreadable)"]
+        );
+        assert_eq!(lines(&d), ["modified t:A#n a.toy meaning"]);
+        assert_eq!(declared(&d.summary.annotations), "+0 ~1 -0 =0 ?1");
+        assert_eq!(declared(&d.summary.system), "+0 ~0 -0 =0 ?1");
+        // Each side names its own broken files.
+        let broken_side = [&d.problems, &d.base_problems];
+        let named = broken_side.map(|problems| {
+            let file =
+                |p: &Problem| matches!(p, Problem::File { path, .. } if path == "p/.arch.json");
+            (problems.total, problems.items.iter().any(file))
+        });
+        let want = [(2, true), (0, false)];
+        assert_eq!(
+            named,
+            if name == "diff-unreadable" {
+                want
+            } else {
+                [want[1], want[0]]
+            }
+        );
+    }
+    // The same file broken on both sides: nothing is known of it, and nothing is said.
+    let both = [code, ("p/.arch.json", broken.as_str())];
+    let d = diff_branches("diff-unreadable-both", &both, &both);
+    assert!(d.annotations.is_empty() && d.flows.is_empty());
+}
+
+/// What moved into a file that cannot be read is not said to be removed. A file that neither side
+/// can read casts no doubt on the rest.
+#[test]
+fn meaning_that_may_have_moved_is_not_comparable() {
+    let code = ("a.toy", MEANT);
+    let said = module(&[("t:A#m", r#"{ "description": "x" }"#)]);
+    let d = diff_branches(
+        "diff-meaning-may-move",
+        &[code, ("p/.arch.json", &said)],
+        &[code, ("q/.arch.json", "{")],
+    );
+    assert_eq!(
+        annotation_lines(&d),
+        ["not_comparable t:A#m (may_have_moved) in both"]
+    );
+    assert!(d.nodes.is_empty());
+    let d = diff_branches(
+        "diff-meaning-old-doubt",
+        &[code, ("p/.arch.json", &said), ("q/.arch.json", "{")],
+        &[code, ("q/.arch.json", "{")],
+    );
+    assert_eq!(annotation_lines(&d), ["removed t:A#m description in both"]);
+    // An annotation cannot be in a flow file, so a broken one is no reason to doubt.
+    let d = diff_branches(
+        "diff-meaning-flow-doubt",
+        &[code, ("p/.arch.json", &said)],
+        &[code, (FLOWS, "{")],
+    );
+    assert_eq!(annotation_lines(&d), ["removed t:A#m description in both"]);
+    // Two files annotate one node. The first counts, and once it cannot be read the second does,
+    // which says nothing of the first.
+    let other = module(&[("t:A#m", r#"{ "description": "second" }"#)]);
+    let d = diff_branches(
+        "diff-meaning-second",
+        &[code, ("p/.arch.json", &said), ("q/.arch.json", &other)],
+        &[code, ("p/.arch.json", "{"), ("q/.arch.json", &other)],
+    );
+    assert_eq!(
+        annotation_lines(&d),
+        ["not_comparable t:A#m (unreadable) in both"]
+    );
+}
+
+/// The working tree's meaning is what was on disk, on either side.
+#[test]
+fn meaning_against_worktree_either_way() {
+    let old = module(&[("t:A#m", r#"{ "description": "old" }"#)]);
+    let files = [("a.toy", MEANT), (MODULE, old.as_str())];
+    let dir = repo("diff-meaning-worktree", &files, &files);
+    let new = module(&[("t:A#m", r#"{ "description": "new" }"#)]);
+    write(&dir, MODULE, &new);
+    let handle = open(&dir);
+    let mut idx = Index::open(folder("diff-meaning-worktree")).unwrap();
+    let main = branch("main");
+    for source in [&main, &Source::Worktree] {
+        index_with(&mut idx, &handle, source, &registry());
+    }
+    for (source, base) in [(&Source::Worktree, &main), (&main, &Source::Worktree)] {
+        let d = diff_of(&dir, &mut idx, source, base);
+        assert_eq!(lines(&d), ["modified t:A#m a.toy meaning"]);
+        assert_eq!(annotation_lines(&d), ["modified t:A#m description in both"]);
+    }
+}
+
+// ---------------------------------------------------------------------- Level 1
+
+/// `main` with counts against `base`, both indexed afresh, and the diff of the two.
+fn level1_of(name: &str, base: &[File<'_>], compare: &[File<'_>]) -> (Level1, Diff) {
+    let d = diff_branches(name, base, compare);
+    let handle = open(&support::root().join(name));
+    let mut idx = Index::open(folder(name)).unwrap();
+    let (main, base) = (branch("main"), branch("base"));
+    for source in [&main, &base] {
+        index_with(&mut idx, &handle, source, &registry());
+    }
+    let mut cache = QueryCache::new();
+    let mut q = Query::new(&mut idx, &handle, &mut cache);
+    let with = q.level1_with_changes(&main, &base).unwrap();
+    // Without the counts, it is the plain answer, which has none.
+    let plain = q.level1(&main, Some(&base)).unwrap();
+    let text = serde_json::to_string(&plain).unwrap();
+    assert!(!text.contains("changes"), "{text}");
+    let mut without = with.clone();
+    without.changes = None;
+    without.more.iter_mut().for_each(|m| m.changes = None);
+    without.containers.iter_mut().for_each(|c| c.changes = None);
+    assert_eq!(without, plain);
+    (with, d)
+}
+
+/// Every box has the counts its parent in the diff has, the folded ones theirs added up, and the
+/// whole answer the summary.
+#[test]
+fn level1_badges_match_the_diff() {
+    let system = |label: &str| {
+        let each: Vec<String> = (0..34)
+            .map(|i| {
+                let label = if i == 3 { label } else { "C" };
+                format!(r#"{{ "id": "c:{i:02}", "label": "{label}", "paths": ["d{i:02}/**"] }}"#)
+            })
+            .collect();
+        format!(r#"{{ "containers": [{}] }}"#, each.join(", "))
+    };
+    // Containers 0 to 32 hold fewer types each, so the last ones fold; 33 holds nothing.
+    let files = |edit: bool| -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = (0..33)
+            .map(|i| {
+                let types: Vec<String> = (0..40 - i)
+                    .map(|n| {
+                        let body = if edit && n == 0 && i % 2 == 0 {
+                            "new"
+                        } else {
+                            "old"
+                        };
+                        format!("type t:T{i}x{n} T{i}x{n} pub 1 body={body}")
+                    })
+                    .collect();
+                (format!("d{i:02}/f.toy"), types.join("\n") + "\n")
+            })
+            .collect();
+        let free = if edit { "1" } else { "2" };
+        out.push((
+            "free.toy".to_owned(),
+            format!("type t:F F pub 1 body={free}\n"),
+        ));
+        out.push((
+            ".arch/system.json".to_owned(),
+            system(if edit { "New" } else { "Old" }),
+        ));
+        out
+    };
+    let (old, new) = (files(false), files(true));
+    fn of(v: &[(String, String)]) -> Vec<File<'_>> {
+        v.iter().map(|(p, t)| (p.as_str(), t.as_str())).collect()
+    }
+    let (l, d) = level1_of("diff-level1", &of(&old), &of(&new));
+    assert_eq!(l.changes, Some(d.summary));
+    assert_eq!(counts(&d.summary.nodes), "+0 ~18 -0 >0 ?0");
+    let of_container = |id: &str| {
+        let at = ParentRef::Container { id: id.to_owned() };
+        d.parents.iter().find(|p| p.at == at)
+    };
+    assert_eq!(l.containers.len(), 30);
+    let mut left = d.summary.nodes.modified;
+    let mut left_files = d.summary.files.modified;
+    for b in &l.containers {
+        let c = b.changes.as_ref().expect("counts on every box");
+        match of_container(&b.id) {
+            Some(p) => {
+                assert_eq!((c.nodes, c.files), (p.counts, p.files), "{}", b.id);
+                assert!(c.contains_changes);
+            }
+            None => {
+                assert_eq!((c.nodes, c.files), Default::default(), "{}", b.id);
+                assert!(!c.contains_changes);
+            }
+        }
+        let own = (b.id == "c:03").then_some("modified".to_owned());
+        assert_eq!(c.entry.map(word), own, "{}", b.id);
+        left -= c.nodes.modified;
+        left_files -= c.files.modified;
+    }
+    assert!(l.containers.iter().any(|b| b.unassigned));
+    let more = l.more.as_ref().unwrap();
+    let folded = more.changes.as_ref().unwrap();
+    assert!(left > 0 && folded.contains_changes, "{folded:?}");
+    assert_eq!(
+        (folded.nodes.modified, folded.files.modified),
+        (left, left_files)
+    );
+
+    // Nothing changed: the counts are there, and all zero.
+    let (l, _) = level1_of("diff-level1-same", &of(&old), &of(&old));
+    assert_eq!(l.changes, Some(Default::default()));
+    for b in &l.containers {
+        assert_eq!(b.changes, Some(Default::default()));
+    }
+    let json = serde_json::to_value(&l.containers[0]).unwrap();
+    assert_eq!(
+        json["changes"],
+        serde_json::json!({
+            "nodes": { "added": 0, "modified": 0, "removed": 0, "renamed": 0, "notComparable": 0 },
+            "files": { "added": 0, "modified": 0, "removed": 0, "notComparable": 0 },
+            "containsChanges": false,
+            "entry": null
+        })
+    );
+}
+
+/// A changed file no container claims, which could not be indexed and is the only one of its kind,
+/// has no box to be on: it is in the whole answer, and not taken for a folded container's.
+#[test]
+fn level1_unclaimed_file_without_a_box_is_in_the_summary_only() {
+    let each: Vec<String> = (0..31)
+        .map(|i| format!(r#"{{ "id": "c:{i:02}", "label": "C", "paths": ["d{i:02}/**"] }}"#))
+        .collect();
+    let system = format!(r#"{{ "containers": [{}] }}"#, each.join(", "));
+    let files = [
+        (".arch/system.json", system.as_str()),
+        ("d00/a.toy", "type t:A A pub 1\n"),
+    ];
+    let big = huge("type t:B B pub 1\n");
+    let (l, d) = level1_of(
+        "diff-level1-no-box",
+        &files,
+        &[files[0], files[1], ("free.toy", &big)],
+    );
+    assert_eq!(file_counts(&d.summary.files), "+1 ~0 -0 ?1");
+    assert_eq!(l.changes, Some(d.summary));
+    assert!(l.containers.iter().all(|b| !b.unassigned));
+    assert_eq!(l.more.unwrap().changes, Some(Default::default()));
+}
+
+/// A container that takes the Unassigned box's id has no box, and its change is not that box's.
+#[test]
+fn level1_unassigned_box_is_not_a_containers_entry() {
+    let system = |label: &str| {
+        format!(r#"{{ "containers": [{{ "id": "unassigned", "label": "{label}" }}] }}"#)
+    };
+    let (old, new) = (system("Old"), system("New"));
+    let code = ("a.toy", "type t:A A pub 1\n");
+    let (l, d) = level1_of(
+        "diff-level1-reserved",
+        &[code, (".arch/system.json", &old)],
+        &[code, (".arch/system.json", &new)],
+    );
+    assert_eq!(system_lines(&d), ["modified container unassigned label"]);
+    assert!(l.containers[0].unassigned);
+    assert_eq!(l.containers[0].changes, Some(Default::default()));
 }
