@@ -10,8 +10,8 @@ use rusqlite::{Connection, OptionalExtension as _, params};
 use crate::extract::extension;
 
 use super::query::{Checked, NEXT_HOLDER, StoredTree, blob_at, stored_tree};
-use super::store::{Counts, summary_checksum};
-use super::{IndexError, lists};
+use super::store::{Counts, load, summary_checksum};
+use super::{IndexError, StoredOutcome, lists};
 
 /// A path whose content differs between two lists, and which of them hold it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -123,6 +123,34 @@ pub(crate) fn listed_file(
     blob_at(conn, list, path)?
         .map(|blob_id| stored_tree(conn, checked, blob_id))
         .transpose()
+}
+
+/// Why nothing, or not everything, in a stored file is known.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NotFullyRead {
+    /// Its pack could not extract anything.
+    Failed,
+    /// It has a problem.
+    Flagged,
+}
+
+/// Whether stored file `blob_id`, loaded whole and checked, was not fully read, and roughly the
+/// bytes that took.
+pub(crate) fn not_fully_read(
+    conn: &Connection,
+    checked: &mut Checked,
+    blob_id: i64,
+) -> Result<(Option<NotFullyRead>, usize), IndexError> {
+    #[cfg(test)]
+    super::query::counters::LOADS.with(|n| n.set(n.get() + 1));
+    let loaded = load(conn, blob_id, checked)?.ok_or_else(|| IndexError::Damaged {
+        message: format!("a list points at stored file {blob_id}, which is missing"),
+    })?;
+    let why = match &loaded.outcome {
+        StoredOutcome::Failed(_) => Some(NotFullyRead::Failed),
+        StoredOutcome::Extracted(x) => (!x.problems.is_empty()).then_some(NotFullyRead::Flagged),
+    };
+    Ok((why, loaded.bytes))
 }
 
 /// For each of `ids`, whether list `list` holds a definition with that id at any path. Reads

@@ -887,6 +887,39 @@ kept.
 **Not measured:** Linux; a quiet machine; real Java repositories; a changed file in neither list, such
 as a README, which has the paths of both lists read once between two commits.
 
+### Validation (measured 2026-12-24)
+
+`Query::validate` over the corpus above (50,000 files, 1,000,000 definitions, 4,000 flow steps), with
+each file declaring its package as Java's do, and 1,000 more annotations.
+`crates/arch-core/tests/query_bench.rs::validation_at_scale`, release build, toy pack. Cold and warm
+are 15 samples each, as for diffs; with 15 samples the p99 is the largest. Times in ms, p50 / p99 /
+max. Load average 4.8 before and 2.8 after.
+
+| What is missing | Base | Findings | Cold | Warm | Most memory, MB |
+|---|---|---|---|---|---|
+| Nothing | none | 0 | 99.5 / 494.1 / 494.1 | 36.6 / 39.1 / 39.1 | 3.2 |
+| Nothing | given | 0 | 166.8 / 175.8 / 175.8 | 37.1 / 42.6 / 42.6 | 5.3 |
+| 1,000 annotated ids | none | 1,080 | 1405.5 / 1752.6 / 1752.6 | 1172.1 / 1266.4 / 1266.4 | 21.5 |
+| The same, renamed in 500 files | given | 1,080 | 1570.7 / 1614.0 / 1614.0 | 1264.5 / 1299.3 / 1299.3 | 32.4 |
+| The same, `WORKTREE` | given | 1,080 | 2412.2 / 2807.1 / 2807.1 | 1829.0 / 1867.6 / 1867.6 | 29.3 |
+| 1,000 ids, no file declares a package | none | 1,080 | 1399.1 / 1618.9 / 1618.9 | 1154.2 / 1180.6 / 1180.6 | 21.5 |
+| 1,000 ids, all files in one package | none | 1,080 | 1415.1 / 1541.8 / 1541.8 | 1170.9 / 2071.6 / 2071.6 | 21.5 |
+| 16 MiB of four-letter ids | none | 612,000 | 2697.3 / 2907.8 / 2907.8 | 1920.7 / 2124.0 / 2124.0 | 180.6 |
+
+On the Spring sample (`crates/arch-lang-java/tests/validate.rs::time_on_the_sample`, `WORKTREE`, load
+average 4.3 after), cold / warm p50: nothing missing 1.5 / 0.05 ms, and 2.4 / 0.1 with a base; one
+method renamed 2.4 / 0.8 ms, and 3.9 / 1.6 with a base.
+
+**Reading the figures:**
+
+- With nothing missing, a report looks up the ids and reads no stored file.
+- With one id missing or a thousand, every stored file is read to find those that were not fully read:
+  about 1.1 s for a million definitions, on each call, since nothing is kept. No file was past the
+  1 GiB limit in any row.
+- SQLite held up to 10.3 MB more.
+
+**Not measured:** Linux; real Java repositories; a repository past the 1 GiB limit at this size.
+
 ## Resource budget (revised)
 
 | Item | Target |

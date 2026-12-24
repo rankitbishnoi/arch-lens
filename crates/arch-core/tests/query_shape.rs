@@ -11,20 +11,22 @@ mod support;
 
 use arch_core::query::{
     Diff, FlowSlice, GroupScreen, Level1, MembersScreen, Page, ScreenRef, SearchResults, Snapshots,
-    TicketNodes,
+    TicketNodes, Validation,
 };
 use serde_json::Value;
 use support::index::branch;
 use support::meaning::{indexed, with_query};
 
 /// Every object key under `value` that is not camelCase, with where it was found. The keys of
-/// maps keyed by node id (`annotations`) are ids, not field names, so they are not looked at;
+/// maps keyed by node id (`annotations`, `missing`) are ids, not field names, so they are not looked at;
 /// their values are.
 fn snake_keys(value: &Value, at: &str, out: &mut Vec<String>) {
     match value {
         Value::Object(map) => {
             for (k, v) in map {
-                let ids = at.ends_with("/annotations") || at.ends_with("/properties");
+                let ids = ["/annotations", "/missing", "/properties"]
+                    .iter()
+                    .any(|map| at.ends_with(map));
                 if !ids && (k.contains('_') || k.starts_with(|c: char| c.is_ascii_uppercase())) {
                     out.push(format!("{at}/{k}"));
                 }
@@ -97,13 +99,19 @@ fn answers_are_camel_case_with_snake_case_values() {
             ("group", serde_json::to_value(&group).unwrap()),
             ("members", serde_json::to_value(&members).unwrap()),
             ("page", serde_json::to_value(&page).unwrap()),
+            (
+                "validate",
+                serde_json::to_value(q.validate(&main, None).unwrap()).unwrap(),
+            ),
         ]
     });
     for (name, value) in &answers {
         let mut bad = Vec::new();
         snake_keys(value, "", &mut bad);
         assert!(bad.is_empty(), "{name}: {bad:?}");
-        for key in ["status", "kind", "flowType", "change", "box", "presence"] {
+        for key in [
+            "status", "kind", "flowType", "change", "box", "presence", "state", "reason",
+        ] {
             let mut values = Vec::new();
             values_of(value, key, &mut values);
             for v in values {
@@ -161,6 +169,10 @@ fn schemas_have_no_snake_case_properties() {
         (
             "Diff",
             serde_json::to_value(schemars::schema_for!(Diff)).unwrap(),
+        ),
+        (
+            "Validation",
+            serde_json::to_value(schemars::schema_for!(Validation)).unwrap(),
         ),
         (
             "ScreenRef",

@@ -10,15 +10,20 @@ use xxhash_rust::xxh3::Xxh3;
 use crate::git_reader::{BlobId, FileEntry, PathFilter, ReaderHandle, Source};
 use crate::meaning_write::MAX_FILE_BYTES;
 use crate::schema::{
-    Annotation, FileKind, Flow, MeaningFile, SystemFile, TicketKind, TicketRecord, parse_file,
+    Annotation, FileKind, Flow, MeaningFile, SchemaError, SystemFile, TicketKind, TicketRecord,
+    parse_file,
 };
-use crate::tickets::list::{ReadBudget, list_tickets_within};
+use crate::tickets::list::{NOT_UTF8, ReadBudget, list_tickets_within};
 use crate::tickets::{ListProblem, MAX_KEY_LEN, TICKETS_DIR};
 
 use super::{
-    Capped, MAX_CONTAINER_ID_BYTES, MAX_MEANING_BYTES, MAX_MEANING_FILES, MAX_PATTERN_BYTES,
-    MAX_PATTERNS, MAX_PROBLEMS, Problem, QueryError, UNASSIGNED,
+    Capped, FileError, MAX_CONTAINER_ID_BYTES, MAX_ERROR_TEXT, MAX_MEANING_BYTES,
+    MAX_MEANING_FILES, MAX_PATTERN_BYTES, MAX_PATTERNS, MAX_PROBLEMS, Problem, QueryError,
+    UNASSIGNED,
 };
+
+/// Where `system.json` is.
+pub(crate) const SYSTEM_FILE: &str = ".arch/system.json";
 
 /// One container's rule for claiming files.
 #[derive(Debug)]
@@ -63,8 +68,22 @@ pub(crate) struct Meaning {
     pub(crate) digest: u64,
     /// Problems: the files the budget left out first, then in reading order (`system.json`, its
     /// patterns, flow files, module files, tickets); at most [`MAX_PROBLEMS`].
-    pub(crate) problems: Capped<Problem>,
-    /// The meaning text read and the file paths kept, in bytes: what the cache counts.
+    pub(crate) problems: Capped<Arc<Problem>>,
+    /// The same without the files in `file_errors`, for an answer that lists those by themselves.
+    /// Each is shared with `problems` when both have it.
+    pub(crate) other_problems: Capped<Arc<Problem>>,
+    /// Every file of the six kinds that is there and cannot be used, in reading order, with
+    /// `config.json` and `approvers.json` last. No query uses those two, so what is wrong with
+    /// them is here only.
+    pub(crate) file_errors: Vec<FileError>,
+    /// Files anywhere in the source whose path is not UTF-8, so that none is read.
+    pub(crate) skipped_paths: u64,
+    /// How many files the budget left out.
+    pub(crate) files_left_out: u64,
+    /// How many flows were left out because an earlier one has their id.
+    pub(crate) flows_left_out: u64,
+    /// The meaning text read, the file paths kept and the text of `file_errors`, in bytes: what
+    /// the cache counts.
     pub(crate) bytes: usize,
 }
 
@@ -97,6 +116,47 @@ fn file_problem(path: &str, message: impl Into<String>) -> Problem {
     }
 }
 
+/// `text`, or its start and an ellipsis when it is longer than [`MAX_ERROR_TEXT`]: an error can
+/// repeat a key or a value of nearly 1 MiB, three times over.
+fn shortened(mut text: String) -> String {
+    if text.len() > MAX_ERROR_TEXT {
+        text.truncate(text.floor_char_boundary(MAX_ERROR_TEXT));
+        text.push('…');
+        text.shrink_to_fit();
+    }
+    text
+}
+
+/// A file that cannot be used: what every answer says of it, and the error in parts.
+type Broken = Box<(Problem, FileError)>;
+
+/// The file at `path` could not be read, or is not text.
+fn unreadable(path: &str, message: String) -> Broken {
+    let error = FileError {
+        path: path.to_owned(),
+        pointer: None,
+        field: None,
+        line: None,
+        column: None,
+        message: shortened(message.clone()),
+    };
+    Box::new((file_problem(path, message), error))
+}
+
+/// The file at `path` does not match its schema.
+fn not_its_schema(path: &str, e: SchemaError) -> Broken {
+    let problem = file_problem(path, e.to_string());
+    let error = FileError {
+        path: path.to_owned(),
+        pointer: (!e.message.starts_with(NOT_UTF8)).then(|| shortened(e.location)),
+        field: e.field.map(shortened),
+        line: e.position.map(|p| p.line as u64),
+        column: e.position.map(|p| p.column as u64),
+        message: shortened(e.message),
+    };
+    Box::new((problem, error))
+}
+
 /// Whether the ticket record at `path` is named for `id`: `.arch/tickets/<id>.json`.
 fn named_for(path: &str, id: &str) -> bool {
     path.strip_prefix(TICKETS_DIR)
@@ -119,13 +179,13 @@ fn read_file(
     kind: FileKind,
     budget: &mut ReadBudget,
     seen: &mut Xxh3,
-) -> Result<MeaningFile, Problem> {
+) -> Result<MeaningFile, Broken> {
     let path = entry.path();
     hash_text(seen, path);
     let (_, content): (BlobId, Vec<u8>) =
         handle.read_at_most(entry, MAX_FILE_BYTES).map_err(|e| {
             seen.update(&[0]);
-            file_problem(path, e.to_string())
+            unreadable(path, e.to_string())
         })?;
     seen.update(&[1]);
     seen.update(&(content.len() as u64).to_le_bytes());
@@ -133,8 +193,14 @@ fn read_file(
     // The path is kept with what the file declares, so it counts too.
     budget.spend(content.len().saturating_add(path.len()));
     let text = String::from_utf8(content)
-        .map_err(|e| file_problem(path, format!("not UTF-8 text: {}", e.utf8_error())))?;
-    parse_file(kind, path.as_ref(), &text).map_err(|e| file_problem(path, e.to_string()))
+        .map_err(|e| unreadable(path, format!("{NOT_UTF8}: {}", e.utf8_error())))?;
+    parse_file(kind, path.as_ref(), &text).map_err(|e| not_its_schema(path, e))
+}
+
+/// Those of `entries` that hold a meaning file of `kind`.
+fn of_kind(entries: &[FileEntry], kind: FileKind) -> impl Iterator<Item = &FileEntry> {
+    let is_kind = move |e: &&FileEntry| FileKind::detect(e.path()) == Some(kind);
+    entries.iter().filter(is_kind)
 }
 
 /// The entries directly in `dir` that hold a meaning file of `kind`, in path order.
@@ -169,14 +235,15 @@ impl Meaning {
         let mut budget = ReadBudget::new(max_files(), MAX_MEANING_BYTES);
 
         let mut seen = Xxh3::new();
-        for entry in entries_in(handle, source, ".arch", FileKind::System)? {
+        let top = handle.files_in_dir(source, ".arch")?.entries;
+        for entry in of_kind(&top, FileKind::System) {
             if !budget.admit() {
                 continue;
             }
-            match read_file(handle, &entry, FileKind::System, &mut budget, &mut seen) {
+            match read_file(handle, entry, FileKind::System, &mut budget, &mut seen) {
                 Ok(MeaningFile::System(system)) => m.system = system,
                 Ok(_) => unreachable!("a system file parsed as another kind"),
-                Err(problem) => m.not_usable(&entry, problem),
+                Err(broken) => m.not_usable(entry, broken),
             }
         }
         m.rules_from_system();
@@ -196,13 +263,14 @@ impl Meaning {
                     }
                 }
                 Ok(_) => unreachable!("a flow file parsed as another kind"),
-                Err(problem) => m.not_usable(&entry, problem),
+                Err(broken) => m.not_usable(&entry, broken),
             }
         }
 
         let modules = PathFilter::new(&["**/.arch.json"], &[]).expect("a fixed pattern is valid");
-        let mut module_files: Vec<FileEntry> = handle
-            .files(source, &modules)?
+        let listed = handle.files(source, &modules)?;
+        m.skipped_paths = listed.skipped as u64;
+        let mut module_files: Vec<FileEntry> = listed
             .entries
             .into_iter()
             .filter(|e| FileKind::detect(e.path()) == Some(FileKind::Module))
@@ -224,7 +292,7 @@ impl Meaning {
                     }
                 }
                 Ok(_) => unreachable!("a module file parsed as another kind"),
-                Err(problem) => m.not_usable(&entry, problem),
+                Err(broken) => m.not_usable(&entry, broken),
             }
         }
         if let Some((_, path)) = &m.left_out {
@@ -234,16 +302,19 @@ impl Meaning {
 
         let listing = list_tickets_within(handle, source, &mut budget)?;
         for problem in listing.problems {
-            m.problem(match problem {
-                ListProblem::Schema(e) => file_problem(&e.file.to_string_lossy(), e.to_string()),
-                ListProblem::Read { path, error } => file_problem(&path, error.to_string()),
+            match problem {
+                ListProblem::Schema(e) => {
+                    let path = e.file.to_string_lossy().into_owned();
+                    m.broken(not_its_schema(&path, e));
+                }
+                ListProblem::Read { path, error } => m.broken(unreadable(&path, error.to_string())),
                 // A record whose id is too long is reported below instead.
-                ListProblem::IdMismatch { id, .. } if id.chars().count() > MAX_KEY_LEN => continue,
-                ListProblem::IdMismatch { path, id } => file_problem(
+                ListProblem::IdMismatch { id, .. } if id.chars().count() > MAX_KEY_LEN => {}
+                ListProblem::IdMismatch { path, id } => m.problem(file_problem(
                     &path,
                     format!("the record's id {id:?} is not its file name"),
-                ),
-            });
+                )),
+            }
         }
         for listed in listing.records {
             let record = listed.record;
@@ -284,25 +355,60 @@ impl Meaning {
         }
         if budget.skipped > 0 {
             // First, so the cap on problems never hides that the meaning was cut short.
-            m.problems.total += 1;
-            m.problems.items.insert(
-                0,
-                Problem::TooManyFiles {
-                    limit_files: MAX_MEANING_FILES as u64,
-                    limit_bytes: MAX_MEANING_BYTES as u64,
-                    ignored: budget.skipped,
-                },
-            );
-            m.problems.items.truncate(MAX_PROBLEMS);
+            let problem = Arc::new(Problem::TooManyFiles {
+                limit_files: MAX_MEANING_FILES as u64,
+                limit_bytes: MAX_MEANING_BYTES as u64,
+                ignored: budget.skipped,
+            });
+            for list in [&mut m.problems, &mut m.other_problems] {
+                list.push_first(Arc::clone(&problem), MAX_PROBLEMS);
+            }
         }
-        m.bytes = budget.spent + m.unusable.iter().map(String::len).sum::<usize>();
+        m.files_left_out = budget.skipped;
+        m.read_settings(handle, &top);
+        m.bytes = budget.spent
+            + m.unusable.iter().map(String::len).sum::<usize>()
+            + m.file_errors.iter().map(FileError::bytes).sum::<usize>()
+            + m.kept_apart();
         Ok(m)
     }
 
+    /// The text of the problems that only `other_problems` keeps, in bytes.
+    fn kept_apart(&self) -> usize {
+        let shared: HashSet<*const Problem> = self.problems.items.iter().map(Arc::as_ptr).collect();
+        let others = self.other_problems.items.iter();
+        others
+            .filter(|p| !shared.contains(&Arc::as_ptr(p)))
+            .map(|p| p.bytes())
+            .sum()
+    }
+
+    /// Reads `config.json` and `approvers.json` for what is wrong with them. They declare nothing
+    /// a query uses, so they are outside the budget (at most 1 MiB each), the digest and what the
+    /// other answers report.
+    fn read_settings(&mut self, handle: &ReaderHandle, top: &[FileEntry]) {
+        for kind in [FileKind::Config, FileKind::Approvers] {
+            for entry in of_kind(top, kind) {
+                let mut budget = ReadBudget::new(1, MAX_MEANING_BYTES);
+                let read = read_file(handle, entry, kind, &mut budget, &mut Xxh3::new());
+                if let Err(broken) = read {
+                    self.file_errors.push(broken.1);
+                }
+            }
+        }
+    }
+
     /// Notes that `entry` is there and could not be used.
-    fn not_usable(&mut self, entry: &FileEntry, problem: Problem) {
+    fn not_usable(&mut self, entry: &FileEntry, broken: Broken) {
         self.unusable.insert(entry.path().to_owned());
-        self.problem(problem);
+        self.broken(broken);
+    }
+
+    /// Notes what is wrong with a file that cannot be used.
+    fn broken(&mut self, broken: Broken) {
+        let (problem, error) = *broken;
+        self.problems.push(Arc::new(problem), MAX_PROBLEMS);
+        self.file_errors.push(error);
     }
 
     /// Notes that the budget left `entry` out. Once it leaves one out, it leaves out every later
@@ -349,7 +455,22 @@ impl Meaning {
     }
 
     fn problem(&mut self, problem: Problem) {
-        self.problems.push(problem, MAX_PROBLEMS);
+        self.problem_with(|| problem);
+    }
+
+    /// Counts one more problem that is not a broken file, and makes it only where it is kept.
+    fn problem_with(&mut self, problem: impl FnOnce() -> Problem) {
+        // What the shorter list has no room for, the longer has none for either.
+        let room = self.other_problems.items.len() < MAX_PROBLEMS;
+        let problem = room.then(|| Arc::new(problem()));
+        for list in [&mut self.problems, &mut self.other_problems] {
+            list.total += 1;
+            if let Some(problem) = &problem
+                && list.items.len() < MAX_PROBLEMS
+            {
+                list.items.push(Arc::clone(problem));
+            }
+        }
     }
 
     /// Builds the container rules and the set of system ids from `system`.
@@ -476,12 +597,13 @@ impl Meaning {
     fn add_flow(&mut self, path: &Arc<str>, flow: Flow) {
         match self.flows.entry(flow.id.clone()) {
             Entry::Occupied(kept) => {
-                self.problems
-                    .push_with(MAX_PROBLEMS, || Problem::DuplicateFlow {
-                        id: flow.id,
-                        kept: kept.get().0.to_string(),
-                        ignored: path.to_string(),
-                    })
+                let kept = Arc::clone(&kept.get().0);
+                self.flows_left_out += 1;
+                self.problem_with(|| Problem::DuplicateFlow {
+                    id: flow.id.clone(),
+                    kept: kept.to_string(),
+                    ignored: path.to_string(),
+                });
             }
             Entry::Vacant(slot) => {
                 slot.insert((Arc::clone(path), flow));
@@ -492,12 +614,12 @@ impl Meaning {
     fn add_annotation(&mut self, path: &Arc<str>, id: String, annotation: Annotation) {
         match self.annotations.entry(id.clone()) {
             Entry::Occupied(kept) => {
-                self.problems
-                    .push_with(MAX_PROBLEMS, || Problem::DuplicateAnnotation {
-                        id,
-                        kept: kept.get().0.to_string(),
-                        ignored: path.to_string(),
-                    })
+                let kept = Arc::clone(&kept.get().0);
+                self.problem_with(|| Problem::DuplicateAnnotation {
+                    id: id.clone(),
+                    kept: kept.to_string(),
+                    ignored: path.to_string(),
+                });
             }
             Entry::Vacant(slot) => {
                 slot.insert((Arc::clone(path), annotation));

@@ -498,6 +498,19 @@ impl ReaderHandle {
         }
     }
 
+    /// The paths [`ReaderHandle::files`] would list, sorted, and how many are left out because
+    /// they are not UTF-8. In `WORKTREE` no file is opened, so one that cannot be read is listed.
+    pub(crate) fn paths(&self, source: &Source) -> Result<(Vec<String>, usize), Error> {
+        match source {
+            Source::Worktree => self.worktree_paths(),
+            other => {
+                let list = self.tree_files(self.commit_of(other)?, &PathFilter::all())?;
+                let paths = list.entries.into_iter().map(|e| e.path).collect();
+                Ok((paths, list.skipped))
+            }
+        }
+    }
+
     /// Lists the files directly in `dir` (repository-relative, no trailing `/`) at `source`,
     /// without listing the rest of the tree.
     pub(crate) fn files_in_dir(&self, source: &Source, dir: &str) -> Result<FileList, Error> {

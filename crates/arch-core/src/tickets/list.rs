@@ -6,6 +6,10 @@ use crate::schema::{FileKind, MeaningFile, SchemaError, TicketRecord, parse_file
 
 use super::TICKETS_DIR;
 
+/// How the message of an error starts when a file is not text at all. No other
+/// [`SchemaError`]'s does: those start with fixed text of their own.
+pub(crate) const NOT_UTF8: &str = "not UTF-8 text";
+
 /// One record found by [`list_tickets`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -153,7 +157,7 @@ pub(crate) fn list_tickets_within(
                     location: String::new(),
                     field: None,
                     position: None,
-                    message: format!("not UTF-8 text: {}", e.utf8_error()),
+                    message: format!("{NOT_UTF8}: {}", e.utf8_error()),
                 }));
                 continue;
             }

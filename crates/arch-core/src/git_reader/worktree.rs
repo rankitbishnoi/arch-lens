@@ -225,6 +225,11 @@ impl ReaderHandle {
         self.walk(Vec::new(), filter, None)
     }
 
+    /// The paths of [`Self::worktree_files`] with every file let through, none of them opened.
+    pub(crate) fn worktree_paths(&self) -> Result<(Vec<String>, usize), Error> {
+        self.walk_paths(Vec::new(), &PathFilter::all(), None)
+    }
+
     /// The working-tree files directly in `dir` (repository-relative, no trailing `/`), by the
     /// same rules as a full listing, walking only `dir`. Files deeper down are walked past, but
     /// neither counted nor opened.

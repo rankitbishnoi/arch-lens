@@ -141,6 +141,13 @@ All notable changes to ArchLens are recorded here. The format follows
   folded ones together and in all. The counts are kept until a branch or an `.arch` file is read
   again with other content. When the diff is refused for its size, Level 1 still answers and says why
   it has no counts.
+- `arch-core` checks the `.arch` files against the code with `Query::validate`: every flow step and
+  annotation whose class or method is not there, and the first error of every `.arch` file that cannot
+  be used, `config.json` and `approvers.json` included, with its place in the file. Given a base
+  branch, it names the new id of what was renamed. Something that may be in a source file that could
+  not be fully read is marked as in doubt, with the file. Not every such case can be told, so the
+  report also lists every source file that was not fully read. It lists the first 5,000 findings of
+  each kind, with exact totals. No command runs it yet.
 - `arch-core` stores each file's imports and call sites, and can join them to the definitions of a
   branch, commit or `WORKTREE` with `Index::call_edges`, each edge labelled `resolved` or
   `guessed` with the lines of each, through a hook each language pack can implement. No pack joins
