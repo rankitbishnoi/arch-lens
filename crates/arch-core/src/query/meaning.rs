@@ -5,6 +5,8 @@ use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use xxhash_rust::xxh3::Xxh3;
+
 use crate::git_reader::{BlobId, FileEntry, PathFilter, ReaderHandle, Source};
 use crate::meaning_write::MAX_FILE_BYTES;
 use crate::schema::{
@@ -51,11 +53,41 @@ pub(crate) struct Meaning {
     /// xxh3-64, in hex, of `system.json` as used (an empty one when it is missing or cannot be
     /// read): what tells two readings of a working tree apart.
     pub(crate) system_digest: String,
+    /// The flow, module and `system.json` files that are there and could not be used.
+    pub(crate) unusable: HashSet<String>,
+    /// The first flow or module file the budget left out, when it left one out: every later one,
+    /// in reading order, was left out too.
+    pub(crate) left_out: Option<ReadAt>,
+    /// xxh3-64 of every flow, module and `system.json` file as it was read, and of which could
+    /// not be: two readings with one digest declare the same.
+    pub(crate) digest: u64,
     /// Problems: the files the budget left out first, then in reading order (`system.json`, its
     /// patterns, flow files, module files, tickets); at most [`MAX_PROBLEMS`].
     pub(crate) problems: Capped<Problem>,
     /// The meaning text read and the file paths kept, in bytes: what the cache counts.
     pub(crate) bytes: usize,
+}
+
+/// A flow or module file's place in the order they are read in: flow files first, then module
+/// files, each in path order.
+pub(crate) type ReadAt = (bool, String);
+
+/// What a file may declare, and so which files it may be in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Declares {
+    /// Annotations: module files only.
+    Annotations,
+    /// Flows: flow files and module files.
+    Flows,
+}
+
+/// Why nothing is known of what a file declares.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Unusable {
+    /// It could not be read or parsed.
+    Unreadable,
+    /// The budget was spent before its turn came.
+    LeftOut,
 }
 
 fn file_problem(path: &str, message: impl Into<String>) -> Problem {
@@ -73,17 +105,31 @@ fn named_for(path: &str, id: &str) -> bool {
         == Some(id)
 }
 
-/// Reads one meaning file of `kind`, or says why it could not be used.
+/// Adds `text` to `seen` so that no two lists of texts add up the same.
+fn hash_text(seen: &mut Xxh3, text: &str) {
+    seen.update(&(text.len() as u64).to_le_bytes());
+    seen.update(text.as_bytes());
+}
+
+/// Reads one meaning file of `kind`, or says why it could not be used. Either way, `seen` tells
+/// this reading of it from any other.
 fn read_file(
     handle: &ReaderHandle,
     entry: &FileEntry,
     kind: FileKind,
     budget: &mut ReadBudget,
+    seen: &mut Xxh3,
 ) -> Result<MeaningFile, Problem> {
     let path = entry.path();
-    let (_, content): (BlobId, Vec<u8>) = handle
-        .read_at_most(entry, MAX_FILE_BYTES)
-        .map_err(|e| file_problem(path, e.to_string()))?;
+    hash_text(seen, path);
+    let (_, content): (BlobId, Vec<u8>) =
+        handle.read_at_most(entry, MAX_FILE_BYTES).map_err(|e| {
+            seen.update(&[0]);
+            file_problem(path, e.to_string())
+        })?;
+    seen.update(&[1]);
+    seen.update(&(content.len() as u64).to_le_bytes());
+    seen.update(&content);
     // The path is kept with what the file declares, so it counts too.
     budget.spend(content.len().saturating_add(path.len()));
     let text = String::from_utf8(content)
@@ -106,21 +152,31 @@ fn entries_in(
         .collect())
 }
 
+/// The most meaning files read: [`MAX_MEANING_FILES`], or less in tests.
+fn max_files() -> usize {
+    #[cfg(test)]
+    if let Some(files) = super::tests::MEANING_FILES.with(std::cell::Cell::get) {
+        return files;
+    }
+    MAX_MEANING_FILES
+}
+
 impl Meaning {
     /// Reads the meaning layer at `source`. Fails only when `source` cannot be listed; a file
     /// that cannot be read or parsed is a problem.
     pub(crate) fn load(handle: &ReaderHandle, source: &Source) -> Result<Meaning, QueryError> {
         let mut m = Meaning::default();
-        let mut budget = ReadBudget::new(MAX_MEANING_FILES, MAX_MEANING_BYTES);
+        let mut budget = ReadBudget::new(max_files(), MAX_MEANING_BYTES);
 
+        let mut seen = Xxh3::new();
         for entry in entries_in(handle, source, ".arch", FileKind::System)? {
             if !budget.admit() {
                 continue;
             }
-            match read_file(handle, &entry, FileKind::System, &mut budget) {
+            match read_file(handle, &entry, FileKind::System, &mut budget, &mut seen) {
                 Ok(MeaningFile::System(system)) => m.system = system,
                 Ok(_) => unreachable!("a system file parsed as another kind"),
-                Err(problem) => m.problem(problem),
+                Err(problem) => m.not_usable(&entry, problem),
             }
         }
         m.rules_from_system();
@@ -129,9 +185,10 @@ impl Meaning {
         flow_files.sort_by(|a, b| a.path().cmp(b.path()));
         for entry in flow_files {
             if !budget.admit() {
+                m.leave_out(false, &entry);
                 continue;
             }
-            match read_file(handle, &entry, FileKind::Flow, &mut budget) {
+            match read_file(handle, &entry, FileKind::Flow, &mut budget, &mut seen) {
                 Ok(MeaningFile::Flow(file)) => {
                     let path: Arc<str> = entry.path().into();
                     for flow in file.flows {
@@ -139,7 +196,7 @@ impl Meaning {
                     }
                 }
                 Ok(_) => unreachable!("a flow file parsed as another kind"),
-                Err(problem) => m.problem(problem),
+                Err(problem) => m.not_usable(&entry, problem),
             }
         }
 
@@ -153,9 +210,10 @@ impl Meaning {
         module_files.sort_by(|a, b| a.path().cmp(b.path()));
         for entry in module_files {
             if !budget.admit() {
+                m.leave_out(true, &entry);
                 continue;
             }
-            match read_file(handle, &entry, FileKind::Module, &mut budget) {
+            match read_file(handle, &entry, FileKind::Module, &mut budget, &mut seen) {
                 Ok(MeaningFile::Module(module)) => {
                     let path: Arc<str> = entry.path().into();
                     for (id, annotation) in module.annotations {
@@ -166,9 +224,13 @@ impl Meaning {
                     }
                 }
                 Ok(_) => unreachable!("a module file parsed as another kind"),
-                Err(problem) => m.problem(problem),
+                Err(problem) => m.not_usable(&entry, problem),
             }
         }
+        if let Some((_, path)) = &m.left_out {
+            hash_text(&mut seen, path);
+        }
+        m.digest = seen.digest();
 
         let listing = list_tickets_within(handle, source, &mut budget)?;
         for problem in listing.problems {
@@ -233,8 +295,57 @@ impl Meaning {
             );
             m.problems.items.truncate(MAX_PROBLEMS);
         }
-        m.bytes = budget.spent;
+        m.bytes = budget.spent + m.unusable.iter().map(String::len).sum::<usize>();
         Ok(m)
+    }
+
+    /// Notes that `entry` is there and could not be used.
+    fn not_usable(&mut self, entry: &FileEntry, problem: Problem) {
+        self.unusable.insert(entry.path().to_owned());
+        self.problem(problem);
+    }
+
+    /// Notes that the budget left `entry` out. Once it leaves one out, it leaves out every later
+    /// one, so the first is enough.
+    fn leave_out(&mut self, module: bool, entry: &FileEntry) {
+        if self.left_out.is_none() {
+            self.left_out = Some((module, entry.path().to_owned()));
+        }
+    }
+
+    /// Why what the file at `path` declares is not known, when it is there and that is so.
+    pub(crate) fn unusable(&self, path: &str) -> Option<Unusable> {
+        if self.unusable.contains(path) {
+            return Some(Unusable::Unreadable);
+        }
+        // Where the budget stopped says nothing of whether the file is there, so one that is not
+        // counts as left out too.
+        let (module, first) = self.left_out.as_ref()?;
+        let past = match FileKind::detect(path) {
+            Some(FileKind::Flow) => !module && path >= first.as_str(),
+            Some(FileKind::Module) => !module || path >= first.as_str(),
+            _ => false,
+        };
+        past.then_some(Unusable::LeftOut)
+    }
+
+    /// Whether a file that may declare `what` could not be used here, and is not one `other`
+    /// could not use either: something `other` has may have moved into it.
+    pub(crate) fn may_hide_from(&self, other: &Meaning, what: Declares) -> bool {
+        let may_declare = |path: &str| match FileKind::detect(path) {
+            Some(FileKind::Module) => true,
+            Some(FileKind::Flow) => what == Declares::Flows,
+            _ => false,
+        };
+        let stopped_sooner = match (&self.left_out, &other.left_out) {
+            (Some(here), Some(there)) => here < there,
+            (here, _) => here.is_some(),
+        };
+        stopped_sooner
+            || self
+                .unusable
+                .iter()
+                .any(|p| may_declare(p) && !other.unusable.contains(p))
     }
 
     fn problem(&mut self, problem: Problem) {

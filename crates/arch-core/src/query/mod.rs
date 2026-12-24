@@ -7,6 +7,8 @@
 //! - [`Query::level1`]: Levels 0 and 1. The actors, external systems, infrastructure and edges
 //!   of `system.json`, and one box per container with the files, types and callables it claims
 //!   through its `paths` globs, plus an Unassigned box for code no container claims.
+//! - [`Query::level1_with_changes`]: the same against a base list, with what changed on each
+//!   container, on the folded ones and in all (see Diffs, Level 1).
 //! - [`Query::group`]: a container's screen ([`UNASSIGNED`] for the Unassigned box) and each
 //!   directory group under it (see Screens).
 //! - [`Query::members`]: what is declared directly under one definition: a type's nested types
@@ -20,11 +22,11 @@
 //!   planned or missing.
 //! - [`Query::search`]: the index's text search (decision log O9g), each hit with its
 //!   container; the hits' annotations come once, by node id, in [`SearchResults::annotations`].
-//! - [`Query::diff`]: what differs between two lists: files, definitions, and every parent that
-//!   holds a change (see Diffs).
+//! - [`Query::diff`]: what differs between two lists: files, definitions, annotations, flows and
+//!   `system.json`, and every parent that holds a change (see Diffs).
 //!
-//! Not here yet: lines between boxes, change counts, planned nodes on these screens, and groups
-//! under inferred build units. A diff does not cover flows or annotations yet.
+//! Not here yet: lines between boxes, change counts below Level 1 and on pages, planned nodes on
+//! these screens, and groups under inferred build units. A diff does not cover calls yet.
 //!
 //! # Screens
 //!
@@ -81,9 +83,9 @@
 //!
 //! # Diffs
 //!
-//! [`Query::diff`] compares two lists by definition: added, modified (another signature or body
-//! hash), removed, or renamed (the same id and content at another path, or another id: see
-//! Renames below).
+//! [`Query::diff`] compares two lists by definition: added, modified (another signature, body
+//! hash or annotation), removed, or renamed (the same id and content at another path, or another
+//! id: see Renames below); and by what the meaning layer declares (see The meaning layer below).
 //!
 //! **Which files.** Between two commits, the files git reports as changed between the commits
 //! the lists were indexed from. With the working tree on either side, the paths whose git blob
@@ -140,6 +142,34 @@
 //! definition, so a definition really deleted from a file with a problem shows as not comparable
 //! too.
 //!
+//! **The meaning layer.** Each side is read with the meaning its list goes with.
+//!
+//! - *Annotations* are held against each other by node id, those of a renamed definition by its
+//!   two ids. A change marks the definition as [`NodeChange::Modified`] with
+//!   [`ChangedField::Meaning`], and so everything around it, though its file did not change; a
+//!   renamed one stays renamed, and one that came or went stays so. One left behind under the old
+//!   id is lost to the definition. Approvals and links to tickets and pull requests are
+//!   bookkeeping: [`Diff::annotations`] lists a change in them as
+//!   [`DeclaredChange::Bookkeeping`], and it marks nothing. The same holds for a flow's approvals
+//!   and tickets.
+//! - *Flows* are held against each other by id, whichever file declares them. A step is the same
+//!   when its ends and label are; between the same ends with another label it is modified. Of
+//!   several alike, the first goes with the first. A flow whose steps only run in another order is
+//!   modified. No parent is marked, since a flow is in no box.
+//! - *`system.json`*: actors, external systems, containers and infrastructure by id, relations by
+//!   both ends and what they say. A change marks the system.
+//! - *What cannot be compared.* What a file declares on one side is [`DeclaredChange::NotComparable`],
+//!   never removed or added, when that file cannot be read or parsed on the other side, or is past
+//!   what one snapshot reads (see Bounds). So is an annotation or a flow missing on a side that
+//!   could not use a file that may declare it, when the other side does not have that trouble with
+//!   the file too: it may have moved there. A file neither side can use is only a problem.
+//!
+//! **Level 1.** [`Query::level1_with_changes`] works out the same diff, and keeps only its counts
+//! in the [`QueryCache`], for the last four pairs of lists. They are kept under both lists and a
+//! digest of the meaning files as they were read, so they are never shown for another reading.
+//! A diff that is refused is remembered too, and Level 1 then says why it has no counts.
+//! [`Query::level1`] never works out a diff.
+//!
 //! **Parents.** Each change counts once in every definition, directory and container around it
 //! and in the system, on both sides of a move or a rename ([`Diff::parents`]). So does each changed
 //! file, in the directories and containers that hold it and in the system ([`ParentDiff::files`]):
@@ -153,8 +183,25 @@
 //! are never cut short. A changed file lists at most [`MAX_PROBLEMS`] of its problems, with the
 //! total.
 //!
+//! The meaning layer's lists count in the same budget (the problems do not: the `.arch` files
+//! they quote are bounded, see Bounds). The stored files read to mark annotated definitions count
+//! in the reading budget; they are looked up at up to 16 paths for each definition. So do the
+//! annotations of a renamed definition, each time a rename has them compared.
+//!
 //! What it cannot tell:
 //!
+//! - A change in a module file's own `module` or `description`, in `config.json`,
+//!   `approvers.json` or a ticket record: none of these is in the graph. Nor an annotation or a
+//!   flow that another file declared first ([`Problem::DuplicateAnnotation`],
+//!   [`Problem::DuplicateFlow`]), or a second container with the id of an earlier one.
+//! - An `.arch` file replaced by a symbolic link, which is never read: what it declared shows as
+//!   removed.
+//! - Containers in another order in `system.json`, though the first that claims a file gets it.
+//! - That a flow's step names a renamed definition: with the new id it is another step.
+//! - An annotation or flow that moved into a file that neither side can use shows as removed, and
+//!   a list in another order (tags, say) as changed.
+//! - A change in the annotation of a definition at more than 16 paths: it is listed, and marks
+//!   only the paths looked at.
 //! - A change outside every definition, such as an import that brings in another class of the same
 //!   name, changes no node and marks no definition. The file is in [`Diff::files`], and marks its
 //!   directories and container.
@@ -264,9 +311,11 @@ use crate::schema::{Annotation, FlowType, Infra, SystemEdge, SystemEntry};
 
 use claims::Claims;
 pub use diff::{
-    ChangeCounts, ChangedField, Diff, DiffSummary, FileCounts, FileDiff, FileGap, FileProblem,
-    FileStatus, MAX_DIFF_BYTES, MAX_DIFF_READ_BYTES, NodeChange, NodeDiff, NodeSide, NotComparable,
-    ParentDiff, ParentRef, RenameLink,
+    AnnotationDiff, AnnotationField, BoxChanges, ChangeCounts, ChangedField, DeclaredChange,
+    DeclaredCounts, DeclaredGap, Diff, DiffSummary, FileCounts, FileDiff, FileGap, FileProblem,
+    FileStatus, FlowDiff, FlowField, MAX_DIFF_BYTES, MAX_DIFF_READ_BYTES, NodeChange, NodeDiff,
+    NodeSide, NotComparable, ParentDiff, ParentRef, RenameLink, StepChange, StepCounts, StepDiff,
+    StepSide, SystemDiff, SystemField, SystemRef,
 };
 use meaning::Meaning;
 pub use tree::MAX_TREE_BYTES;
@@ -498,7 +547,8 @@ pub enum Problem {
         ignored: String,
     },
     /// The working tree's files may differ from a commit's with nobody having edited them, so a
-    /// diff with it can call unchanged files modified or removed. On a [`Diff`] only.
+    /// diff with it can call unchanged files modified or removed. On a [`Diff`], and on the
+    /// answer of [`Query::level1_with_changes`].
     WorktreeNotAsCommitted {
         /// Git changes file content on checkout (line endings, LFS and the like), so files can
         /// read as modified.
@@ -506,6 +556,12 @@ pub enum Problem {
         /// Some tracked files are left out of the working tree (a sparse checkout), so they
         /// read as removed.
         sparse: bool,
+    },
+    /// What changed could not be worked out, so no box has its counts: the diff is past a limit,
+    /// or git could not read it. On the answer of [`Query::level1_with_changes`] only.
+    ChangesNotCounted {
+        /// Why, as [`Query::diff`] would say it.
+        message: String,
     },
 }
 
@@ -530,6 +586,10 @@ pub struct ContainerBox {
     pub callables: u64,
     /// Which list it is in.
     pub presence: Presence,
+    /// What changed in it, all zero when nothing did. Left out of the JSON when it was not
+    /// worked out: only [`Query::level1_with_changes`] does that.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub changes: Option<BoxChanges>,
 }
 
 /// The boxes folded past the cap, with their totals.
@@ -546,6 +606,9 @@ pub struct More {
     pub types: u64,
     /// Their callables.
     pub callables: u64,
+    /// What changed in them, added up; as for [`ContainerBox::changes`]. On Level 1 only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub changes: Option<BoxChanges>,
 }
 
 /// Levels 0 and 1.
@@ -568,6 +631,12 @@ pub struct Level1 {
     pub containers: Vec<ContainerBox>,
     /// What folded past the cap.
     pub more: Option<More>,
+    /// How much changed in all, as [`Diff::summary`] says it; as for [`ContainerBox::changes`].
+    /// It can say more than the boxes do: flows are in none, and a changed file that no
+    /// container claims and that could not be indexed is on none when no other file is
+    /// unclaimed, since there is no Unassigned box then.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub changes: Option<DiffSummary>,
     /// What could not be used as written.
     pub problems: Capped<Problem>,
 }
@@ -1110,7 +1179,26 @@ struct TreeKey {
     base: Option<ClaimsKey>,
 }
 
-/// The most meaning snapshots and claims kept.
+/// What the counts of one diff are cached under: both lists, and exactly the meaning they were
+/// worked out from. A working tree's meaning can be read again under the same key after a file
+/// changed on disk, so its key alone is not enough.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ChangesKey {
+    compare: (ClaimsKey, u64),
+    base: Option<(ClaimsKey, u64)>,
+}
+
+impl ChangesKey {
+    fn of(pair: &Pair) -> Self {
+        let key = |p: &Prepared| (p.claims_key(), p.meaning.digest);
+        ChangesKey {
+            compare: key(&pair.compare),
+            base: pair.base.as_ref().map(key),
+        }
+    }
+}
+
+/// The most meaning snapshots and claims kept, and counts of diffs.
 const CACHED: usize = 4;
 
 /// The most directory trees kept.
@@ -1136,13 +1224,15 @@ fn cached_screen_bytes() -> usize {
 
 /// Meaning, claims and directory trees kept between calls, for one repository. Keep one for
 /// as long as the index is open; it holds at most four snapshots of meaning and of claims,
-/// sixteen trees, and about 64 MiB of claims and trees together, plus everything the last call
-/// used, whatever its size.
+/// sixteen trees, the change counts of four diffs, and about 64 MiB of all but the meaning
+/// together, plus everything the last call used, whatever its size.
 #[derive(Debug, Default)]
 pub struct QueryCache {
     meaning: Vec<(MeaningKey, Arc<Meaning>)>,
     claims: Vec<(ClaimsKey, Arc<Claims>, u64)>,
     trees: Vec<(TreeKey, Arc<Tree>, u64)>,
+    /// The counts Level 1 shows, the most recently used last.
+    changes: Vec<(ChangesKey, Arc<diff::level1::Kept>)>,
     /// Counts uses, so the least recently used claims or tree goes first.
     tick: u64,
     /// The first tick of the call that is running: nothing it used is dropped before it ends.
@@ -1156,10 +1246,15 @@ impl QueryCache {
         Self::default()
     }
 
-    /// Roughly how many bytes the cached claims and directory trees hold.
+    /// Roughly how many bytes the cached claims, directory trees and change counts hold.
     pub fn bytes(&self) -> usize {
         self.claims.iter().map(|e| e.1.bytes).sum::<usize>()
             + self.trees.iter().map(|e| e.1.bytes()).sum::<usize>()
+            + self
+                .changes
+                .iter()
+                .map(|e| diff::level1::bytes(&e.1))
+                .sum::<usize>()
     }
 
     /// Starts a call: what it uses is kept until [`QueryCache::end_call`].
@@ -1190,6 +1285,22 @@ impl QueryCache {
                 && self.meaning.iter().map(|(_, m)| m.bytes).sum::<usize>() > CACHED_MEANING_BYTES)
         {
             self.meaning.remove(0);
+        }
+    }
+
+    fn changes(&mut self, key: &ChangesKey) -> Option<Arc<diff::level1::Kept>> {
+        let at = self.changes.iter().position(|(k, _)| k == key)?;
+        let entry = self.changes.remove(at);
+        let found = Arc::clone(&entry.1);
+        self.changes.push(entry);
+        Some(found)
+    }
+
+    fn keep_changes(&mut self, key: ChangesKey, changes: Arc<diff::level1::Kept>) {
+        self.changes.retain(|(k, _)| *k != key);
+        self.changes.push((key, changes));
+        if self.changes.len() > CACHED {
+            self.changes.remove(0);
         }
     }
 
@@ -1347,6 +1458,22 @@ impl<'a> Query<'a> {
     /// from `source` and `base` together when a base list is given.
     pub fn level1(&mut self, source: &Source, base: Option<&Source>) -> Result<Level1, QueryError> {
         self.answer_pair(source, base, |q, pair| screens::level1(q, pair))
+    }
+
+    /// [`Query::level1`] with a base list, and with what changed between the two on each container
+    /// box, on the folded ones together and in all. It costs a diff the first time, which
+    /// [`Query::level1`] never does; the counts are then kept until a list or a meaning file it
+    /// was read with changes. When the diff is refused, or git cannot read it, the answer has no
+    /// counts and [`Problem::ChangesNotCounted`] says why. With the working tree on a side, the
+    /// counts are those of the first call for its list: a file put back or deleted on disk since then,
+    /// which [`Query::diff`] looks for each time, changes them once the working tree is indexed again.
+    /// Its problems are those of the side asked about: [`Diff::base_problems`] has the base side's.
+    pub fn level1_with_changes(
+        &mut self,
+        source: &Source,
+        base: &Source,
+    ) -> Result<Level1, QueryError> {
+        self.answer_pair(source, Some(base), diff::level1::level1)
     }
 
     /// The screen of container `container` ([`UNASSIGNED`] for code no container claims):

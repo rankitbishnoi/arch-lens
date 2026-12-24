@@ -7,6 +7,8 @@
 //! ones a list does not hold; then compare files in batches, each batch its own transaction that
 //! first checks neither list has moved.
 
+pub(super) mod level1;
+mod meaning;
 mod nodes;
 mod pair;
 
@@ -20,7 +22,7 @@ use serde::Serialize;
 use crate::extract::extension;
 use crate::git_reader::{FileChange, PathFilter, ReaderHandle, Source};
 use crate::index::IndexError;
-use crate::index::changes::{changed_paths, held_extensions, held_ids};
+use crate::index::changes::{changed_paths, held_extensions};
 
 use super::meaning::Meaning;
 use super::views::{problems, unchanged};
@@ -29,7 +31,13 @@ use super::{
     UNASSIGNED,
 };
 
-use nodes::{ComparedFile, Lookup};
+pub use level1::BoxChanges;
+use meaning::Marks;
+pub use meaning::{
+    AnnotationDiff, AnnotationField, DeclaredChange, DeclaredCounts, DeclaredGap, FlowDiff,
+    FlowField, StepChange, StepCounts, StepDiff, StepSide, SystemDiff, SystemField, SystemRef,
+};
+use nodes::{Annotated, ComparedFile, Lookup};
 
 /// The most bytes one [`Diff`] may take while it is worked out. Past it the diff is refused with
 /// [`QueryError::DiffTooLarge`]; its lists are never cut short.
@@ -39,7 +47,7 @@ pub const MAX_DIFF_BYTES: usize = 64 << 20;
 /// and is read for each, so a small repository can ask for a very great deal of reading; past
 /// this the diff is refused with [`QueryError::DiffTooLarge`]. Every definition of a repository
 /// of a million, on both sides, is well under it. Reading that much took 10 to 17 s of CPU time
-/// in a release build on a laptop.
+/// in a release build on a laptop. The annotations compared for renamed definitions count too.
 pub const MAX_DIFF_READ_BYTES: usize = 2 << 30;
 
 /// The files compared in one read transaction.
@@ -59,7 +67,9 @@ const MAX_DISK_LOOKUPS: usize = 100;
 pub enum NodeChange {
     /// Only in the list asked about.
     Added,
-    /// In both, with another signature or body. It may have moved to another path too.
+    /// In both, with another signature, body or annotation (bookkeeping aside). It may have moved
+    /// to another path too. When only the annotation is known to differ because the code cannot
+    /// be compared, [`NodeDiff::reason`] says why.
     Modified,
     /// Only in the base list.
     Removed,
@@ -71,7 +81,7 @@ pub enum NodeChange {
     NotComparable,
 }
 
-/// What differs in a [`NodeChange::Modified`] definition.
+/// What differs in a definition: see [`NodeDiff::fields`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
@@ -80,6 +90,8 @@ pub enum ChangedField {
     Signature,
     /// The body, comments and formatting aside.
     Body,
+    /// Its annotation, by more than bookkeeping. [`Diff::annotations`] says which parts.
+    Meaning,
 }
 
 /// What links the two ids of a renamed definition, besides the code they share. Of several that
@@ -209,11 +221,14 @@ pub struct NodeDiff {
     /// does not count, when each has its name in it once. One that names itself again, or a
     /// renamed type around it (`Order copy()`), does: that may be more than the name. So does a
     /// parameter type that the id gives in full and that is another one now, by an import, say.
+    /// A [`NodeChange::NotComparable`] one can have [`ChangedField::Meaning`] here: that much is
+    /// known.
     pub fields: Vec<ChangedField>,
     /// For a definition that has another id on each side: what says that it is one definition.
     /// `None` for every other.
     pub linked_by: Option<RenameLink>,
-    /// Why it cannot be compared, for [`NodeChange::NotComparable`].
+    /// Why its code cannot be compared, for [`NodeChange::NotComparable`], and for a
+    /// [`NodeChange::Modified`] one of which only the annotation is known to differ.
     pub reason: Option<NotComparable>,
     /// For a definition on one side only: whether the other list still holds its id, at another
     /// path. Then this copy went (or came), not the last (or first) one. `false` does not prove
@@ -283,6 +298,15 @@ pub struct DiffSummary {
     /// difference was found in a definition, not that the change is harmless: it may be an import,
     /// say.
     pub files: FileCounts,
+    /// The annotations in [`Diff::annotations`]. One that marks a definition as changed counts
+    /// in `nodes` too.
+    pub annotations: DeclaredCounts,
+    /// The flows in [`Diff::flows`].
+    pub flows: DeclaredCounts,
+    /// The steps of those flows. A new flow's steps are all added.
+    pub flow_steps: StepCounts,
+    /// The entries of `system.json` in [`Diff::system`].
+    pub system: DeclaredCounts,
 }
 
 /// How many files changed.
@@ -375,8 +399,9 @@ pub struct ParentDiff {
     /// it is in. A file that another container claims on each side counts in both.
     pub files: FileCounts,
     /// Whether anything under it is known to have changed. For the system, a container or a
-    /// directory, a changed file is enough. For a definition, only a definition under it is:
-    /// those that cannot be compared are counted, but do not set this.
+    /// directory, a changed file is enough, and for the system so is a changed entry of
+    /// `system.json`. For a definition, only a definition under it is: those that cannot be
+    /// compared are counted, but do not set this.
     pub contains_changes: bool,
 }
 
@@ -398,6 +423,15 @@ pub struct Diff {
     /// Everything that holds one of `files` or `nodes`: the system, containers, directories,
     /// then definitions.
     pub parents: Vec<ParentDiff>,
+    /// Every annotation that differs or cannot be compared, by id. One that differs only in
+    /// bookkeeping is here and marks nothing.
+    pub annotations: Vec<AnnotationDiff>,
+    /// Every flow that differs or cannot be compared, by id. A flow is in no box, so it marks no
+    /// parent.
+    pub flows: Vec<FlowDiff>,
+    /// Every entry of `system.json` that differs or cannot be compared: actors, external systems,
+    /// containers, infrastructure, then relations. A change marks the system.
+    pub system: Vec<SystemDiff>,
     /// Changed files that no pack claims, such as a README: neither list holds them, nor any
     /// file with their extension. `None` when one side is the working tree, whose list does not
     /// say.
@@ -408,8 +442,11 @@ pub struct Diff {
     /// Changed symbolic links and submodules, which are never read: a link to a source file that
     /// now leads elsewhere is only counted here. `None` when one side is the working tree.
     pub changed_links: Option<u64>,
-    /// What could not be used as written.
+    /// What could not be used as written on the side asked about, and the warning about the working
+    /// tree, whichever side that is.
     pub problems: Capped<Problem>,
+    /// The same for the base side: what says which file is behind a [`DeclaredGap`] there.
+    pub base_problems: Capped<Problem>,
 }
 
 /// The sides of a comparison, as indices.
@@ -586,8 +623,21 @@ pub(super) fn diff(q: &mut Query<'_>, pair: &Pair) -> Result<Option<Diff>, Query
         }
     }
     pair::pair_renamed(&files, &mut settled);
-    let places = Places::of(&files, sides);
-    let marked = nodes::finish(files, settled, &places, &mut budget)?;
+    let mut declared = meaning::compare(sides, &files, &settled, &mut budget)?;
+    if !meaning::find_nodes(q, sides, &mut declared.annotations)? {
+        return Ok(None);
+    }
+    let marks = Marks::of(&declared.annotations);
+    let Some(annotated) = meaning::find_unchanged(q, sides, &files, &settled, &marks, &mut budget)?
+    else {
+        return Ok(None);
+    };
+    let places = Places::of(&files, &annotated, sides);
+    let mut marked = nodes::finish(files, settled, annotated, &marks, &places, &mut budget)?;
+    let (annotations, flows, flow_steps, system) = declared.counts();
+    if system.any_change() {
+        mark_system(&mut marked.parents);
+    }
 
     let mut all_problems = problems(sides.meaning(COMPARE), None);
     if changed.worktree
@@ -607,14 +657,22 @@ pub(super) fn diff(q: &mut Query<'_>, pair: &Pair) -> Result<Option<Diff>, Query
         summary: DiffSummary {
             nodes: marked.total,
             files: marked.total_files,
+            annotations,
+            flows,
+            flow_steps,
+            system,
         },
         files: marked.files,
         nodes: marked.nodes,
         parents: marked.parents,
+        annotations: declared.annotations,
+        flows: declared.flows,
+        system: declared.system,
         other_files: (!changed.worktree).then_some(others),
         skipped_paths: changed.skipped,
         changed_links: changed.links,
         problems: all_problems,
+        base_problems: problems(sides.meaning(BASE), None),
     }))
 }
 
@@ -781,39 +839,43 @@ fn look_up_held(
     let mut ids: Vec<&str> = lookups.iter().map(|l| l.id(files, from)).collect();
     ids.sort_unstable();
     ids.dedup();
-    let mut held_there: HashSet<&str> = HashSet::new();
-    for batch in ids.chunks(BATCH_IDS) {
-        let held = q.index.read(|conn, _| {
-            if !sides.unchanged(conn)? {
-                return Ok(None);
-            }
-            held_ids(conn, sides.list(side), batch).map(Some)
-        })?;
-        let Some(held) = held else {
-            return Ok(false);
-        };
-        held_there.extend(
-            batch
-                .iter()
-                .zip(held)
-                .filter_map(|(&id, h)| h.then_some(id)),
-        );
-    }
+    let Some(held_there) = meaning::held_in(q, sides, side, &ids)? else {
+        return Ok(false);
+    };
     for lookup in lookups {
         lookup.held = held_there.contains(lookup.id(files, from));
     }
     Ok(true)
 }
 
-/// The container of each file, by side.
+/// Marks the system as holding a change: one of `system.json`'s entries. They are Level 0 and 1
+/// themselves, so nothing between them and the system is marked.
+fn mark_system(parents: &mut Vec<ParentDiff>) {
+    match parents.first_mut() {
+        Some(p) if p.at == ParentRef::System => p.contains_changes = true,
+        _ => parents.insert(
+            0,
+            ParentDiff {
+                at: ParentRef::System,
+                counts: ChangeCounts::default(),
+                files: FileCounts::default(),
+                contains_changes: true,
+            },
+        ),
+    }
+}
+
+/// The container of each file, by side: of the changed files, then of those only marked for an
+/// annotation.
 struct Places<'p>(Vec<[Option<&'p str>; 2]>);
 
 impl<'p> Places<'p> {
-    fn of(files: &[ComparedFile], sides: Sides<'p>) -> Self {
+    fn of(files: &[ComparedFile], annotated: &[Annotated], sides: Sides<'p>) -> Self {
+        let paths = files.iter().map(|f| f.path.as_str());
         Places(
-            files
-                .iter()
-                .map(|f| [COMPARE, BASE].map(|side| sides.meaning(side).container_of(&f.path)))
+            paths
+                .chain(annotated.iter().map(|a| a.path.as_str()))
+                .map(|path| [COMPARE, BASE].map(|side| sides.meaning(side).container_of(path)))
                 .collect(),
         )
     }

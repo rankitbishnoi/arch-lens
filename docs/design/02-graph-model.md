@@ -126,9 +126,20 @@ canvas (decided, decision log 26). **Proposed:** it is also an error in `validat
 ## Diff semantics
 
 - Added / modified / removed for nodes, edges and flow steps between any two refs.
-- **Modified (proposed):** for generated nodes, a change in body hash or signature. For meaning
-  data, a change in any field except bookkeeping (approval dates and the like are shown in the
-  inspector but do not turn a node amber).
+- **Modified (decided, decision log 34):** for generated nodes, a change in body hash or signature.
+  For meaning data, a change in any field except bookkeeping: everything under `approvals`, the
+  ticket and pull request links, and a flow's `tickets`. A change in those is listed but does not
+  turn a node amber. A changed annotation marks its node modified, and so everything around it,
+  though no code changed. It follows a renamed node: an annotation left under the old ID is lost to
+  the node.
+- **Flows (decided, decision log 34):** matched by ID across files, and their steps by both ends and
+  the label, then by both ends alone, which is a modified step. A flow whose steps only run in
+  another order is modified. A flow is in no box, so it marks no parent.
+- **`system.json`:** actors, external systems, containers and infrastructure are matched by ID, and
+  relations by their ends and what they say. A change marks the system.
+- **An `.arch` file that cannot be read on one side** makes what it declares on the other side not
+  comparable, never removed or added. The same goes for a file past the limit on what is read, and
+  for what may have moved into such a file.
 - **Renames (decided, decision log 26 and 33):** removed + added with an identical body hash are
   paired as renamed/moved when something links the two and neither has another candidate. The link
   is the same parent (or one that moved or was renamed itself), the same file, or the same name when

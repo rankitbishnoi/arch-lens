@@ -9,9 +9,10 @@ use rusqlite::Connection;
 use crate::extract::{BodyHash, Definition};
 use crate::index::IndexError;
 use crate::index::changes::listed_file;
-use crate::index::query::{Checked, FileTree, Stamp, StoredTree};
+use crate::index::query::{Checked, FileTree, Stamp, StoredTree, blob_at, stored_tree};
 
 use super::super::{Capped, MAX_PROBLEMS, NodeKind, screens::node_kind};
+use super::meaning::Marks;
 use super::{
     BASE, Budget, COMPARE, ChangeCounts, ChangedField, ChangedPath, Dir, FileCounts, FileDiff,
     FileGap, FileProblem, FileStatus, NodeChange, NodeDiff, NodeSide, NotComparable, ParentDiff,
@@ -248,6 +249,115 @@ pub(super) fn compare_files(
         }
     }
     Ok(Ok((out, budget)))
+}
+
+/// Definitions at one path whose annotation changed and whose code there did not.
+#[derive(Debug)]
+pub(super) struct Annotated {
+    pub(super) path: String,
+    /// Compare's, then base's.
+    both: Vec<[Kept; 2]>,
+    enclosing: [Vec<Enclosing>; 2],
+}
+
+/// Where a definition was found on both sides, by its path and id on the side asked about: in one
+/// file, or moved.
+pub(super) fn found_in_both<'f>(
+    files: &'f [ComparedFile],
+    settled: &Settled,
+) -> HashSet<(&'f str, &'f str)> {
+    let in_place = files.iter().flat_map(|file| {
+        let ids = file.both.iter().map(|([c, _], _)| c.id.as_str());
+        ids.map(|id| (file.path.as_str(), id))
+    });
+    let moved = settled.moved.iter().map(|([(f, i), _], _)| {
+        let file = &files[*f];
+        (file.path.as_str(), file.lone[COMPARE][*i].kept.id.as_str())
+    });
+    in_place.chain(moved).collect()
+}
+
+/// Finds the definitions of each of `batch` on both sides, inside the caller's transaction. A
+/// batch entry is one path, repeated with the position in `ids` of each id it holds. One that the
+/// base list does not have at that path is left out: it is in the answer as added there.
+#[allow(clippy::type_complexity)]
+pub(super) fn annotated(
+    conn: &Connection,
+    checked: &mut Checked,
+    sides: Sides<'_>,
+    batch: &[&[(String, usize)]],
+    ids: &[&str],
+    mut budget: Budget,
+) -> Result<Result<(Vec<Annotated>, Budget), TooLarge>, IndexError> {
+    let mut out = Vec::with_capacity(batch.len());
+    for at in batch {
+        let Some((path, _)) = at.first() else {
+            continue;
+        };
+        let rows = (
+            blob_at(conn, sides.list(COMPARE), path)?,
+            blob_at(conn, sides.list(BASE), path)?,
+        );
+        let (Some(compare), Some(base)) = rows else {
+            continue;
+        };
+        let compare_tree = stored_tree(conn, checked, compare)?;
+        // One stored file on both sides is read once.
+        let base_tree = match base == compare {
+            true => None,
+            false => Some(stored_tree(conn, checked, base)?),
+        };
+        let read = compare_tree.bytes + base_tree.as_ref().map_or(0, |t| t.bytes);
+        let trees = [&compare_tree, base_tree.as_ref().unwrap_or(&compare_tree)];
+        let found = budget
+            .has_read(read)
+            .and_then(|()| annotated_in(path, trees, at, ids, &mut budget));
+        match found {
+            Ok(found) => out.push(found),
+            Err(over) => return Ok(Err(over)),
+        }
+    }
+    Ok(Ok((out, budget)))
+}
+
+fn annotated_in(
+    path: &str,
+    stored: [&StoredTree; 2],
+    wanted: &[(String, usize)],
+    ids: &[&str],
+    budget: &mut Budget,
+) -> Result<Annotated, TooLarge> {
+    let wanted: HashSet<&str> = wanted.iter().map(|&(_, i)| ids[i]).collect();
+    let ords = stored.map(|s| {
+        let mut ords: HashMap<&str, usize> = HashMap::with_capacity(wanted.len());
+        for (ord, d) in s.tree.definitions.iter().enumerate() {
+            if wanted.contains(d.id.as_str()) {
+                ords.entry(&d.id).or_insert(ord);
+            }
+        }
+        ords
+    });
+    // In file order, so that the answer does not depend on a hash map's.
+    let mut found: Vec<[usize; 2]> = ords[COMPARE]
+        .iter()
+        .filter_map(|(id, &c)| Some([c, *ords[BASE].get(id)?]))
+        .collect();
+    found.sort_unstable();
+    budget.spend(std::mem::size_of::<Annotated>() + path.len())?;
+    let mut around = stored.map(|s| Around::new(&s.tree));
+    let mut both = Vec::with_capacity(found.len());
+    for ords in found {
+        let [c, b] = [COMPARE, BASE].map(|s| &stored[s].tree.definitions[ords[s]]);
+        budget.spend(std::mem::size_of::<NodeDiff>() + Kept::text(c) + Kept::text(b))?;
+        let c_up = around[COMPARE].parent_of(ords[COMPARE], budget)?;
+        let b_up = around[BASE].parent_of(ords[BASE], budget)?;
+        both.push([Kept::of(c, c_up), Kept::of(b, b_up)]);
+    }
+    Ok(Annotated {
+        path: path.to_owned(),
+        both,
+        enclosing: around.map(|a| a.out),
+    })
 }
 
 /// Why each side of a file cannot be fully compared.
@@ -675,6 +785,16 @@ impl Found {
         }
     }
 
+    /// The same, when its annotation changed too. A definition on both sides has then changed for
+    /// certain, also when its code cannot be compared; `reason` still says that it cannot.
+    fn with_meaning(mut self) -> Self {
+        if self.on.iter().all(Option::is_some) && self.link.is_none() {
+            self.change = NodeChange::Modified;
+        }
+        self.fields.push(ChangedField::Meaning);
+        self
+    }
+
     /// Its id: the compare side's, when it is there.
     fn id(&self) -> &str {
         let on = self.on[COMPARE].as_ref().or(self.on[BASE].as_ref());
@@ -821,11 +941,15 @@ fn count_enclosing(found: &Found, chains: &mut [Chains]) {
 pub(super) fn finish(
     files: Vec<ComparedFile>,
     settled: Settled,
+    annotated: Vec<Annotated>,
+    marks: &Marks<'_>,
     places: &Places<'_>,
     budget: &mut Budget,
 ) -> Result<Marked, TooLarge> {
     let mut found: Vec<Found> = Vec::new();
-    let mut around: Vec<FileAround> = Vec::with_capacity(files.len());
+    // The changed files, then `annotated`: a path in both is here twice, and the marks on what is
+    // in it add up by path and id.
+    let mut around: Vec<FileAround> = Vec::with_capacity(files.len() + annotated.len());
     let mut diffs: Vec<FileDiff> = Vec::with_capacity(files.len());
     // Each lone definition is used once: in the pair it moved in, or on its own.
     let mut lone: Vec<[Vec<Option<Kept>>; 2]> = Vec::with_capacity(files.len());
@@ -838,6 +962,17 @@ pub(super) fn finish(
             file.lone
                 .map(|lone| lone.into_iter().map(|l| Some(l.kept)).collect()),
         );
+        around.push(FileAround {
+            path: file.path,
+            enclosing: file.enclosing,
+        });
+    }
+    for file in annotated {
+        let f = around.len();
+        for [c, b] in file.both {
+            let same = Verdict::Modified(Vec::new());
+            found.push(Found::of((f, c), (f, b), same));
+        }
         around.push(FileAround {
             path: file.path,
             enclosing: file.enclosing,
@@ -858,12 +993,20 @@ pub(super) fn finish(
             });
         }
     }
+    // Everything so far is on both sides.
+    let mut found: Vec<Found> = found
+        .into_iter()
+        .map(|f| match marks.both.contains(f.id()) {
+            true => f.with_meaning(),
+            false => f,
+        })
+        .collect();
     for (there, lookups) in settled.lookups.into_iter().enumerate() {
         let side = other(there);
         for lookup in lookups {
             let mut on = [None, None];
             on[side] = take(side, lookup.at);
-            found.push(Found {
+            let one = Found {
                 change: match lookup.reason {
                     Some(_) => NodeChange::NotComparable,
                     None if side == COMPARE => NodeChange::Added,
@@ -874,6 +1017,12 @@ pub(super) fn finish(
                 link: None,
                 reason: lookup.reason,
                 held: lookup.held,
+            };
+            // One that is added or removed has all of it added or removed.
+            let marked = marks.both.contains(one.id()) || marks.one.contains(one.id());
+            found.push(match one.reason.is_some() && marked {
+                true => one.with_meaning(),
+                false => one,
             });
         }
     }

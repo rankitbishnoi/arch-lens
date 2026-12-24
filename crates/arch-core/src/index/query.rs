@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::str::FromStr as _;
 
-use rusqlite::{Connection, OptionalExtension as _, params};
+use rusqlite::{Connection, OptionalExtension as _, Statement, params};
 
 use crate::extract::{Definition, DefinitionKind, FileExtraction, PackError, Problem};
 use crate::git_reader::BlobId;
@@ -240,6 +240,67 @@ pub(super) const NEXT_HOLDER: &str = "SELECT d.k FROM defs d WHERE d.id = ?1 AND
 const FIRST_PATHS: &str =
     "SELECT path FROM ref_files WHERE blob_id = ?1 AND ref_id = ?2 ORDER BY path LIMIT ?3";
 
+/// Up to `limit` paths of list `ref_id` that hold a definition with id `id`, in path order, each
+/// with the definition's key: from each of the first `limit` stored files that hold the id.
+/// `next` and `first` are [`NEXT_HOLDER`] and [`FIRST_PATHS`]. The keys are not checked.
+fn holders(
+    next: &mut Statement<'_>,
+    first: &mut Statement<'_>,
+    ref_id: i64,
+    id: &str,
+    limit: usize,
+) -> Result<Vec<(String, i64)>, IndexError> {
+    let mut rows: Vec<(String, i64)> = Vec::new();
+    let mut from = 0i64;
+    for _ in 0..limit {
+        let Some(k) = next
+            .query_row(params![id, from, ref_id], |r| r.get::<_, i64>(0))
+            .optional()
+            .map_err(super::typed)?
+        else {
+            break;
+        };
+        let blob_id = k >> POSITION_BITS;
+        let paths = first
+            .query_map(params![blob_id, ref_id, sql_limit(limit)], |r| r.get(0))?
+            .collect::<Result<Vec<String>, _>>()
+            .map_err(super::typed)?;
+        rows.extend(paths.into_iter().map(|p| (p, k)));
+        match (blob_id + 1).checked_mul(1 << POSITION_BITS) {
+            Some(after) if after > from => from = after,
+            _ => break,
+        }
+    }
+    rows.sort_unstable();
+    rows.truncate(limit);
+    Ok(rows)
+}
+
+/// Passes up to `limit` paths that hold each of `ids` in list `list` to `each`, with the id's
+/// position in `ids`, until `each` returns `false`: the paths [`paths_by_id`] gives, but without
+/// loading a stored file, so the caller has to check that the file there has the id.
+pub(crate) fn unchecked_paths(
+    conn: &Connection,
+    list: &str,
+    ids: &[&str],
+    limit: usize,
+    each: &mut dyn FnMut(usize, String) -> bool,
+) -> Result<(), IndexError> {
+    let Some(ref_id) = lists::find(conn, list)? else {
+        return Ok(());
+    };
+    let mut next = conn.prepare_cached(NEXT_HOLDER)?;
+    let mut first = conn.prepare_cached(FIRST_PATHS)?;
+    for (i, id) in ids.iter().enumerate() {
+        for (path, _) in holders(&mut next, &mut first, ref_id, id, limit)? {
+            if !each(i, path) {
+                return Ok(());
+            }
+        }
+    }
+    Ok(())
+}
+
 /// For each of `ids`, up to `limit` paths of list `list` that hold a definition with that id, in
 /// path order; an id the list does not hold maps to no paths. The paths come from the first
 /// `limit` stored files that hold the id, in store order, so for an id in more files than that
@@ -268,30 +329,7 @@ pub(crate) fn paths_by_id(
         if out.contains_key(id) {
             continue;
         }
-        // (path, key) from each of the first `limit` stored files that hold the id.
-        let mut rows: Vec<(String, i64)> = Vec::new();
-        let mut from = 0i64;
-        for _ in 0..limit {
-            let Some(k) = next
-                .query_row(params![id, from, ref_id], |r| r.get::<_, i64>(0))
-                .optional()
-                .map_err(super::typed)?
-            else {
-                break;
-            };
-            let blob_id = k >> POSITION_BITS;
-            let paths = first
-                .query_map(params![blob_id, ref_id, sql_limit(limit)], |r| r.get(0))?
-                .collect::<Result<Vec<String>, _>>()
-                .map_err(super::typed)?;
-            rows.extend(paths.into_iter().map(|p| (p, k)));
-            match (blob_id + 1).checked_mul(1 << POSITION_BITS) {
-                Some(after) if after > from => from = after,
-                _ => break,
-            }
-        }
-        rows.sort_unstable();
-        rows.truncate(limit);
+        let rows = holders(&mut next, &mut first, ref_id, id, limit)?;
         to_check.extend(rows.iter().map(|&(_, k)| (k, id)));
         out.insert(id.to_owned(), rows.into_iter().map(|(p, _)| p).collect());
     }
