@@ -13,15 +13,15 @@ use crate::index::query::{Checked, FileTree, Stamp, StoredTree};
 
 use super::super::{Capped, MAX_PROBLEMS, NodeKind, screens::node_kind};
 use super::{
-    BASE, Budget, COMPARE, ChangeCounts, ChangedField, ChangedPath, Dir, FileDiff, FileGap,
-    FileProblem, FileStatus, NodeChange, NodeDiff, NodeSide, NotComparable, ParentDiff, ParentRef,
-    Places, Sides, Tally, TooLarge, dir_of, other,
+    BASE, Budget, COMPARE, ChangeCounts, ChangedField, ChangedPath, Dir, FileCounts, FileDiff,
+    FileGap, FileProblem, FileStatus, NodeChange, NodeDiff, NodeSide, NotComparable, ParentDiff,
+    ParentRef, Places, RenameLink, Sides, Tally, TooLarge, dir_of, other,
 };
 
 /// A definition that encloses one that is kept, so the marks on it can be counted.
 #[derive(Debug)]
-struct Enclosing {
-    id: String,
+pub(super) struct Enclosing {
+    pub(super) id: String,
     kind: NodeKind,
     /// Its own enclosing definition's position in the same list.
     up: Option<u32>,
@@ -29,14 +29,14 @@ struct Enclosing {
 
 /// What an answer says of one definition.
 #[derive(Debug)]
-struct Kept {
-    id: String,
-    label: String,
-    kind: NodeKind,
-    pack_kind: String,
+pub(super) struct Kept {
+    pub(super) id: String,
+    pub(super) label: String,
+    pub(super) kind: NodeKind,
+    pub(super) pack_kind: String,
     lines: Range<u32>,
     /// The definition around it, in its file's [`Enclosing`] list.
-    up: Option<u32>,
+    pub(super) up: Option<u32>,
 }
 
 impl Kept {
@@ -59,13 +59,13 @@ impl Kept {
 
 /// A definition its file has on one side only.
 #[derive(Debug)]
-struct Lone {
-    kept: Kept,
-    signature: String,
-    body: Option<BodyHash>,
+pub(super) struct Lone {
+    pub(super) kept: Kept,
+    pub(super) signature: String,
+    pub(super) body: Option<BodyHash>,
     /// Its position in the file, and its parent's.
-    ord: u32,
-    parent: Option<u32>,
+    pub(super) ord: u32,
+    pub(super) parent: Option<u32>,
     /// Why its being on this side alone proves nothing, if so.
     gap: Option<NotComparable>,
 }
@@ -82,7 +82,7 @@ impl Kept {
 
 /// What became of a definition found on both sides.
 #[derive(Debug, PartialEq, Eq)]
-enum Verdict {
+pub(super) enum Verdict {
     Same,
     Modified(Vec<ChangedField>),
     NotComparable(NotComparable),
@@ -103,16 +103,17 @@ impl Verdict {
 #[derive(Debug)]
 pub(super) struct ComparedFile {
     pub(super) path: String,
-    exists: [bool; 2],
+    pub(super) exists: [bool; 2],
     /// The stamp of each side a list holds.
-    stamps: [Option<Stamp>; 2],
+    pub(super) stamps: [Option<Stamp>; 2],
     gaps: [Vec<NotComparable>; 2],
     problems: [Capped<FileProblem>; 2],
     namespaces: [Option<String>; 2],
     /// Definitions on both sides that differ or cannot be compared: compare's, then base's.
     both: Vec<([Kept; 2], Verdict)>,
-    lone: [Vec<Lone>; 2],
-    enclosing: [Vec<Enclosing>; 2],
+    /// By side, in the order of `ord`.
+    pub(super) lone: [Vec<Lone>; 2],
+    pub(super) enclosing: [Vec<Enclosing>; 2],
 }
 
 impl ComparedFile {
@@ -121,7 +122,7 @@ impl ComparedFile {
         self.stamps.iter().any(Option::is_some)
     }
 
-    fn flagged(&self, side: usize) -> bool {
+    pub(super) fn flagged(&self, side: usize) -> bool {
         self.gaps[side].contains(&NotComparable::Flagged)
     }
 
@@ -433,15 +434,15 @@ fn compare_file(
 }
 
 /// A definition in one of the files: the file, and its position among the file's lone ones.
-type At = (usize, usize);
+pub(super) type At = (usize, usize);
 
 /// A definition only one side has, whose id to look up in the other side's list.
 #[derive(Debug)]
 pub(super) struct Lookup {
     /// Whether that list holds it.
     pub(super) held: bool,
-    at: At,
-    reason: Option<NotComparable>,
+    pub(super) at: At,
+    pub(super) reason: Option<NotComparable>,
 }
 
 impl Lookup {
@@ -455,9 +456,20 @@ impl Lookup {
 #[derive(Debug)]
 pub(super) struct Settled {
     /// The same definition at another path: the compare side, the base side, and what it is.
-    moved: Vec<([At; 2], Verdict)>,
+    pub(super) moved: Vec<([At; 2], Verdict)>,
+    /// The same definition under another id. None of these is in `lookups`.
+    pub(super) renamed: Vec<Renamed>,
     /// By the side whose list to look in: the definitions only the *other* side has.
     pub(super) lookups: [Vec<Lookup>; 2],
+}
+
+/// A definition with another id on each side.
+#[derive(Debug)]
+pub(super) struct Renamed {
+    /// The compare side, the base side.
+    pub(super) ats: [At; 2],
+    pub(super) fields: Vec<ChangedField>,
+    pub(super) link: RenameLink,
 }
 
 /// Settles the definitions their files have on one side only.
@@ -575,7 +587,11 @@ pub(super) fn settle(files: &[ComparedFile]) -> Settled {
         }
     }
     doubt_misplaced(files, &mut lookups);
-    Settled { moved, lookups }
+    Settled {
+        moved,
+        renamed: Vec::new(),
+        lookups,
+    }
 }
 
 /// The same doubt as in one file, for a file that moved and has a problem at its new place: a
@@ -626,6 +642,7 @@ fn lost_under(lone: &[Lone], paired: &[bool]) -> Vec<bool> {
 /// The finished lists.
 pub(super) struct Marked {
     pub(super) total: ChangeCounts,
+    pub(super) total_files: FileCounts,
     pub(super) files: Vec<FileDiff>,
     pub(super) nodes: Vec<NodeDiff>,
     pub(super) parents: Vec<ParentDiff>,
@@ -636,6 +653,7 @@ struct Found {
     change: NodeChange,
     on: [Option<(usize, Kept)>; 2],
     fields: Vec<ChangedField>,
+    link: Option<RenameLink>,
     reason: Option<NotComparable>,
     held: bool,
 }
@@ -651,12 +669,13 @@ impl Found {
             change,
             on: [Some(compare), Some(base)],
             fields,
+            link: None,
             reason,
             held: false,
         }
     }
 
-    /// Its id: the same on both sides.
+    /// Its id: the compare side's, when it is there.
     fn id(&self) -> &str {
         let on = self.on[COMPARE].as_ref().or(self.on[BASE].as_ref());
         on.map_or("", |(_, kept)| &kept.id)
@@ -712,21 +731,44 @@ impl Chains {
 
     /// Adds each count to everything around it, and all of them to `out`.
     fn roll_up<'a>(mut self, file: &'a FileAround, out: &mut Enclosed<'a>) {
-        // What is around these differs from side to side: once in each that either side has.
-        for ((compare, base), counts) in &self.apart {
-            let mut seen: HashSet<&str> = HashSet::new();
+        // What is around these differs from side to side: once in each that either side has. Each
+        // id gets a number first, so that a deep chain is not hashed again for every change.
+        let mut numbers: HashMap<&str, usize> = HashMap::new();
+        let mut each: Vec<(&'a Enclosing, ChangeCounts, usize)> = Vec::new();
+        let number = [COMPARE, BASE].map(|side| -> Vec<usize> {
+            if self.apart.is_empty() {
+                return Vec::new();
+            }
+            let of = |e: &'a Enclosing| {
+                #[cfg(test)]
+                super::tests::count_id();
+                *numbers.entry(&e.id).or_insert_with(|| {
+                    each.push((e, ChangeCounts::default(), usize::MAX));
+                    each.len() - 1
+                })
+            };
+            file.enclosing[side].iter().map(of).collect()
+        });
+        for (n, ((compare, base), counts)) in self.apart.iter().enumerate() {
             for (side, at) in [(COMPARE, *compare), (BASE, *base)] {
                 let mut next = Some(at);
                 while let Some(at) = next {
-                    let e = &file.enclosing[side][at as usize];
-                    if seen.insert(&e.id) {
-                        out.entry((&file.path, &e.id))
-                            .or_insert((e.kind, ChangeCounts::default()))
-                            .1
-                            .add(counts);
+                    let (_, sum, seen) = &mut each[number[side][at as usize]];
+                    if std::mem::replace(seen, n) != n {
+                        sum.add(counts);
                     }
-                    next = e.up;
+                    next = file.enclosing[side][at as usize].up;
                 }
+            }
+        }
+        for (e, counts, _) in each {
+            if counts != ChangeCounts::default() {
+                #[cfg(test)]
+                super::tests::count_id();
+                out.entry((&file.path, &e.id))
+                    .or_insert((e.kind, ChangeCounts::default()))
+                    .1
+                    .add(&counts);
             }
         }
         for side in [COMPARE, BASE] {
@@ -807,6 +849,15 @@ pub(super) fn finish(
             found.push(Found::of(c, b, verdict));
         }
     }
+    for Renamed { ats, fields, link } in settled.renamed {
+        if let (Some(c), Some(b)) = (take(COMPARE, ats[COMPARE]), take(BASE, ats[BASE])) {
+            found.push(Found {
+                fields,
+                link: Some(link),
+                ..Found::of(c, b, Verdict::Same)
+            });
+        }
+    }
     for (there, lookups) in settled.lookups.into_iter().enumerate() {
         let side = other(there);
         for lookup in lookups {
@@ -820,6 +871,7 @@ pub(super) fn finish(
                 },
                 on,
                 fields: Vec::new(),
+                link: None,
                 reason: lookup.reason,
                 held: lookup.held,
             });
@@ -878,6 +930,7 @@ pub(super) fn finish(
             base,
             compare,
             fields: found.fields,
+            linked_by: found.link,
             reason: found.reason,
             still_held: found.held,
         });
@@ -886,7 +939,23 @@ pub(super) fn finish(
     for (chains, file) in chains.into_iter().zip(&around) {
         chains.roll_up(file, &mut enclosed);
     }
+    // Every changed file, whether or not a definition in it is known to have changed.
+    let counted: Vec<FileCounts> = diffs.iter().map(FileCounts::of).collect();
+    for (f, file) in diffs.iter().enumerate() {
+        let on = [
+            file.change != FileStatus::Removed,
+            file.change != FileStatus::Added,
+        ];
+        let dir = dir_of(&around[f].path);
+        let dirs = [COMPARE, BASE].map(|side| on[side].then_some((places.0[f][side], dir)));
+        tally.count_file(&counted[f], dirs);
+    }
     let mut parents = tally.parents(budget)?;
+    let of_path: HashMap<&str, FileCounts> = around
+        .iter()
+        .zip(&counted)
+        .map(|(file, counts)| (file.path.as_str(), *counts))
+        .collect();
     let mut enclosed: Vec<_> = enclosed.into_iter().collect();
     enclosed.sort_unstable_by_key(|&(key, _)| key);
     for ((path, id), (kind, counts)) in enclosed {
@@ -899,10 +968,12 @@ pub(super) fn finish(
             },
             contains_changes: counts.any_change(),
             counts,
+            files: of_path.get(path).copied().unwrap_or_default(),
         });
     }
     Ok(Marked {
-        total: tally.total,
+        total: tally.total.nodes,
+        total_files: tally.total.files,
         files: diffs,
         nodes,
         parents,

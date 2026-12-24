@@ -1,5 +1,6 @@
 //! [`Query::diff`]: what differs between two lists. The answer's types, which files to compare,
-//! and the marks on everything around a change. Comparing definitions is in [`nodes`].
+//! and the marks on everything around a change. Comparing definitions is in [`nodes`], and telling
+//! a renamed one in [`pair`].
 //!
 //! It runs in three phases, so that no git or disk work happens inside a read transaction and no
 //! transaction covers the whole diff: find the changed paths; look up, in git or on disk, the
@@ -7,6 +8,7 @@
 //! first checks neither list has moved.
 
 mod nodes;
+mod pair;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
@@ -61,7 +63,9 @@ pub enum NodeChange {
     Modified,
     /// Only in the base list.
     Removed,
-    /// In both, the same, at another path.
+    /// In both, at another path or under another id. Under the same id, nothing in it changed;
+    /// under another one, [`NodeDiff::linked_by`] says why the two are taken for one, and
+    /// [`NodeDiff::fields`] what changed besides the name.
     Renamed,
     /// It cannot be said what happened to it; [`NodeDiff::reason`] says why.
     NotComparable,
@@ -76,6 +80,24 @@ pub enum ChangedField {
     Signature,
     /// The body, comments and formatting aside.
     Body,
+}
+
+/// What links the two ids of a renamed definition, besides the code they share. Of several that
+/// hold, the first in this order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum RenameLink {
+    /// The same definition is around both, or one that was itself renamed or moved.
+    Parent,
+    /// The same file holds both.
+    File,
+    /// Two types with members in common. Under one name, at least one member is the same; under
+    /// two, each has the same members as the other and most of them are the same.
+    Members,
+    /// Only the name: a callable that went from one place that is still there to another that
+    /// was there before, or a type with no members. The weakest link.
+    Name,
 }
 
 /// Why a file, or a definition in it, cannot be fully compared.
@@ -182,8 +204,15 @@ pub struct NodeDiff {
     pub base: Option<NodeSide>,
     /// The definition in the list asked about.
     pub compare: Option<NodeSide>,
-    /// What differs, for [`NodeChange::Modified`].
+    /// What differs, for [`NodeChange::Modified`], and for a [`NodeChange::Renamed`] definition
+    /// under another id. There, a signature that differs only by the definition's own new name
+    /// does not count, when each has its name in it once. One that names itself again, or a
+    /// renamed type around it (`Order copy()`), does: that may be more than the name. So does a
+    /// parameter type that the id gives in full and that is another one now, by an import, say.
     pub fields: Vec<ChangedField>,
+    /// For a definition that has another id on each side: what says that it is one definition.
+    /// `None` for every other.
+    pub linked_by: Option<RenameLink>,
     /// Why it cannot be compared, for [`NodeChange::NotComparable`].
     pub reason: Option<NotComparable>,
     /// For a definition on one side only: whether the other list still holds its id, at another
@@ -203,7 +232,8 @@ pub struct ChangeCounts {
     pub modified: u64,
     /// Removed.
     pub removed: u64,
-    /// Renamed or moved.
+    /// Renamed or moved. Under another id, the body or signature may have changed too, which
+    /// `modified` does not count: see [`NodeDiff::fields`].
     pub renamed: u64,
     /// Not comparable.
     pub not_comparable: u64,
@@ -271,21 +301,31 @@ pub struct FileCounts {
 }
 
 impl FileCounts {
-    fn of(files: &[FileDiff]) -> Self {
+    /// The counts of one file.
+    fn of(f: &FileDiff) -> Self {
         let mut out = FileCounts::default();
-        for f in files {
-            match f.change {
-                FileStatus::Added => out.added += 1,
-                FileStatus::Modified => out.modified += 1,
-                FileStatus::Removed => out.removed += 1,
-            }
-            out.not_comparable += u64::from(f.base.is_some() || f.compare.is_some());
+        match f.change {
+            FileStatus::Added => out.added = 1,
+            FileStatus::Modified => out.modified = 1,
+            FileStatus::Removed => out.removed = 1,
         }
+        out.not_comparable = u64::from(f.base.is_some() || f.compare.is_some());
         out
+    }
+
+    fn add(&mut self, other: &FileCounts) {
+        self.added += other.added;
+        self.modified += other.modified;
+        self.removed += other.removed;
+        self.not_comparable += other.not_comparable;
+    }
+
+    fn any_change(&self) -> bool {
+        self.added + self.modified + self.removed > 0
     }
 }
 
-/// Something that holds a changed definition, addressed as its own screen is.
+/// Something that holds a changed definition or file, addressed as its own screen is.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(
     tag = "parent",
@@ -330,8 +370,13 @@ pub struct ParentDiff {
     /// The changed definitions under it, at any depth. One that moved counts under its old
     /// parents and its new ones, once in each.
     pub counts: ChangeCounts,
-    /// Whether anything under it is known to have changed. Definitions that cannot be compared
-    /// are counted, but do not set this.
+    /// The changed files under it, at any depth, those that show no changed definition included:
+    /// an import may have changed, or the file could not be read. For a definition, the one file
+    /// it is in. A file that another container claims on each side counts in both.
+    pub files: FileCounts,
+    /// Whether anything under it is known to have changed. For the system, a container or a
+    /// directory, a changed file is enough. For a definition, only a definition under it is:
+    /// those that cannot be compared are counted, but do not set this.
     pub contains_changes: bool,
 }
 
@@ -350,8 +395,8 @@ pub struct Diff {
     /// Every definition that changed or cannot be compared, by path (the one in the list asked
     /// about, when it is there), then id.
     pub nodes: Vec<NodeDiff>,
-    /// Everything that holds one of `nodes`: the system, containers, directories, then
-    /// definitions.
+    /// Everything that holds one of `files` or `nodes`: the system, containers, directories,
+    /// then definitions.
     pub parents: Vec<ParentDiff>,
     /// Changed files that no pack claims, such as a README: neither list holds them, nor any
     /// file with their extension. `None` when one side is the working tree, whose list does not
@@ -540,6 +585,7 @@ pub(super) fn diff(q: &mut Query<'_>, pair: &Pair) -> Result<Option<Diff>, Query
             return Ok(None);
         }
     }
+    pair::pair_renamed(&files, &mut settled);
     let places = Places::of(&files, sides);
     let marked = nodes::finish(files, settled, &places, &mut budget)?;
 
@@ -560,7 +606,7 @@ pub(super) fn diff(q: &mut Query<'_>, pair: &Pair) -> Result<Option<Diff>, Query
         },
         summary: DiffSummary {
             nodes: marked.total,
-            files: FileCounts::of(&marked.files),
+            files: marked.total_files,
         },
         files: marked.files,
         nodes: marked.nodes,
@@ -810,69 +856,108 @@ fn is_above(dir: &str, under: &str) -> bool {
         .is_some_and(|rest| dir.is_empty() || rest.is_empty() || rest.starts_with('/'))
 }
 
+/// The changes under one place: its definitions and its files.
+#[derive(Debug, Clone, Copy, Default)]
+struct Under {
+    nodes: ChangeCounts,
+    files: FileCounts,
+}
+
+impl Under {
+    fn add(&mut self, other: &Under) {
+        self.nodes.add(&other.nodes);
+        self.files.add(&other.files);
+    }
+}
+
 /// Counts changes under directories, containers and the system. Changes are gathered by the one
 /// or two directories they are in first, so a deep path is walked once per directory, not once
 /// per definition.
 #[derive(Default)]
 struct Tally<'a> {
-    total: ChangeCounts,
-    by_dirs: HashMap<(Dir<'a>, Option<Dir<'a>>), ChangeCounts>,
+    total: Under,
+    by_dirs: HashMap<(Dir<'a>, Option<Dir<'a>>), Under>,
 }
 
 impl<'a> Tally<'a> {
     /// Counts one change in `places`: where it is on each side it is on.
     fn count(&mut self, change: NodeChange, places: [Option<Dir<'a>>; 2]) {
-        self.total.count(change);
-        let (first, second) = match places {
+        self.total.nodes.count(change);
+        if let Some(under) = self.at(places) {
+            under.nodes.count(change);
+        }
+    }
+
+    /// Counts one file in `places`: where it is on each side it is on.
+    fn count_file(&mut self, file: &FileCounts, places: [Option<Dir<'a>>; 2]) {
+        self.total.files.add(file);
+        if let Some(under) = self.at(places) {
+            under.files.add(file);
+        }
+    }
+
+    fn at(&mut self, places: [Option<Dir<'a>>; 2]) -> Option<&mut Under> {
+        let at = match places {
             [Some(a), Some(b)] if a != b => (a, Some(b)),
             [Some(a), _] | [None, Some(a)] => (a, None),
-            [None, None] => return,
+            [None, None] => return None,
         };
-        self.by_dirs
-            .entry((first, second))
-            .or_default()
-            .count(change);
+        Some(self.by_dirs.entry(at).or_default())
     }
 
     /// The marks on the system, each container and each directory, in that order.
     fn parents(&self, budget: &mut Budget) -> Result<Vec<ParentDiff>, TooLarge> {
         let size = std::mem::size_of::<ParentDiff>();
-        let mut containers: HashMap<Option<&str>, ChangeCounts> = HashMap::new();
+        let mut containers: HashMap<Option<&str>, Under> = HashMap::new();
         // By length first, so the longest left is never above another one left. With each
         // directory's changes, the ones to take off again: a move is counted from both its
-        // places, and so twice from the nearest directory that holds both.
-        let mut left: BTreeMap<(usize, Dir<'_>), [ChangeCounts; 2]> = BTreeMap::new();
+        // places, and so twice from the nearest directory that holds both. A file is at one path,
+        // so it is never one of those.
+        let mut left: BTreeMap<(usize, Dir<'_>), (Under, ChangeCounts)> = BTreeMap::new();
         for (&((container, dir), second), counts) in &self.by_dirs {
             containers.entry(container).or_default().add(counts);
-            left.entry((dir.len(), (container, dir))).or_default()[0].add(counts);
+            left.entry((dir.len(), (container, dir)))
+                .or_default()
+                .0
+                .add(counts);
             let Some((to, to_dir)) = second else {
                 continue;
             };
-            left.entry((to_dir.len(), (to, to_dir))).or_default()[0].add(counts);
+            left.entry((to_dir.len(), (to, to_dir)))
+                .or_default()
+                .0
+                .add(counts);
             if to == container {
                 let both = shared_dir(dir, to_dir);
-                left.entry((both.len(), (to, both))).or_default()[1].add(counts);
+                left.entry((both.len(), (to, both)))
+                    .or_default()
+                    .1
+                    .add(&counts.nodes);
             } else {
                 containers.entry(to).or_default().add(counts);
             }
         }
         // Each directory once: its total is complete when it comes, and goes to the one above.
-        let mut dirs: Vec<(Dir<'_>, ChangeCounts)> = Vec::new();
-        while let Some(((_, (container, dir)), [mut counts, twice])) = left.pop_last() {
+        let mut dirs: Vec<(Dir<'_>, Under)> = Vec::new();
+        while let Some(((_, (container, dir)), (mut counts, twice))) = left.pop_last() {
             budget.spend(size + container.map_or(0, str::len) + dir.len())?;
-            counts.take_off(&twice);
+            counts.nodes.take_off(&twice);
             if !dir.is_empty() {
                 let above = dir_of(dir);
-                left.entry((above.len(), (container, above))).or_default()[0].add(&counts);
+                left.entry((above.len(), (container, above)))
+                    .or_default()
+                    .0
+                    .add(&counts);
             }
             dirs.push(((container, dir), counts));
         }
         let mut out = Vec::new();
-        let mut push = |at: ParentRef, counts: ChangeCounts| {
+        let mut push = |at: ParentRef, under: Under| {
             out.push(ParentDiff {
                 at,
-                contains_changes: counts.any_change(),
-                counts,
+                contains_changes: under.nodes.any_change() || under.files.any_change(),
+                counts: under.nodes,
+                files: under.files,
             })
         };
         let name = |container: Option<&str>| container.unwrap_or(UNASSIGNED).to_owned();
@@ -913,9 +998,27 @@ pub(crate) mod tests {
         pub(crate) static LAST_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         /// What the last diff's budget had counted when it stopped.
         pub(crate) static LAST_SPEND: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        /// How many ids were looked up to mark what is around changes whose parents differ from
+        /// side to side, and how many names of renamed definitions a word was held against.
+        pub(crate) static IDS_COUNTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        pub(crate) static NAMES_TRIED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        /// How many bytes of ids and signatures were read to set names aside in them.
+        pub(crate) static TEXT_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         /// Run after each batch of files, outside any transaction.
         pub(crate) static AFTER_BATCH: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
             const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn count_id() {
+        IDS_COUNTED.with(|n| n.set(n.get() + 1));
+    }
+
+    pub(super) fn count_name() {
+        NAMES_TRIED.with(|n| n.set(n.get() + 1));
+    }
+
+    pub(super) fn count_text(text: &str) {
+        TEXT_READ.with(|n| n.set(n.get() + text.len()));
     }
 
     pub(super) fn after_batch() {

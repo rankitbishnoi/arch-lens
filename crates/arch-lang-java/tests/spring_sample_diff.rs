@@ -102,7 +102,12 @@ fn a_broken_method_header_is_not_a_changed_class() {
             format!("notcomparable\t{service}#count()\t{SERVICE}\t-"),
         ]
     );
-    assert!(d.parents.iter().all(|p| !p.contains_changes));
+    // The file changed, which marks what holds it; no definition is known to contain a change.
+    for p in &d.parents {
+        let in_code = matches!(p.at, ParentRef::Node { .. });
+        assert_eq!(p.contains_changes, !in_code, "{:?}", p.at);
+        assert_eq!((p.files.modified, p.files.not_comparable), (1, 1));
+    }
     assert_eq!(d.files[0].compare.as_ref().unwrap().problems.total, 1);
 }
 

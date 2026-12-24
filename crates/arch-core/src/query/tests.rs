@@ -307,10 +307,16 @@ impl crate::extract::LanguagePack for Mini {
                 Some(&"fn") => DefinitionKind::Callable,
                 _ => continue,
             };
-            let mut d =
-                Definition::new(words[1], kind, "k", words[1], 0..1, "", Visibility::Public);
-            if let Some(parent) = words.get(2) {
+            // `<kind> <id> [<parent>] [label=<l>] [body=<b>] [sig=<s>]`
+            let opt = |key: &str| words.iter().find_map(|w| w.strip_prefix(key));
+            let label = opt("label=").unwrap_or(words[1]);
+            let sig = opt("sig=").unwrap_or("");
+            let mut d = Definition::new(words[1], kind, "k", label, 0..1, sig, Visibility::Public);
+            if let Some(parent) = words.get(2).filter(|w| !w.contains('=')) {
                 d = d.with_parent(*parent);
+            }
+            if let Some(body) = opt("body=") {
+                d = d.with_body_hash(crate::extract::BodyHash::of(body.as_bytes()));
             }
             out.definitions.push(d);
         }
@@ -1742,6 +1748,120 @@ fn diff_looks_an_id_up_once_however_many_files_have_it() {
         let id = &n.compare.as_ref().unwrap().id;
         assert_eq!(n.still_held, id == "t:y000", "{id}");
     }
+}
+
+/// The diff of one file, `base` against `compare`, and how many ids it looked up to mark parents and
+/// how many names it held words against.
+fn counted_diff(name: &str, base: String, compare: String) -> (Diff, usize, usize) {
+    let (dir, at) = mini_repo(name, &[("x.mini".to_owned(), base)], ALL);
+    git(&dir, &["branch", "base"]);
+    commit_files(&dir, &[("x.mini".to_owned(), compare)], &[]);
+    let handle = GitReader::open_isolated(&dir).unwrap().handle();
+    let mut index = Index::open(&at).unwrap();
+    let base = Source::Ref("base".to_owned());
+    for source in [&base, &main_branch()] {
+        index_mini(&mut index, &handle, source);
+    }
+    diff::tests::IDS_COUNTED.with(|n| n.set(0));
+    diff::tests::NAMES_TRIED.with(|n| n.set(0));
+    diff::tests::TEXT_READ.with(|n| n.set(0));
+    let mut cache = QueryCache::new();
+    let d = Query::new(&mut index, &handle, &mut cache)
+        .diff(&main_branch(), &base)
+        .unwrap();
+    let ids = diff::tests::IDS_COUNTED.with(std::cell::Cell::get);
+    let names = diff::tests::NAMES_TRIED.with(std::cell::Cell::get);
+    (d, ids, names)
+}
+
+/// A type called `name` with two methods, `depth` types inside each other in it, and the id of the
+/// innermost.
+fn nested_types(name: &str, depth: usize) -> (String, String) {
+    let mut id = format!("t:{name}");
+    let mut text = format!(
+        "type {id} label={name} body=c\nfn {id}#k {id} label=k body=k\nfn {id}#l {id} label=l body=l\n"
+    );
+    for i in 0..depth {
+        let inner = format!("{id}$I{i}");
+        text.push_str(&format!("type {inner} {id} label=I{i} body=c\n"));
+        id = inner;
+    }
+    (text, id)
+}
+
+/// A renamed type puts another chain of parents around everything in it. Marking them takes each
+/// id once, not once for every change under it.
+#[test]
+fn a_renamed_chain_is_looked_up_once_however_many_changes_are_in_it() {
+    const DEPTH: usize = 60;
+    const SIBLINGS: usize = 80;
+    let of = |name: &str| {
+        let (mut text, id) = nested_types(name, DEPTH);
+        for i in 0..SIBLINGS {
+            text.push_str(&format!(
+                "type {id}$S{i} {id} label=S{i} body=c\nfn {id}$S{i}#m {id}$S{i} label=m body=m\n"
+            ));
+        }
+        text
+    };
+    let (d, ids, _) = counted_diff("diff-chain", of("Old"), of("New"));
+    let nodes = 3 + DEPTH + 2 * SIBLINGS;
+    assert_eq!(d.summary.nodes.renamed, nodes as u64);
+    // Every change is under the outermost type, on either side; its own is not.
+    for id in ["t:Old", "t:New"] {
+        let at = |p: &&ParentDiff| matches!(&p.at, ParentRef::Node { id: i, .. } if i == id);
+        let counts = d.parents.iter().find(at).unwrap().counts;
+        assert_eq!(counts.renamed, nodes as u64 - 1, "{id}");
+    }
+    // Each type around a change, on two sides: to number it, and to add it up.
+    assert_eq!(ids, 2 * 2 * (1 + DEPTH + SIBLINGS));
+}
+
+/// The signature of each of many types that may be one is read once or twice, not once for every
+/// other one.
+#[test]
+fn a_signature_is_not_read_again_for_every_candidate() {
+    const WORDS: usize = 1_000;
+    let many = vec!["x"; WORDS].join(",");
+    let of = |name: &str| -> String {
+        (0..16)
+            .map(|i| {
+                let id = format!("t:{name}{i}");
+                // Another signature in each, so that no two are one; their members say that any two are.
+                format!(
+                    "type {id} label={name}{i} body=c sig=@{many},end{name}{i}\nfn {id}#m {id} label=m body=m\n"
+                )
+            })
+            .collect()
+    };
+    let (d, _, _) = counted_diff("diff-signatures", of("Old"), of("New"));
+    assert_eq!((d.summary.nodes.removed, d.summary.nodes.added), (32, 32));
+    let read = diff::tests::TEXT_READ.with(std::cell::Cell::get);
+    let signatures = 2 * 16 * 2 * WORDS;
+    assert!((signatures..3 * signatures).contains(&read), "{read}");
+}
+
+/// Each word of an id is held against the nearest renamed names around it, not all of them, and
+/// each of a signature against none.
+#[test]
+fn a_word_is_held_against_a_bounded_number_of_names() {
+    const WORDS: usize = 500;
+    let of = |name: &str, depth: usize| {
+        let (text, id) = nested_types(name, depth);
+        let many = vec!["x"; WORDS].join(",");
+        format!("{text}fn {id}#m({many}) {id} label=m body=m sig=m({many})\n")
+    };
+    let run = |depth: usize| {
+        let name = format!("diff-names-{depth}");
+        let (d, _, names) = counted_diff(&name, of("Old", depth), of("New", depth));
+        assert_eq!(d.summary.nodes.renamed, 4 + depth as u64);
+        names
+    };
+    // On two sides: `m` and each `x`, and the one name of everything else.
+    let deep = run(100);
+    assert!(deep >= 2 * 16 * WORDS, "{deep}");
+    assert!(deep <= 2 * 16 * (1 + WORDS + 2 + 100), "{deep}");
+    assert!(run(3) < deep / 3);
 }
 
 /// The budget counts at least what the answer holds: every node, file and parent with its text.

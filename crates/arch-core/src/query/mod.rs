@@ -24,8 +24,7 @@
 //!   holds a change (see Diffs).
 //!
 //! Not here yet: lines between boxes, change counts, planned nodes on these screens, and groups
-//! under inferred build units. A diff does not cover flows or annotations yet, and a renamed
-//! definition shows as removed and added.
+//! under inferred build units. A diff does not cover flows or annotations yet.
 //!
 //! # Screens
 //!
@@ -83,7 +82,8 @@
 //! # Diffs
 //!
 //! [`Query::diff`] compares two lists by definition: added, modified (another signature or body
-//! hash), removed, or renamed (the same id and content at another path).
+//! hash), removed, or renamed (the same id and content at another path, or another id: see
+//! Renames below).
 //!
 //! **Which files.** Between two commits, the files git reports as changed between the commits
 //! the lists were indexed from. With the working tree on either side, the paths whose git blob
@@ -95,6 +95,35 @@
 //! **The same id in several files.** The same path matches first. Then, when one copy is left on
 //! each side, it moved; with more, each place stands on its own. [`NodeDiff::still_held`] says
 //! that the other list holds the id somewhere else.
+//!
+//! **Renames.** A definition's id holds its name, so a renamed one is removed and added. The two
+//! are paired when they have the same body hash, something links them, and neither has another
+//! candidate; [`NodeDiff::linked_by`] says what the link was, since a body may be shared by
+//! chance: every empty method has the same one.
+//!
+//! - Two callables of one sort (a constructor is not a method) are linked by the same parent (or
+//!   one that moved or was renamed itself), by the same file, or by the same name when what is
+//!   around each is in both lists.
+//! - Two types also need members in common, because every type with no fields has the same hash.
+//!   Under one name, one member has to be the same. Under two names, each needs the same signature
+//!   but for the name, and the same members as the other, with more than half of them the same:
+//!   classes that implement one interface have the same members too. A member is the same when it
+//!   has the same name, parameter types and body, or signature when it has no body. Two types
+//!   without members pair only under one name with one signature. Types that moved and have
+//!   the same name, signature and members are paired first, by name, however many are alike. A
+//!   nested type also needs one of the links a callable does, any name.
+//! - What is under a renamed type goes with it by its place there, also when its body changed.
+//! - [`NodeDiff::fields`] says what else changed. The signature is left out only when nothing but
+//!   the definition's own name differs, and that is in it once. So a signature that names the
+//!   renamed type itself, such as `Order copy()` in `Order` or `Order implements Comparable<Order>`,
+//!   is listed as changed: core cannot tell such a name from one in an annotation's text. The
+//!   parameter types in a callable's id count as its signature too, since an import can change
+//!   what a type written the same way is.
+//!
+//! Nothing that cannot be compared is paired, nor anything in a file with a problem, stored by
+//! two pack versions, or whose id the other list still holds. All of these still count as
+//! candidates. Of the types that are not paired first, past 16 with one body and one name, or
+//! 256 with one body and one set of members, none is paired.
 //!
 //! **What cannot be compared** is [`NodeChange::NotComparable`], never added or removed. A
 //! definition missing on one side is that when its file there has any problem, its pack failed,
@@ -112,7 +141,10 @@
 //! too.
 //!
 //! **Parents.** Each change counts once in every definition, directory and container around it
-//! and in the system, on both sides of a move ([`Diff::parents`]).
+//! and in the system, on both sides of a move or a rename ([`Diff::parents`]). So does each changed
+//! file, in the directories and containers that hold it and in the system ([`ParentDiff::files`]):
+//! a changed import, or a new file too large to index, marks them though no definition says so.
+//! With the working tree, a new file that was not indexed is not seen at all (see below).
 //!
 //! A diff may take at most [`MAX_DIFF_BYTES`], counted as a screen's budget is: what its answer
 //! holds, and the signatures compared; working copies and the allocator can take it to about
@@ -124,13 +156,26 @@
 //! What it cannot tell:
 //!
 //! - A change outside every definition, such as an import that brings in another class of the same
-//!   name, changes no node and marks no parent. The file is in [`Diff::files`] and counted in
-//!   [`DiffSummary::files`].
+//!   name, changes no node and marks no definition. The file is in [`Diff::files`], and marks its
+//!   directories and container.
+//! - A rename that also changed the body, or that moved a callable to another file under another
+//!   name, shows as removed and added. So does a type whose fields or signature
+//!   changed with its name, which a logger field that names the class is enough for, and one that got a member along with its new
+//!   name.
+//! - A class that moved to another package, whose methods take types it now has to import, has
+//!   other parameter types in all their ids, so it can show as removed and added with them. So can
+//!   one with a single method that was renamed on the way.
+//! - Whether a signature changed besides the name, when the name has a `$` in it or is also a word
+//!   of a parameter type's package: it is then listed as changed.
+//! - Two types whose only member is trivial, such as a private constructor, and whose signatures
+//!   are alike, show as renamed when one goes and the other comes.
+//! - Two callables that share a short body and a link, one deleted and one written in its place,
+//!   show as renamed.
 //! - Symbolic links and submodules are never read. Between two commits, changed ones are counted
 //!   ([`Diff::changed_links`]); with the working tree they are not seen.
 //! - With the working tree, a changed file that neither list holds: `other_files` is `None`, and
-//!   a new file too large to index is not in [`Diff::files`], so a definition that moved into it
-//!   shows as removed.
+//!   a new file too large to index is not in [`Diff::files`] and marks no parent, and a definition
+//!   that moved into it shows as removed.
 //! - With active git filters or a sparse checkout, unchanged working-tree files can show as
 //!   modified or removed ([`Problem::WorktreeNotAsCommitted`]). Files in a working-tree folder
 //!   that cannot be read show as removed, with no warning.
@@ -138,6 +183,11 @@
 //!   with another name and namespace, shows as removed. The other way round, one that moved out of
 //!   such a file shows as added.
 //! - A problem can make a pack read a definition nobody wrote, which shows as added.
+//! - Source that a pack accepts and the compiler would not is read as written. A lone `@` above a
+//!   Java method makes it a constructor, so the method shows as removed and a constructor as
+//!   added.
+//! - When a file with a problem declares one id twice, only the first is compared, so a second one
+//!   typed above it shows as modified.
 //! - What a pack reads as a comment. Java allows Unicode escapes anywhere, so one can end a
 //!   comment that the Java pack takes to go on; the code after it changes no node.
 //! - Text that a file with a problem gained and could not read is counted in the body around it,
@@ -216,7 +266,7 @@ use claims::Claims;
 pub use diff::{
     ChangeCounts, ChangedField, Diff, DiffSummary, FileCounts, FileDiff, FileGap, FileProblem,
     FileStatus, MAX_DIFF_BYTES, MAX_DIFF_READ_BYTES, NodeChange, NodeDiff, NodeSide, NotComparable,
-    ParentDiff, ParentRef,
+    ParentDiff, ParentRef, RenameLink,
 };
 use meaning::Meaning;
 pub use tree::MAX_TREE_BYTES;
