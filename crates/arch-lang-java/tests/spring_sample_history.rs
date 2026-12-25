@@ -90,6 +90,7 @@ fn ticket_changes_only_the_service() {
     match handle.changed_lines(change).expect("changed lines") {
         LineChanges::Text(hunks) => assert!(!hunks.is_empty(), "no hunks"),
         LineChanges::Binary => panic!("the service reads as binary"),
+        LineChanges::WholeFile(_) => panic!("the service is too much work"),
     }
 }
 

@@ -1025,11 +1025,148 @@ fn changed_lines_match_git_diff() {
                 .into_iter()
                 .map(|h| (h.before.start, h.before.end, h.after.start, h.after.end))
                 .collect::<Vec<_>>(),
-            LineChanges::Binary => panic!("{name} is text"),
+            other => panic!("{name} is text: {other:?}"),
         };
         let theirs = support::git_diff_hunks(old, new, &format!("oracle_git_{name}"));
         assert_eq!(ours, theirs, "{name}");
     }
+}
+
+/// `count` lines of one random letter each, out of two.
+fn one_letter_lines(count: usize, seed: u64) -> Vec<u8> {
+    let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    let mut out = Vec::with_capacity(2 * count);
+    for _ in 0..count {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        out.extend([b'A' + (state >> 32) as u8 % 2, b'\n']);
+    }
+    out
+}
+
+fn line_count(bytes: &[u8]) -> u32 {
+    bytes.iter().filter(|b| **b == b'\n').count() as u32
+}
+
+/// Files under the size ceiling whose line diff would take seconds to a minute.
+#[test]
+fn changed_lines_of_hostile_files_are_the_whole_file() {
+    const MAX: usize = 4 << 20;
+    let empty_lines = |b: usize| {
+        let mut old = b"b\n".repeat(b);
+        old.push(b'\n');
+        let mut new = vec![b'\n'; MAX - 2];
+        new.extend(b"b\n");
+        (old, new)
+    };
+    let cases = [
+        // Refused before the search.
+        (
+            "random_letters",
+            (one_letter_lines(MAX / 2, 11), one_letter_lines(MAX / 2, 77)),
+        ),
+        ("two_lines_against_empty_ones", empty_lines(1)),
+        ("some_lines_against_empty_ones", empty_lines(4750)),
+        // The search is short, but it finds a hunk at every other line.
+        (
+            "every_other_line",
+            (b"a\nb\n".repeat(75_000), b"a\n".repeat(150_000)),
+        ),
+    ];
+    for (name, (old, new)) in cases {
+        assert!(old.len() <= MAX && new.len() <= MAX, "{name}");
+        assert_eq!(
+            lines_between(&format!("hostile_{name}"), &old, &new),
+            LineChanges::WholeFile(hunk(0..line_count(&old), 0..line_count(&new))),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn changed_lines_of_a_large_file_match_git_diff() {
+    let line = |i: usize| format!("    int field{i:06} = calc({i:06}, \"x\");\n");
+    let mut old = String::new();
+    let mut new = String::new();
+    for i in 0..100_000 {
+        old.push_str(&line(i));
+        match i % 500 {
+            100 => new.push_str("    // rewritten\n"),
+            200 => {}
+            300 => new.push_str(&format!("{}    // added after {i}\n", line(i))),
+            _ => new.push_str(&line(i)),
+        }
+    }
+    assert!((4_000_000..4 << 20).contains(&old.len()), "{}", old.len());
+    let LineChanges::Text(ours) = lines_between("large_file", old.as_bytes(), new.as_bytes())
+    else {
+        panic!("a large ordinary file has exact ranges");
+    };
+    let ours: Vec<_> = ours
+        .into_iter()
+        .map(|h| (h.before.start, h.before.end, h.after.start, h.after.end))
+        .collect();
+    assert_eq!(ours.len(), 600);
+    assert_eq!(
+        ours,
+        support::git_diff_hunks(old.as_bytes(), new.as_bytes(), "large_file_git")
+    );
+}
+
+/// One line replaced at regular places all through a long file: many hunks, and little to do for
+/// each.
+#[test]
+fn changed_lines_of_scattered_edits_are_exact() {
+    for (lines, every) in [(160_000, 10), (100_000, 3), (120_000, 4)] {
+        let file = |edited: bool| -> String {
+            (0..lines)
+                .map(|i| {
+                    let changed = edited && i % every == 0;
+                    format!("  \"k{i}\": {},\n", if changed { i + 1 } else { i })
+                })
+                .collect()
+        };
+        let hunks = (0..lines)
+            .step_by(every as usize)
+            .map(|i| hunk(i..i + 1, i..i + 1))
+            .collect();
+        let name = format!("scattered_{lines}_{every}");
+        assert_eq!(
+            lines_between(&name, file(false).as_bytes(), file(true).as_bytes()),
+            LineChanges::Text(hunks),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn a_small_change_in_a_huge_file_is_exact() {
+    const LINES: u32 = (4 << 20) / 2;
+    let old = one_letter_lines(LINES as usize, 11);
+    let mut new = old.clone();
+    new[2_000_000] = b'z';
+    assert_eq!(
+        lines_between("huge_one_edit", &old, &new),
+        LineChanges::Text(vec![hunk(1_000_000..1_000_001, 1_000_000..1_000_001)])
+    );
+    assert_eq!(
+        lines_between("huge_added", b"", &old),
+        LineChanges::Text(vec![hunk(0..0, 0..LINES)])
+    );
+
+    // The two edits are as far apart as they can be.
+    let mut lines: Vec<String> = (0..120_000).map(|i| format!("line {i}\n")).collect();
+    let old = lines.concat();
+    lines[0] = "first\n".to_owned();
+    lines[119_999] = "last\n".to_owned();
+    assert_eq!(
+        lines_between("huge_two_edits", old.as_bytes(), lines.concat().as_bytes()),
+        LineChanges::Text(vec![
+            hunk(0..1, 0..1),
+            hunk(119_999..120_000, 119_999..120_000)
+        ])
+    );
 }
 
 // ---------------------------------------------------------------- hardening: links, races, odd shapes

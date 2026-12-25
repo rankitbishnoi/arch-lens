@@ -44,9 +44,22 @@
 //!   (or its name, for one directory) plus 28 bytes. The count stops the walk. At a ref,
 //!   directories, links and submodules count too, and a directory's own size is looked up before
 //!   it is loaded; in `WORKTREE` only files count. The changes between two commits have the same
-//!   ceiling, and only what differs counts.
+//!   ceiling, and only what differs counts. To find it, both versions of every directory that
+//!   differs are loaded, and those have the same ceiling again on each side, by size, each time
+//!   one is loaded. Two commits that can each be listed never pass that one.
 //! - **A tracked `.gitignore`** (1 MiB, fixed) when `WORKTREE` is walked: gix keeps about 47 times
 //!   its size in memory.
+//!
+//! A line diff has no error: past a limit on its work, [`ReaderHandle::changed_lines`] answers
+//! [`LineChanges::WholeFile`]. The limits are constants that count steps, not time, so the same
+//! two contents give the same answer on every machine:
+//!
+//! - **Finding the changes** (1,000,000,000): the lines from the first change to the last, both
+//!   sides added, times the most rounds one search may take, which is 256, or 512 from about
+//!   65,000 lines, 1,024 from about 262,000, 2,048 from about 1,000,000. So a file of the default
+//!   size can only pass it when its lines average under 9 bytes over a long stretch.
+//! - **Moving each hunk to where git puts it** (20,000,000,000): the hunks found, times the lines of
+//!   both files. A file of 200,000 lines passes it when more than 50,000 separate places changed.
 //!
 //! Behind them, no single allocation gix makes for an object or the index may pass 64 MiB, or
 //! more if a ceiling is raised far enough to need it. That catches a small file stored as a delta
@@ -58,9 +71,10 @@
 //!
 //! - the number of refs, and a ref or revision that leads to a large object other than a commit:
 //!   it is loaded under the allocation limit only, and the handle keeps the memory;
-//! - the time [`ReaderHandle::changed_files`] takes on directories that differ: both versions are
-//!   loaded for every path they appear at, and only the path is counted;
-//! - the work of one line diff;
+//! - the time to rebuild objects stored as deltas, a directory or a file: thousands of tiny ones
+//!   on one huge object, or a long chain of them, take far longer than their sizes suggest. So do
+//!   objects whose compressed data was padded to be far larger than their content;
+//! - the work of many line diffs together: the limits are for one file;
 //! - several large `.gitignore` files on one path, and untracked ones;
 //! - the names gix's own walk of the working tree has queued before they are counted.
 //!
@@ -214,6 +228,10 @@ pub enum LineChanges {
     /// One side looks binary (a NUL byte in its first 8,000 bytes, as git decides). Treat the
     /// whole file as changed.
     Binary,
+    /// Working out the ranges would take too much work, so they are not known. The hunk covers
+    /// every line of both sides, as if all of them had changed; it is not what git would report.
+    /// See "Limits" in the module docs.
+    WholeFile(Hunk),
 }
 
 /// What `HEAD` is.

@@ -26,6 +26,15 @@ All notable changes to ArchLens are recorded here. The format follows
   file or a tree built to repeat itself cannot use up memory. `ReadLimits` changes the file and
   listing ceilings when a repository is opened. Listing `WORKTREE` still includes a larger file,
   and refuses a tracked `.gitignore` over 1 MiB.
+- `arch-core` also stops comparing past a set amount of work, so comparing two commits, or two
+  versions of one file, cannot run for minutes on crafted input. Two commits whose changed
+  directories come to more than the listing ceiling are refused with an error, never with part of
+  the list; two commits that can each be listed are never refused for that. Two versions of a file that would take too long to compare line
+  by line come back as `LineChanges::WholeFile`, which covers every line and says the ranges are not
+  the real ones. That can also happen to a long file that changed in very many separate places, such
+  as every other line of 150,000. The line limits are for one file, so comparing thousands of
+  crafted files line by line can still take long, and so can files and directories stored as deltas
+  on one huge object or with padded compressed data.
 - `arch-core` turns the files of any branch, commit or `WORKTREE` into definitions, imports and
   call sites through language packs, chosen by file extension. Files no pack claims are counted.
   A file a pack cannot handle, or whose content cannot be read or is too large, is flagged and the

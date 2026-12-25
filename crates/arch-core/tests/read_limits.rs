@@ -429,8 +429,8 @@ fn changed_files_have_the_listing_ceiling() {
     );
 }
 
-/// Both versions of a changed directory are loaded whole, but only what differs is counted, so
-/// full directories with one change each stay under a ceiling that each fits on its own.
+/// Both versions of a changed directory are loaded whole, but the part that is the same is not
+/// counted as listed, so the changes pass at a ceiling that is too low to list either commit.
 #[test]
 fn changed_files_do_not_count_the_unchanged_part_of_a_directory() {
     let dir = init("limits-changed-wide");
@@ -449,7 +449,10 @@ fn changed_files_do_not_count_the_unchanged_part_of_a_directory() {
     let changed = |limit: u64| {
         open(&dir, listings_up_to(limit)).changed_files(&base, &head, &PathFilter::all())
     };
-    let changes = changed(one_directory).unwrap().changes;
+    // What one side loads, 10,500 bytes, fits; its listing, 11,187, does not.
+    let ceiling = 10_600;
+    too_large(open(&dir, listings_up_to(ceiling)).files(&base, &PathFilter::all()));
+    let changes = changed(ceiling).unwrap().changes;
     let paths: Vec<&str> = changes.iter().map(FileChange::path).collect();
     assert_eq!(paths, ["a/000.txt", "b/000.txt", "c/000.txt"]);
     // A directory over the whole ceiling is not loaded.
@@ -462,6 +465,126 @@ fn changed_files_do_not_count_the_unchanged_part_of_a_directory() {
             one_directory - 1
         )
     );
+}
+
+/// Two commits whose root holds each of `pairs` as a directory, one version a side.
+fn commits_of_pairs(dir: &Path, pairs: &[(String, String)]) -> [Source; 2] {
+    let commit = |trees: Vec<&String>| {
+        let lines: String = trees
+            .iter()
+            .enumerate()
+            .map(|(i, tree)| format!("040000 tree {tree}\td{i:03}\n"))
+            .collect();
+        let root = mktree(dir, &lines);
+        let id = git(dir, &["commit-tree", "-m", "pairs", &root]);
+        Source::Commit(id.parse().unwrap())
+    };
+    [
+        commit(pairs.iter().map(|p| &p.0).collect()),
+        commit(pairs.iter().map(|p| &p.1).collect()),
+    ]
+}
+
+/// A directory loaded again counts again, and so does each of many different ones, although
+/// each fits and next to nothing in them differs.
+#[test]
+fn changed_files_stop_when_directories_are_loaded_again() {
+    let dir = init("limits-loaded-again");
+    write(&dir, "f", "f");
+    let blob = git(&dir, &["hash-object", "-w", "f"]);
+    // 100 files that are the same, and `extra` that are not.
+    let tree = |extra: &[String]| {
+        let mut lines: String = (0..100)
+            .map(|i| format!("100644 blob {blob}\t{i:03}\n"))
+            .collect();
+        for name in extra {
+            lines.push_str(&format!("100644 blob {blob}\t{name}\n"));
+        }
+        mktree(&dir, &lines)
+    };
+    let same = 100 * (3 + ENTRY);
+    // The old side is one entry smaller, so the new one is the one reported.
+    let new_size = same + 2 * (3 + ENTRY);
+    let pair = |i: usize| {
+        (
+            tree(&[format!("x{i:02}")]),
+            tree(&[format!("y{i:02}"), format!("z{i:02}")]),
+        )
+    };
+    let one_pair = vec![pair(0); 40];
+    let many_pairs: Vec<_> = (0..40).map(pair).collect();
+    for pairs in [one_pair, many_pairs] {
+        let [base, head] = commits_of_pairs(&dir, &pairs);
+        let changed = |from: &Source, to: &Source, limit: u64| {
+            open(&dir, listings_up_to(limit)).changed_files(from, to, &PathFilter::all())
+        };
+        let limit = 10 * new_size;
+        let refused = (Oversized::Listing, String::new(), 11 * new_size, limit);
+        // Either side can be the one that passes it.
+        assert_eq!(too_large(changed(&base, &head, limit)), refused);
+        assert_eq!(too_large(changed(&head, &base, limit)), refused);
+
+        let all = 40 * new_size;
+        assert_eq!(changed(&base, &head, all).unwrap().changes.len(), 120);
+        assert_eq!(
+            too_large(changed(&base, &head, all - 1)),
+            (Oversized::Listing, String::new(), all, all - 1)
+        );
+    }
+}
+
+/// Looking for a tree that is not there is slow, so the first one stops the walk: it does not go
+/// on to the ceiling, however many others the directory names.
+#[test]
+fn a_missing_directory_stops_the_walk_at_once() {
+    let dir = init("limits-missing-directory");
+    write(&dir, "f", "f");
+    let blob = git(&dir, &["hash-object", "-w", "f"]);
+    let tree = |name: &str| mktree(&dir, &format!("100644 blob {blob}\t{name}\n"));
+    let pair = (tree("old"), tree("new"));
+    let [base, head] = commits_of_pairs(&dir, &vec![pair.clone(); 100]);
+    for id in [&pair.0, &pair.1] {
+        let object = dir.join(".git/objects").join(&id[..2]).join(&id[2..]);
+        std::fs::remove_file(object).unwrap();
+    }
+
+    // The root is 3,100 bytes, which fits. Its 100 names count 3,200, which do not.
+    let handle = open(&dir, listings_up_to(3_150));
+    let all = PathFilter::all();
+    let changed = handle.changed_files(&base, &head, &all);
+    assert!(matches!(changed, Err(Error::Object { .. })), "{changed:?}");
+    let listed = handle.files(&base, &all);
+    assert!(matches!(listed, Err(Error::Object { .. })), "{listed:?}");
+}
+
+/// The ceiling on what is loaded refuses no two commits that can each be listed.
+#[test]
+fn two_commits_that_list_can_be_compared() {
+    let dir = init("limits-both-list");
+    let tree = |content: &str| {
+        // Short names, so that what an entry counts is as close to its size as it gets.
+        for d in ["a", "b", "c"] {
+            for i in 0..50 {
+                write(&dir, &format!("{d}/{i:02}"), i.to_string());
+                write(&dir, &format!("{d}/s/{i:02}"), i.to_string());
+            }
+            write(&dir, &format!("{d}/s/00"), content);
+        }
+        Source::Commit(commit_all(&dir, content).parse().unwrap())
+    };
+    let (base, head) = (tree("one"), tree("two"));
+    let count = 3 * ((1 + ENTRY) + 50 * (4 + ENTRY) + (3 + ENTRY) + 50 * (6 + ENTRY));
+
+    let at = open(&dir, listings_up_to(count));
+    let under = open(&dir, listings_up_to(count - 1));
+    let all = PathFilter::all();
+    for commit in [&base, &head] {
+        assert_eq!(at.files(commit, &all).unwrap().entries.len(), 300);
+        too_large(under.files(commit, &all));
+    }
+    let changes = at.changed_files(&base, &head, &all).unwrap().changes;
+    let paths: Vec<&str> = changes.iter().map(FileChange::path).collect();
+    assert_eq!(paths, ["a/s/00", "b/s/00", "c/s/00"]);
 }
 
 #[test]
