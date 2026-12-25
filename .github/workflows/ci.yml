@@ -54,10 +54,11 @@ jobs:
           cache: npm
           cache-dependency-path: ui/package-lock.json
 
-      # For the Java fixture test, which must not skip in CI.
+      # For the Java fixture test, which must not skip in CI. Zulu, because Adoptium took the API
+      # that Temurin installs from offline on 2026-12-24.
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
-          distribution: temurin
+          distribution: zulu
           java-version: "25"
 
       - run: make fmt-check
