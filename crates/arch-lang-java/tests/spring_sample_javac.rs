@@ -13,7 +13,8 @@ use arch_core::git_reader::{GitReader, PathFilter, Source};
 use std::collections::BTreeSet;
 
 use support::{
-    build_history, class_names, golden, is_anonymous, javac_available, junit_stub, sample, scratch,
+    build_history, class_names, golden, golden_edges, invokes_by_method, is_anonymous,
+    javac_available, javac_calls, junit_stub, sample, scratch,
 };
 
 fn java_sources(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -89,18 +90,48 @@ fn ticket_compiles_with_javac() {
     if !javac_available() {
         return;
     }
-    // The ticket version as the history has it, written out through the git reader.
-    let repo = build_history("javac_ticket_repo");
+    compile(&ticket_tree("javac_ticket"), "javac_ticket");
+}
+
+/// The ticket version as the history has it, written out through the git reader.
+fn ticket_tree(name: &str) -> PathBuf {
+    let repo = build_history(&format!("{name}_repo"));
     let handle = GitReader::open_isolated(&repo).expect("open").handle();
     let files = handle
         .files(&Source::Ref("ticket".into()), &PathFilter::all())
         .expect("list the ticket branch");
-    let tree = scratch("javac_ticket_tree");
+    let tree = scratch(&format!("{name}_tree"));
     for entry in &files.entries {
         let (_, bytes) = handle.read(entry).expect("read");
         let path = tree.join(entry.path());
         std::fs::create_dir_all(path.parent().expect("a parent")).expect("create parents");
         std::fs::write(path, bytes).expect("write");
     }
-    compile(&tree, "javac_ticket");
+    tree
+}
+
+#[test]
+fn golden_edges_match_javac_invoke_targets() {
+    if !javac_available() {
+        return;
+    }
+    // Every golden edge is a guess, but in this sample every guess is right: the caller's method
+    // (or a lambda javac moved out of it) invokes the target's owner, name and parameter types.
+    for (tree, list) in [
+        (sample().join("base"), "base.edges"),
+        (ticket_tree("javac_edges"), "ticket.edges"),
+    ] {
+        let compiled = compile(&tree, &format!("javac_{list}"));
+        let classes = class_names(&compiled);
+        let methods = invokes_by_method(&compiled, "com.acme.");
+        let edges = golden_edges(list);
+        assert_eq!(edges.len(), 43, "{list}");
+        for edge in edges {
+            let from = edge.from.trim_start_matches("java:");
+            let to = edge.to.trim_start_matches("java:");
+            if let Err(e) = javac_calls(&methods, &classes, from, to) {
+                panic!("{list}: {e}");
+            }
+        }
+    }
 }

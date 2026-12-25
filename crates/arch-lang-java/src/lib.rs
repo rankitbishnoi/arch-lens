@@ -64,11 +64,6 @@
 //!
 //! # Calls
 //!
-//! **Calls are recorded, not joined.** The pack has no
-//! [`call_linker`](LanguagePack::call_linker) yet, so no call becomes an edge to the definition
-//! it reaches, and it works out no types: a call's receiver type and argument types, and a
-//! type's supertypes, are left empty.
-//!
 //! A call site is a method invocation, `new T(..)` (with or without a class body), `this(..)` or
 //! `super(..)`; a constructor call is named `<init>`. Method references (`T::m`) are not calls.
 //! Each has its number of arguments and the 0-based line it starts on. A call belongs to the
@@ -81,6 +76,63 @@
 //! `Outer.super`, a dotted name such as `this.repo` or `Outer.Inner`, or `new T`. Any other
 //! receiver, such as another call's result, is not recorded. `this(..)` and `super(..)` have
 //! the receiver `this` and `super`; `new T(..)` has none.
+//!
+//! ## Edges are guesses
+//!
+//! When the files of a list are joined, a call gets an edge to the one definition it probably
+//! reaches, always labelled [`Guessed`](arch_core::extract::CallLabel::Guessed), or no edge. The
+//! pack never says [`Resolved`](arch_core::extract::CallLabel::Resolved), because three things
+//! can make any edge wrong:
+//!
+//! - a method can be inherited from a class outside the list, whose members nobody sees;
+//! - the parser reads some valid Java wrongly and reports no error;
+//! - annotation processors such as Lombok add members that the source does not show.
+//!
+//! **1. The likely type of the receiver** comes from the file alone, written by the rule for
+//! parameter types above:
+//!
+//! | Receiver | Type |
+//! |---|---|
+//! | None, `this`, `super`, `this(..)`, `super(..)` | The class around the call, or its supertypes |
+//! | A variable: a local, a parameter, a field, one of a `for`, a `catch`, a `try` or a pattern | As declared; for `var`, that of the `new T(..)` or cast it is given |
+//! | `this.x` | The field's |
+//! | `new T(..)`, a cast, a string literal | That type |
+//! | A name that is no variable and starts with a capital: `Type`, `Outer.Inner`, `Outer.this` | That type |
+//! | Anything else, such as a lambda parameter without a type, `a.b` or another call's result | Not known |
+//!
+//! In an anonymous class, an enum constant's body or a class inside a lambda, `this` and `super`
+//! are not known either, since such a call belongs to the method around the class. A call there
+//! without a receiver is taken for one on the class around that method. A variable of
+//! a loop, a `try`, a `catch` or a pattern counts until the end of the block around it.
+//! Arguments get types the same way, and `int`, `long`, `boolean` and `Class` literals have
+//! theirs.
+//!
+//! **2. From the name to a type of the list:** a type declared around the call in the same file,
+//! innermost first; else the one in the package that the name gives; else the one in the file's
+//! own package. `import x.*` is not looked at.
+//!
+//! **3. From the type to the method.** Of its methods with the name called, those that take as
+//! many arguments, and as varargs only if none does. An array as the last parameter may be
+//! varargs, so such a method is no better than a shorter one that takes the call as varargs. Of
+//! several, the one with the most parameters of the argument's type. If the type has none, its supertypes are asked: the
+//! superclass and its own supertypes first, then the interfaces. A call without a receiver goes
+//! on to the classes around, then to a single static import of that name. A constructor is only
+//! looked for in the type itself. So a call through an interface type links to the interface's
+//! method, not to an implementation.
+//!
+//! **4. Where the type is not known,** the one method in the list with this name that rule 3's
+//! counts and argument types leave, if the file imports its top-level class, a static import
+//! names that class, or it is in the file's package.
+//!
+//! There is no edge when the type is not in the list, when no method fits, or when several are
+//! left. Default constructors, record accessors and Lombok's methods are not definitions, so a call
+//! to one has no edge, or, where a supertype declares the method, one to that. A missing edge does
+//! not mean that nothing is called.
+//!
+//! When several files of the list declare the same type with different supertypes, those are not
+//! followed. At most 64 types are looked at for one call, and at most 64 supertypes of one type;
+//! a name that 64 or more definitions have is not matched by rule 4; and of the static imports
+//! of one name the first 8 count. Core limits the whole join of a file and says when it stopped.
 //!
 //! # Generated members
 //!
@@ -99,7 +151,7 @@
 //!
 //! So a type can be marked that Lombok leaves alone, but not the other way round, except in a
 //! file with a syntax error, or where a name is written with unicode escapes. Other annotation
-//! processors are not recognised.
+//! processors are not recognised. The mark is stored for later; no rule for calls uses it yet.
 //!
 //! # Known limits
 //!
@@ -144,7 +196,7 @@
 //! | ID text of the whole file | 16 MiB | The file is refused |
 //! | Imports per file | 4,096 | The imports past it are left out |
 //! | Calls per file | 200,000 | The calls past it are left out |
-//! | Call text of the whole file | 32 MiB | The imports and calls past it are left out |
+//! | Call text of the whole file | 32 bytes for each byte of the file, at most 32 MiB | The imports, calls and supertypes past it are left out |
 //!
 //! - A refused file is a [`PackError`]. Anything left out is one [`Problem`] per limit, with the
 //!   number of places and the first line. Both name the limit.
@@ -156,10 +208,16 @@
 //!   was kept as its parent.
 //! - ID text is every ID, parent ID, parameter type and erased bound the pack writes, whether or
 //!   not it ends up in the output.
-//! - Call text is every kept import's name and every kept call's name and receiver as written.
-//!   It never counts towards the ID text, so a file is never refused for its calls: past any of
-//!   the three limits the rest are left out, and the definitions are kept with the same IDs. An
-//!   import left out still qualifies parameter types.
+//! - Call text is the name of every kept import; the name and the receiver of every kept call,
+//!   with the types of its receiver and arguments, and 32 bytes for each argument of a call
+//!   where the type of any is known; every
+//!   supertype; and the type of every variable. A type counts when it is worked out and again
+//!   when it is stored with a call. It grows with the file because a stored type can repeat a
+//!   long import, which would let small files fill the disk.
+//! - Call text never counts towards the ID text, so a file is never refused for its calls: past
+//!   any of the three limits the rest are left out, and the definitions are kept with the same
+//!   IDs. An import left out still qualifies parameter types. The name of one type has the limit
+//!   of an ID; one over it is left out, with a problem.
 //! - The limits are fixed, and none of them is a time, so a file gives the same result on every
 //!   machine.
 //!
@@ -182,11 +240,13 @@
 )]
 
 mod limits;
+mod link;
 mod scope;
 mod tokens;
+mod variables;
 mod walk;
 
-use arch_core::extract::{FileExtraction, LanguagePack, PackError};
+use arch_core::extract::{CallLinker, FileExtraction, LanguagePack, PackError};
 
 /// The Java language pack: `.java` files, by tree-sitter-java.
 #[derive(Debug, Clone, Copy, Default)]
@@ -196,7 +256,7 @@ impl JavaPack {
     /// The pack's version. It changes whenever its output for the same bytes can change: with a
     /// limit, and with any upgrade of `tree-sitter` or `tree-sitter-java`, since the parse limit
     /// counts their steps.
-    pub const VERSION: u32 = 3;
+    pub const VERSION: u32 = 4;
 
     /// The Java pack.
     pub fn new() -> Self {
@@ -219,5 +279,9 @@ impl LanguagePack for JavaPack {
 
     fn extract(&self, bytes: &[u8]) -> Result<FileExtraction, PackError> {
         walk::extract(bytes, &limits::LIMITS)
+    }
+
+    fn call_linker<'a>(&'a self, file: &'a FileExtraction) -> Option<Box<dyn CallLinker + 'a>> {
+        Some(Box::new(link::Linker::new(file)))
     }
 }

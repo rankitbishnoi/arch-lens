@@ -21,7 +21,7 @@
 - The Java pack limits what one file may cost (decision log 28). See "Limits of the Java pack".
 - Each parsed file's result is stored in the **on-disk index** keyed by blob content hash, so an
   unchanged file is never parsed twice, across refs and runs. The index also holds the symbol
-  table that call edges will be resolved with, and a full-text table for search.
+  table that call edges are joined with, and a full-text table for search.
 - A pack's output depends only on the file's bytes, the pack and its version: a pack never sees
   the path, so a result is stored once per (blob, pack, pack version, extraction format version)
   and reused for every path and ref that holds the blob (decision log 24). Core puts each file's
@@ -44,7 +44,7 @@ Constants in the pack, checked against the same 275,093 files (2026-12-16):
 | ID text of the whole file | 16 MiB | 1.26 MB of IDs and parent IDs | Refused: a pack error |
 | Imports in the file | 4,096 | 145 in spring-framework | The imports past it are left out: one problem |
 | Calls in the file | 200,000 | 20,357 (`Hbase.java`); 8,355 in spring-framework | The calls past it are left out: one problem |
-| Call text of the whole file | 32 MiB | 105 KB in spring-framework | The imports and calls past it are left out: one problem |
+| Call text of the whole file | 32 times the file's size, at most 32 MiB | 1.7 MB (`Hbase.java`); 578 KB in spring-framework; at most 3.3 times the file's size | The imports, calls and supertypes past it are left out: one problem |
 
 - The size limit repeats the reader's, for a caller that passes bytes directly. A file the reader
   refuses is reported as unreadable and never stored. A pack error is stored, and the file is not
@@ -53,9 +53,13 @@ Constants in the pack, checked against the same 275,093 files (2026-12-16):
 - Every message names its limit, and the run goes on to the next file.
 - The import and call limits were measured on spring-framework (9,525 files) on 2026-12-23, and the
   calls of `Hbase.java` on 2026-12-22, not on the 275,093 files above. Call text is every kept
-  import's name and every kept call's name and receiver as written. It never counts towards the ID
-  text, so a file is never refused for its calls, and its definitions keep their IDs. The limit
-  leaves room for the types that joining calls will store (decision log 28a).
+  import's name, every kept call's name and receiver as written, the types stored for calls and
+  supertypes, the types of variables, and 32 bytes for each argument of a call where any type is known
+  (decision log 28a). It never
+  counts towards the ID text, so a file is never refused for its calls, and its definitions keep
+  their IDs. It was measured again with the types on 2026-12-24, on spring-framework, Spring Boot
+  3.5.0, Spring's petclinic sample and `Hbase.java`: the densest of 17,400 files has 3.3 bytes of
+  it for each of its own. Scaled to 4 MiB, the densest file of 20 KB or more comes to 10 MB.
 - The pack's own memory, with core's checks, stayed under 50 MiB on 14 files of about 1 MB with long
   names, packages, imports and type bounds. The most it was seen to take is on a file packed with
   the shortest possible definitions: about 240 MiB for 1 MiB, and about 257 MiB for 1.27 MiB, just
@@ -92,7 +96,8 @@ A language pack is data plus a small amount of code:
   Core works out build units, group paths, folding, test classification by path, and the joins
   across files.
 - the ID scheme
-- call-edge rules (call expressions resolved through imports and typed fields)
+- call-edge rules (which definition a call reaches, from the types a file shows, and whether that
+  is certain)
 - a fixture project with the expected graph
 
 Designed so contributors can add a language without touching the core, unless the language
@@ -342,10 +347,11 @@ Lambdas and anonymous classes are not nodes in v0.1; member and local classes ar
 |---|---|---|
 | Nodes (classes, methods, functions) | Near exact for hand-written code; tolerant of syntax errors | Generated code: Lombok, macros, codegen, runtime-built JS |
 | Which symbols a change touched (diff hunk → definition line ranges) | Exact¹ | Nothing within supported syntax |
-| Call edges, same file / imported function | Very reliable | |
-| Call edges via typed field or constructor injection | Good | |
-| Call edges via interface | Resolves to the interface method, not the implementation | Which implementation runs |
-| Chained calls, inferred types | Weak | |
+| Java call edges (all `guessed`) | 98.7% to 98.9% of the edges javac could check name its target; 92.9% to 96.3% if every edge it could not check is wrong (spring-framework and Spring Boot, 2026-12-24) | About 1 in 6 calls to the project's own methods does not get the right edge; most of those get none |
+| Calls through an interface | The interface's method, not the implementation | Which implementation runs |
+| Calls on another call's result, on `a.b.m()`, on a lambda parameter without a type | By name, only for a class the file imports or in its package | The rest: no edge |
+| Overloads that the argument types do not settle | No edge | The call |
+| Members added by Lombok or another processor, default constructors, record accessors | No edge, or one to the method of a supertype that declares it | They are not in the source |
 | Callbacks, events, DI by string token, reflection | Mostly missed | Recorded by agents in flows instead |
 
 ¹ For `WORKTREE`, exact for the bytes on disk. With `core.autocrlf`, or attributes that change
@@ -353,9 +359,43 @@ content on checkout (`text`, `eol`, `filter` such as LFS, `ident`, `working-tree
 affected files differ from the ref (the reader reports this so it can be shown), and under
 sparse checkout the files left out of the checkout read as deleted.
 
+### Java call edges, measured
+
+Every call of three projects was compared with the target javac picks (2026-12-24, on the pack's
+version 4). An edge here is one call; the index merges the calls between the same two definitions.
+
+| | spring-framework | Spring Boot 3.5.0 | petclinic |
+|---|---|---|---|
+| Calls | 523,617 | 260,271 | 1,778 |
+| Calls whose target is a method or constructor of the project | 235,881 | 87,018 | 325 |
+| ... that get an edge to that target | 83.6% | 82.6% | 96.6% |
+| Edges | 212,200 | 74,664 | 316 |
+| Edges javac could check | 199,402 | 72,835 | 314 |
+| **... that name javac's target** | **98.9%** | **98.7%** | **100%** |
+| Wrong: another method of the project was right | 2,046 | 893 | 0 |
+| Wrong: javac's target is outside the project | 245 | 62 | 0 |
+| Edges javac could not check | 12,798 | 1,829 | 2 |
+
+In `Hbase.java` alone all 5,732 edges javac could check are right. Storing the types makes the index
+of spring-framework 128 MB instead of 96 MB, and that of Spring Boot 80 MB instead of 61 MB; indexing
+takes the same time. Joining every file takes 27 s and 11 s, at most 50 ms for one file, and none
+reaches a limit.
+
+- **Why guesses:** a method can be inherited from a class outside the project; the parser reads some
+  valid Java wrongly and reports no error, such as a generic type taken for comparisons; and
+  annotation processors such as Lombok add members the source does not show (decision log 28b).
+- An edge can only be checked where javac could compile the call. The rest use a library that was
+  missing. If all of those were wrong, the shares would be 92.9% and 96.3%.
+- **What two of the rules add**, as the share of calls to the project's own methods that get the right
+  edge (measured on a prototype whose totals were within 0.2 points): without supertypes it falls to 70.8% in
+  spring-framework and 73.7% in Spring Boot, and without argument types to 75.0% and 78.8%.
+- The comparison is made by hand, not in CI: it needs the projects' sources and libraries.
+- A missing edge does not mean that nothing calls a method.
+
 **Consequences for the design**
 
 - The plan-vs-PR check depends only on nodes and changed symbols, which are exact.
-- Call edges are labelled `resolved` or `guessed`; guessed edges are dashed and hideable.
+- Call edges are labelled `resolved` or `guessed`; guessed edges are dashed and hideable. Java uses
+  only `guessed` (decision log 28b).
 - Invisible links are the agent's job to record in flows.
 - Known gaps (generated code) are documented per language.

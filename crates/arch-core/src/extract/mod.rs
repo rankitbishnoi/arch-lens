@@ -61,7 +61,7 @@
 //! files happens when a ref's files are joined, through the index's symbol table: core asks
 //! the pack that extracted the file for a [`CallLinker`] ([`LanguagePack::call_linker`]), which
 //! looks definitions up through [`Symbols`] and labels each target [`CallLabel::Resolved`] or
-//! [`CallLabel::Guessed`]. The index's call edges are built this way. No pack joins calls yet.
+//! [`CallLabel::Guessed`]. The index's call edges are built this way.
 
 pub mod conformance;
 

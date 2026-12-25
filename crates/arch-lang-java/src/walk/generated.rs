@@ -97,7 +97,7 @@ impl Walker<'_, '_> {
         JAVA_LANG_ANNOTATIONS.contains(&first)
             || self.imports.contains_key(first)
             || self.lombok.others.contains(first)
-            || self.scopes.iter().any(|s| s.types.contains(first))
+            || self.scopes.declare_type(first)
     }
 
     /// Whether a member of type declaration `node` carries such an annotation: a field, a

@@ -150,12 +150,16 @@ All notable changes to ArchLens are recorded here. The format follows
   each kind, with exact totals. No command runs it yet.
 - `arch-core` stores each file's imports and call sites, and can join them to the definitions of a
   branch, commit or `WORKTREE` with `Index::call_edges`, each edge labelled `resolved` or
-  `guessed` with the lines of each, through a hook each language pack can implement. No pack joins
-  calls yet, and the answer says so. The Java pack now returns each file's imports and its call
-  sites (who calls, the name, the receiver as written, the number of arguments and the line), and
-  marks the types Lombok may add members to. Its version is 3. The index's files are now named
-  `index-v3-*`: the first run after upgrading indexes every file again, and `cache clean` leaves
-  the old `index-v2-*` files and `index-v2.indexing.lock`, which can be deleted by hand.
+  `guessed` with the lines of each, through a hook each language pack can implement. The
+  index's files are now named `index-v3-*`: the first run after upgrading indexes every file again,
+  and `cache clean` leaves the old `index-v2-*` files and `index-v2.indexing.lock`, which can be
+  deleted by hand.
+- `arch-lang-java` links Java calls to the methods and constructors they probably reach, from the
+  types a file shows for variables, fields and arguments, and through supertypes. Every edge is
+  `guessed`, and a call has at most one: where several methods could be meant, or the type is not
+  in the project, there is none. A call through an interface links to the interface's method. The
+  pack also marks the types Lombok may add members to. Its version is 4, so Java files are parsed
+  again once.
 - `arch-lens ui` serves the web UI built into the binary on 127.0.0.1, on a free port, and prints
   its URL. The UI is a placeholder page for now.
 - The web UI follows the system's light or dark setting. Its colours, type scale and spacing come

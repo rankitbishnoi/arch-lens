@@ -22,6 +22,8 @@ struct Counting;
 
 static NOW: AtomicUsize = AtomicUsize::new(0);
 static PEAK: AtomicUsize = AtomicUsize::new(0);
+/// Every byte ever asked for: text or lists copied again and again show up here.
+static ASKED: AtomicUsize = AtomicUsize::new(0);
 
 // SAFETY: every call goes to the system allocator unchanged, or returns null, which the trait
 // allows. Only sizes are counted.
@@ -33,6 +35,7 @@ unsafe impl GlobalAlloc for Counting {
             return std::ptr::null_mut();
         }
         PEAK.fetch_max(now, SeqCst);
+        ASKED.fetch_add(layout.size(), SeqCst);
         // SAFETY: the caller's layout, passed on.
         unsafe { System.alloc(layout) }
     }
@@ -176,6 +179,54 @@ fn crafted_files_stay_bounded() {
             ),
             Kept(2, false),
         ),
+        // Each argument's type is stored.
+        (
+            "a call with many arguments of known type",
+            format!(
+                "class C {{ void m() {{ f({}); }} }}",
+                vec!["1"; 250_000].join(",")
+            ),
+            Kept(2, false),
+        ),
+        (
+            "a variable with a long type name, used many times",
+            format!(
+                "class C {{ void m({} v) {{ {} }} }}",
+                "B".repeat(14_000),
+                "v.f();".repeat(100_000)
+            ),
+            Kept(2, true),
+        ),
+        (
+            "a long import, given to many calls",
+            format!(
+                "import {}B; class C {{ void m(B b) {{ {} }} }}",
+                segments(16_000),
+                "f(b,b,b,b);".repeat(50_000)
+            ),
+            Kept(2, true),
+        ),
+        // The type is read once: over 1 GB, were it read again for each variable.
+        (
+            "a long type shared by many variables",
+            format!(
+                "class C {{ {}B {}; }}",
+                segments(17_000),
+                vec!["x"; 6_000].join(",")
+            ),
+            Kept(1, true),
+        ),
+        // What each scope declares is kept while it is open.
+        (
+            "calls inside many nested types",
+            format!(
+                "{}{}{}",
+                "class A { class Q { } ".repeat(250),
+                "Object o = f(".to_owned() + &vec!["new Z()"; 30_000].join(",") + ");",
+                "}".repeat(250)
+            ),
+            Kept(500, false),
+        ),
         (
             "many calls",
             format!("class C {{ void m() {{ {} }} }}", "b();".repeat(100_000)),
@@ -222,6 +273,7 @@ fn crafted_files_stay_bounded() {
     for (what, source, expected) in files {
         let before = NOW.load(SeqCst);
         PEAK.store(before, SeqCst);
+        ASKED.store(0, SeqCst);
         let (_, result) = registry
             .extract("Test.java", source.as_bytes())
             .expect("the Java pack claims .java");
@@ -241,7 +293,16 @@ fn crafted_files_stay_bounded() {
             (Err(e), Kept(..)) => panic!("{what}: refused: {e}"),
             (Ok(x), Refused) => panic!("{what}: kept {} definitions", x.definitions.len()),
         }
-        let most = if what == SHORTEST { 320 } else { 64 };
+        let (most, most_asked) = if what == SHORTEST {
+            (320, 1_024)
+        } else {
+            (64, 256)
+        };
         assert!(held < most * MIB, "{what}: held {held} bytes");
+        let asked = ASKED.load(SeqCst);
+        assert!(
+            asked < most_asked * MIB,
+            "{what}: asked for {asked} bytes in all"
+        );
     }
 }

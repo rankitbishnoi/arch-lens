@@ -1,0 +1,56 @@
+# Hand-written golden edge list for the Spring sample at the ticket branch (`ticket`).
+# One edge per line: <from-id> TAB <to-id> TAB resolved|guessed, sorted (byte order), no
+# duplicates; one edge per (from, to). Every label is guessed: the Java pack uses no other.
+# Written from the sources by the rules under "Calls" in the Java pack's crate docs. A call in a
+# lambda or an anonymous class belongs to the method around it.
+# One true edge is missing: ArticleService#tagged(String[]) calls tagged(List) with the result
+# of List.of(..), whose type the file does not show, and both methods called tagged take one
+# argument. A call with several candidates left has no edge.
+# No edge, by design: calls to types outside the project (Optional, Map, List, String, System,
+# JUnit's Assertions); record accessors such as article.id(), which are not nodes; new Article(..)
+# and other types with no declared constructor; method references such as Article::title; and
+# calls on a call's result whose name no method of an imported class or of the package has (map,
+# orElse, stream, list.get).
+java:com.acme.articles.Application#main(String[])	java:com.acme.articles.repository.CachingArticleRepository#<init>(ArticleRepository)	guessed
+java:com.acme.articles.Application#main(String[])	java:com.acme.articles.repository.InMemoryArticleRepository#save(com.acme.articles.model.Article)	guessed
+java:com.acme.articles.Application#main(String[])	java:com.acme.articles.service.ArticleService#<init>(com.acme.articles.repository.ArticleRepository)	guessed
+java:com.acme.articles.Application#main(String[])	java:com.acme.articles.web.ArticleController#<init>(com.acme.articles.service.ArticleService)	guessed
+java:com.acme.articles.Application#main(String[])	java:com.acme.articles.web.ArticleController#get(long)	guessed
+java:com.acme.articles.Application#main(String[])	java:com.acme.articles.web.ArticleController#publish(long)	guessed
+java:com.acme.articles.repository.CachingArticleRepository#findAll()	java:com.acme.articles.repository.ArticleRepository#findAll()	guessed
+java:com.acme.articles.repository.CachingArticleRepository#findById(long)	java:com.acme.articles.repository.ArticleRepository#findById(long)	guessed
+java:com.acme.articles.repository.CachingArticleRepository#findById(long)	java:com.acme.articles.repository.CachingArticleRepository$1Lookup#matches(com.acme.articles.model.Article)	guessed
+java:com.acme.articles.repository.CachingArticleRepository#findById(long)	java:com.acme.articles.repository.CachingArticleRepository$Entry#<init>(com.acme.articles.model.Article)	guessed
+java:com.acme.articles.repository.CachingArticleRepository#findById(long)	java:com.acme.articles.repository.CachingArticleRepository$Entry#isFresh(long)	guessed
+java:com.acme.articles.repository.CachingArticleRepository#findBySlug(String)	java:com.acme.articles.repository.ArticleRepository#findBySlug(String)	guessed
+java:com.acme.articles.repository.CachingArticleRepository#findBySlug(String)	java:com.acme.articles.repository.CachingArticleRepository$2Lookup#matches(String)	guessed
+java:com.acme.articles.repository.CachingArticleRepository#findBySlug(String)	java:com.acme.articles.repository.CachingArticleRepository$Entry#isFresh(long)	guessed
+java:com.acme.articles.repository.CachingArticleRepository#save(com.acme.articles.model.Article)	java:com.acme.articles.repository.ArticleRepository#save(com.acme.articles.model.Article)	guessed
+java:com.acme.articles.repository.CachingArticleRepository$Entry#isFresh(long)	java:com.acme.articles.repository.CachingArticleRepository$Entry$1Age#of(long)	guessed
+java:com.acme.articles.service.ArticleService#find(String)	java:com.acme.articles.repository.ArticleRepository#findBySlug(String)	guessed
+java:com.acme.articles.service.ArticleService#find(String)	java:com.acme.articles.service.ArticleService#normalise(String)	guessed
+java:com.acme.articles.service.ArticleService#find(long)	java:com.acme.articles.repository.ArticleRepository#findById(long)	guessed
+java:com.acme.articles.service.ArticleService#listByTitle()	java:com.acme.articles.repository.ArticleRepository#findAll()	guessed
+java:com.acme.articles.service.ArticleService#publish(long)	java:com.acme.articles.model.Article#withStatus(ArticleStatus)	guessed
+java:com.acme.articles.service.ArticleService#publish(long)	java:com.acme.articles.repository.ArticleRepository#findById(long)	guessed
+java:com.acme.articles.service.ArticleService#publish(long)	java:com.acme.articles.repository.ArticleRepository#save(com.acme.articles.model.Article)	guessed
+java:com.acme.articles.service.ArticleService#tagged(java.util.List)	java:com.acme.articles.repository.ArticleRepository#findAll()	guessed
+java:com.acme.articles.service.ArticleServiceTest#findsAnArticleBySlug()	java:com.acme.articles.service.ArticleService#find(String)	guessed
+java:com.acme.articles.service.ArticleServiceTest#findsAnArticleBySlug()	java:com.acme.articles.service.ArticleServiceTest#serviceWith(com.acme.articles.model.Article[])	guessed
+java:com.acme.articles.service.ArticleServiceTest#listsArticlesByTitle()	java:com.acme.articles.service.ArticleService#listByTitle()	guessed
+java:com.acme.articles.service.ArticleServiceTest#listsArticlesByTitle()	java:com.acme.articles.service.ArticleServiceTest#serviceWith(com.acme.articles.model.Article[])	guessed
+java:com.acme.articles.service.ArticleServiceTest#publishingMakesAnArticleVisible()	java:com.acme.articles.model.ArticleStatus#isVisible()	guessed
+java:com.acme.articles.service.ArticleServiceTest#publishingMakesAnArticleVisible()	java:com.acme.articles.service.ArticleService#publish(long)	guessed
+java:com.acme.articles.service.ArticleServiceTest#publishingMakesAnArticleVisible()	java:com.acme.articles.service.ArticleServiceTest#serviceWith(com.acme.articles.model.Article[])	guessed
+java:com.acme.articles.service.ArticleServiceTest#serviceWith(com.acme.articles.model.Article[])	java:com.acme.articles.repository.InMemoryArticleRepository#save(com.acme.articles.model.Article)	guessed
+java:com.acme.articles.service.ArticleServiceTest#serviceWith(com.acme.articles.model.Article[])	java:com.acme.articles.service.ArticleService#<init>(com.acme.articles.repository.ArticleRepository)	guessed
+java:com.acme.articles.web.ArticleController#get(long)	java:com.acme.articles.service.ArticleService#find(long)	guessed
+java:com.acme.articles.web.ArticleController#getBySlug(String)	java:com.acme.articles.service.ArticleService#find(String)	guessed
+java:com.acme.articles.web.ArticleController#publish(long)	java:com.acme.articles.service.ArticleService#publish(long)	guessed
+java:com.acme.articles.web.ArticleControllerTest#reportsAMissingArticle()	java:com.acme.articles.service.ArticleService#<init>(com.acme.articles.repository.ArticleRepository)	guessed
+java:com.acme.articles.web.ArticleControllerTest#reportsAMissingArticle()	java:com.acme.articles.web.ArticleController#<init>(com.acme.articles.service.ArticleService)	guessed
+java:com.acme.articles.web.ArticleControllerTest#reportsAMissingArticle()	java:com.acme.articles.web.ArticleController#getBySlug(String)	guessed
+java:com.acme.articles.web.ArticleControllerTest#returnsTheTitleById()	java:com.acme.articles.repository.InMemoryArticleRepository#save(com.acme.articles.model.Article)	guessed
+java:com.acme.articles.web.ArticleControllerTest#returnsTheTitleById()	java:com.acme.articles.service.ArticleService#<init>(com.acme.articles.repository.ArticleRepository)	guessed
+java:com.acme.articles.web.ArticleControllerTest#returnsTheTitleById()	java:com.acme.articles.web.ArticleController#<init>(com.acme.articles.service.ArticleService)	guessed
+java:com.acme.articles.web.ArticleControllerTest#returnsTheTitleById()	java:com.acme.articles.web.ArticleController#get(long)	guessed
