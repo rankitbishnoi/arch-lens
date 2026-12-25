@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use gix::diff::blob::{Algorithm, InternedInput, diff_with_slider_heuristics, sources::byte_lines};
+use gix::diff::blob::{Algorithm, Diff, InternedInput, sources::byte_lines};
 
 use super::tree::BlobChange;
 use super::{
@@ -12,6 +12,68 @@ use super::{
 
 /// How far git looks for a NUL byte when deciding a file is binary.
 const BINARY_SNIFF_BYTES: usize = 8000;
+
+/// The most [`LineWork::Search`] one line diff may take. Up to about 6 s in a
+/// release build, which is built for size, and 15 times what the largest file changed between two
+/// JDK releases takes.
+const MAX_SEARCH_WORK: u64 = 1_000_000_000;
+
+/// The most [`LineWork::Tidy`] one line diff may take. Up to about 3 s in a release
+/// build, and 370 times what the largest file changed between two JDK releases takes. An ordinary
+/// edit takes a small part of the work counted here, so a lower limit would refuse edits that take
+/// milliseconds.
+const MAX_TIDY_WORK: u64 = 20_000_000_000;
+
+/// The least rounds after which the diff library's search settles for what it has.
+const MIN_ROUNDS: u64 = 256;
+
+/// What the next stage of a line diff may cost, worked out before it runs. The diff library can
+/// be neither stopped nor asked, so this follows from how it searches: check it, with the tests
+/// on hostile files, when `gix-imara-diff` is upgraded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LineWork {
+    /// Finding what changed: the lines from the first change to the last, both sides added,
+    /// times the most rounds one search may take. 0 when one side has no lines there.
+    Search(u64),
+    /// Moving each hunk to where git puts it: the hunks found, times the lines of both files. The
+    /// library can look through the rest of a file again for every hunk. The whitespace it reads
+    /// to choose a place is not counted; the size of the files bounds that.
+    Tidy(u64),
+}
+
+impl LineWork {
+    /// Whether one line diff may do this much.
+    pub(crate) fn is_within_limit(self) -> bool {
+        match self {
+            LineWork::Search(work) => work <= MAX_SEARCH_WORK,
+            LineWork::Tidy(work) => work <= MAX_TIDY_WORK,
+        }
+    }
+
+    fn search<T: PartialEq>(old: &[T], new: &[T]) -> Self {
+        // The library panics on this many lines, which takes a raised file ceiling.
+        if old.len().max(new.len()) >= i32::MAX as usize {
+            return LineWork::Search(u64::MAX);
+        }
+        let start = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+        let (old, new) = (&old[start..], &new[start..]);
+        let ends = old.iter().rev().zip(new.iter().rev());
+        let end = ends.take_while(|(a, b)| a == b).count();
+        let (old, new) = (old.len() - end, new.len() - end);
+        if old == 0 || new == 0 {
+            return LineWork::Search(0);
+        }
+        let lines = old as u64 + new as u64;
+        // The library's rough square root: a power of two, at most twice the real one.
+        let bits = u64::BITS - (lines + 3).leading_zeros();
+        let rounds = (1 << bits.div_ceil(2)).max(MIN_ROUNDS);
+        LineWork::Search(lines.saturating_mul(rounds))
+    }
+
+    fn tidy(hunks: usize, lines: usize) -> Self {
+        LineWork::Tidy((hunks as u64).saturating_mul(lines as u64))
+    }
+}
 
 impl ReaderHandle {
     /// The best common ancestor of two commit-like sources.
@@ -43,7 +105,9 @@ impl ReaderHandle {
     ///
     /// Fails with [`Error::TooLarge`] when the differences between two commits, or either listing
     /// when one side is `WORKTREE`, are over
-    /// [`ReadLimits::listing_bytes`](super::ReadLimits::listing_bytes).
+    /// [`ReadLimits::listing_bytes`](super::ReadLimits::listing_bytes), or when the directories
+    /// that differ between two commits come to more than that on either side, each counted every
+    /// time it is loaded. There is never a partial list.
     pub fn changed_files(
         &self,
         base: &Source,
@@ -125,6 +189,12 @@ impl ReaderHandle {
     /// `WORKTREE` side is re-read and must still match its listed id, else
     /// [`Error::ChangedSinceListed`]. A side over
     /// [`ReadLimits::file_bytes`](super::ReadLimits::file_bytes) gives [`Error::TooLarge`].
+    ///
+    /// When working out the ranges would take too much work, the answer is
+    /// [`LineChanges::WholeFile`]. That depends on the two contents only, never on time.
+    ///
+    /// The search calls itself, deeply for a crafted pair: give the thread at least 1 MiB of stack
+    /// in a release build, or the 2 MiB that Rust gives by default.
     pub fn changed_lines(&self, change: &FileChange) -> Result<LineChanges, Error> {
         let (old, new) = match change {
             FileChange::Added(new) => (Vec::new(), self.read(new)?.1),
@@ -136,12 +206,37 @@ impl ReaderHandle {
 }
 
 /// Line hunks between two byte strings, as `git diff` computes them.
-pub(crate) fn line_changes(old: &[u8], new: &[u8]) -> LineChanges {
+fn line_changes(old: &[u8], new: &[u8]) -> LineChanges {
+    line_changes_within(old, new, LineWork::is_within_limit)
+}
+
+/// As [`line_changes`], asking `allow` before each stage: first [`LineWork::Search`], then
+/// [`LineWork::Tidy`]. When it says no, the stage does not run and the answer is
+/// [`LineChanges::WholeFile`].
+pub(crate) fn line_changes_within(
+    old: &[u8],
+    new: &[u8],
+    mut allow: impl FnMut(LineWork) -> bool,
+) -> LineChanges {
     if looks_binary(old) || looks_binary(new) {
         return LineChanges::Binary;
     }
     let input = InternedInput::new(byte_lines(old), byte_lines(new));
-    let diff = diff_with_slider_heuristics(Algorithm::Myers, &input);
+    let whole_file = || {
+        LineChanges::WholeFile(Hunk {
+            before: 0..input.before.len() as u32,
+            after: 0..input.after.len() as u32,
+        })
+    };
+    if !allow(LineWork::search(&input.before, &input.after)) {
+        return whole_file();
+    }
+    let mut diff = Diff::compute(Algorithm::Myers, &input);
+    let lines = input.before.len() + input.after.len();
+    if !allow(LineWork::tidy(diff.hunks().count(), lines)) {
+        return whole_file();
+    }
+    diff.postprocess_lines(&input);
     LineChanges::Text(
         diff.hunks()
             .map(|h| Hunk {
@@ -169,5 +264,106 @@ fn describe(source: &Source) -> String {
         Source::Ref(name) => name.clone(),
         Source::Commit(id) => id.to_string(),
         Source::Worktree => "WORKTREE".to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn work_of(old: &[u8], new: &[u8]) -> Vec<LineWork> {
+        let mut asked = Vec::new();
+        line_changes_within(old, new, |work| {
+            asked.push(work);
+            true
+        });
+        asked
+    }
+
+    /// Exactly at each limit the ranges are exact; one past it they are the whole file.
+    #[test]
+    fn a_line_diff_past_either_limit_is_the_whole_file() {
+        let old = b"a\nb\nc\nd\ne\n";
+        let new = b"a\nB\nc\nd\nE\nf\n";
+        // From `b` to the end: 4 and 5 lines, 256 rounds. 2 hunks in 11 lines.
+        let work = [LineWork::Search(9 * 256), LineWork::Tidy(2 * 11)];
+        assert_eq!(work_of(old, new), work);
+
+        let within = |search, tidy| {
+            line_changes_within(old, new, |work| match work {
+                LineWork::Search(n) => n <= search,
+                LineWork::Tidy(n) => n <= tidy,
+            })
+        };
+        let exact = LineChanges::Text(vec![
+            Hunk {
+                before: 1..2,
+                after: 1..2,
+            },
+            Hunk {
+                before: 4..5,
+                after: 4..6,
+            },
+        ]);
+        let whole = LineChanges::WholeFile(Hunk {
+            before: 0..5,
+            after: 0..6,
+        });
+        assert_eq!(within(9 * 256, 22), exact);
+        assert_eq!(within(9 * 256 - 1, 22), whole);
+        assert_eq!(within(9 * 256, 21), whole);
+        assert_eq!(line_changes(old, new), exact);
+
+        for (at, past) in [
+            (
+                LineWork::Search(1_000_000_000),
+                LineWork::Search(1_000_000_001),
+            ),
+            (
+                LineWork::Tidy(20_000_000_000),
+                LineWork::Tidy(20_000_000_001),
+            ),
+        ] {
+            assert!(at.is_within_limit());
+            assert!(!past.is_within_limit());
+        }
+    }
+
+    #[test]
+    fn search_work_follows_the_lines_between_the_changes() {
+        // Nothing to search for: only added, only removed, or the same.
+        for (old, new) in [
+            (&b""[..], &b"a\nb\n"[..]),
+            (b"a\nb\nc\n", b"a\nc\n"),
+            (b"a\n", b"a\n"),
+        ] {
+            assert_eq!(work_of(old, new)[0], LineWork::Search(0));
+        }
+        // The rounds grow with the lines: 512 up to 262,140 of them, then 1,024.
+        let sides = |lines: usize| (vec![0; lines - 1], vec![1; 1]);
+        for (lines, rounds) in [
+            (65_532, 256),
+            (65_533, 512),
+            (262_140, 512),
+            (262_141, 1024),
+        ] {
+            let (old, new) = sides(lines);
+            assert_eq!(
+                LineWork::search(&old, &new),
+                LineWork::Search(lines as u64 * rounds),
+                "{lines}"
+            );
+        }
+        assert_eq!(LineWork::tidy(usize::MAX, 2), LineWork::Tidy(u64::MAX));
+        // More lines than the library takes, though only added. `()` takes no memory.
+        let most = i32::MAX as usize;
+        assert_eq!(
+            LineWork::search(&[], &vec![(); most - 1]),
+            LineWork::Search(0)
+        );
+        assert_eq!(
+            LineWork::search(&[], &vec![(); most]),
+            LineWork::Search(u64::MAX)
+        );
     }
 }

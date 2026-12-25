@@ -12,7 +12,7 @@ use std::sync::Arc;
 use super::*;
 use crate::extract::PackRegistry;
 use crate::git_reader::ReaderHandle;
-use crate::git_reader::{GitReader, PathFilter};
+use crate::git_reader::{GitReader, Oversized, PathFilter, ReadLimits};
 
 fn assert_send<T: Send>() {}
 
@@ -2354,6 +2354,51 @@ fn level1_answers_when_the_diff_is_refused() {
         Problem::ChangesNotCounted { .. }
     ));
     assert!(q.cache.changes.is_empty());
+}
+
+/// Git's refusal to load more directories refuses the whole diff, and leaves Level 1 without
+/// counts: neither shows the part it got to.
+#[test]
+fn a_diff_git_refuses_is_never_a_part_of_one() {
+    let mut files = one_type_each("x", 20);
+    files.extend(one_type_each("y", 20));
+    let new = ["x", "y"].map(|d| (format!("{d}/f000.mini"), "type t:new\n".to_owned()));
+    let (dir, _at, mut index, handle) = two_branches("diff-git-refuses", &files, &new);
+    let base = Source::Ref("base".to_owned());
+    // The `.arch` files are listed and read once, before the ceiling is lowered: a commit that
+    // cannot be listed is refused there, and never reaches the diff.
+    let mut cache = QueryCache::new();
+    let mut q = Query::new(&mut index, &handle, &mut cache);
+    q.level1(&main_branch(), Some(&base)).unwrap();
+    // Each directory has 20 entries of a 9-byte name and 28 bytes, so one fits and two do not.
+    let limits = ReadLimits::default().with_listing_bytes(1_000);
+    let low = GitReader::open_isolated_with(&dir, limits)
+        .unwrap()
+        .handle();
+    let mut q = Query::new(q.index, &low, q.cache);
+    let refused = q.diff(&main_branch(), &base);
+    assert!(
+        matches!(
+            &refused,
+            Err(QueryError::Git(crate::git_reader::Error::TooLarge {
+                what: Oversized::Listing,
+                size: 1_480,
+                limit: 1_000,
+                ..
+            }))
+        ),
+        "{refused:?}"
+    );
+    let l = q.level1_with_changes(&main_branch(), &base).unwrap();
+    assert!(l.changes.is_none() && l.containers.iter().all(|b| b.changes.is_none()));
+    assert!(matches!(
+        &l.problems.items[0],
+        Problem::ChangesNotCounted { message } if message.contains("1480 bytes")
+    ));
+
+    let mut q = Query::new(q.index, &handle, q.cache);
+    let d = q.diff(&main_branch(), &base).unwrap();
+    assert_eq!(d.files.len(), 2);
 }
 
 thread_local! {

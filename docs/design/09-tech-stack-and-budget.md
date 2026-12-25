@@ -964,6 +964,34 @@ macOS arm64:
   or crash the process. See 03 · Extraction and Accuracy, "Limits of
   the Java pack".
 
+What comparing costs (measured 2026-12-25 with the settings of the shipped binary, which is built for size,
+on macOS arm64 and a busy machine; what happens without a limit was measured 2026-12-23 in a build for
+speed). The limits are in decision log 36:
+
+| Comparison | Size | Result |
+|---|---|---|
+| JDK 17 to 21 | 25,510 changed files, 2.5 MiB of directories a side | listed in 0.1 s; line ranges of all 25,415 text files in 6.3 s, every one exact |
+| IntelliJ 2022.3 to 2025.3 | 192,478 changed files, 12.3 MiB of directories on the larger side | listed in 0.3 s |
+| One pair of 1 MiB directories under 60,000 names, a 382 KB pack | 114 GiB loaded in 40 s without the limit | refused at 64 MiB, in under 0.01 s |
+| Two 4 MiB files of random one-letter lines | 29 s without the limit | the whole file, in 0.07 s |
+| The slowest pairs found for the search, 488,000 lines a side, just under its limit | 5.8 s | exact, or the whole file when the second limit refuses the hunks |
+| The slowest pair found for moving hunks, 2,370 hunks in 8.4 million lines, just under that limit | 3.3 s | exact |
+
+- The largest file changed between the two JDK releases takes 7% of the search limit and under 1% of
+  the other.
+- A file under 4 MiB can pass the search limit only when its lines average under 9 bytes from the
+  first change to the last. A long column of short numbers can; source code does not.
+- The second limit counts every hunk as if the rest of the file were read again for it, which is
+  only so for hunks that add or remove without replacing. So a very long file edited in very
+  many separate places is over it although its ranges would take milliseconds: every other line of
+  150,000 is. Every third line of 100,000 and every tenth line of a 160,000-line JSON file are well
+  within it.
+- A build for speed takes about 2 s for either, and 2.7 s for the slowest pair made to need both. The
+  limits are for one file: a caller that compares many has to add up.
+- Not bounded: a 541 KB pack of 4,000 tiny directories, each stored as a delta on one 48 MiB object,
+  took 17 to 22 s, because each is rebuilt from the whole object. Nor are directories whose compressed
+  data was padded: a 10.4 MB pack took 22 to 30 s. Listing one commit has the same problems.
+
 Compared with the original spec: the < 15 MB RAM target and "tree-sitter only on validate" are
 dropped because the full skeleton is generated.
 

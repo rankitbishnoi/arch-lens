@@ -1,6 +1,6 @@
 //! Files in a commit's tree, and tree-to-tree changes.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, hash_map};
 use std::ops::ControlFlow;
 
 use gix::ObjectId;
@@ -205,7 +205,9 @@ impl ReaderHandle {
     ///
     /// The walk stops with [`Error::TooLarge`] at the ceiling for a whole listing. Everything
     /// that differs counts towards it, directories, links and submodules included: a small
-    /// repository can describe a billion directories.
+    /// repository can describe a billion directories. The directories loaded to compare them
+    /// have the same ceiling on each side, each counted every time it is loaded: a listing counts
+    /// more than its directories take, so this one refuses no two commits that can be listed.
     pub(crate) fn diff_trees(
         &self,
         a: Option<CommitId>,
@@ -224,7 +226,8 @@ impl ReaderHandle {
             reader: self,
             path: Recorder::default(),
             counted: 0,
-            checked: HashSet::new(),
+            loaded: [0; 2],
+            sizes: HashMap::new(),
             stopped: None,
             left_out: LeftOut::default(),
             sink,
@@ -251,9 +254,12 @@ struct CountingWalk<'r, S> {
     /// Only tracks the path of the current entry; nothing is recorded in it.
     path: Recorder,
     counted: u64,
-    /// Trees whose size was checked. The same tree can appear any number of times, and looking
-    /// it up each time is slow when it is a loose object.
-    checked: HashSet<ObjectId>,
+    /// The size of the changed trees loaded so far, before and after. Only what differs in them
+    /// is counted above, which can be nothing however often they are loaded.
+    loaded: [u64; 2],
+    /// The sizes of the trees seen. The same tree can appear any number of times, and looking it
+    /// up each time is slow when it is a loose object.
+    sizes: HashMap<ObjectId, u64>,
     stopped: Option<Error>,
     left_out: LeftOut,
     sink: S,
@@ -281,8 +287,10 @@ impl<S: FnMut(BlobChange)> CountingWalk<'_, S> {
             | Change::Deletion {
                 entry_mode, oid, ..
             } => {
-                // Everything in the tree will be counted, so it has to fit in what is left.
-                let size = self.tree_size_once(entry_mode, oid)?;
+                // Everything in the tree will be counted, so it has to fit in what is left. One
+                // seen before is left to that count.
+                let (size, first) = self.tree_size(entry_mode, oid)?;
+                let size = if first { size } else { 0 };
                 let total = self.counted.saturating_add(size);
                 if total > limit {
                     return Err(over("".into(), total));
@@ -295,25 +303,45 @@ impl<S: FnMut(BlobChange)> CountingWalk<'_, S> {
                 oid,
             } => {
                 // Only what differs will be counted, which can be far less than is loaded, so
-                // each tree only has to fit in the whole ceiling.
-                let before = self.tree_size_once(previous_entry_mode, previous_oid)?;
-                let after = self.tree_size_once(entry_mode, oid)?;
+                // each tree has to fit in the whole ceiling, and so do all on one side together.
+                let (before, _) = self.tree_size(previous_entry_mode, previous_oid)?;
+                let (after, _) = self.tree_size(entry_mode, oid)?;
                 let size = before.max(after);
                 if size > limit {
                     return Err(over(self.path.path(), size));
+                }
+                for (loaded, size) in self.loaded.iter_mut().zip([before, after]) {
+                    *loaded = loaded.saturating_add(size);
+                }
+                let loaded = self.loaded[0].max(self.loaded[1]);
+                if loaded > limit {
+                    return Err(over("".into(), loaded));
                 }
             }
         }
         Ok(())
     }
 
-    /// The size of the tree `id` the first time it is asked for, or 0: later, when it is
-    /// missing (loading it reports that), and for anything that is not a tree.
-    fn tree_size_once(&mut self, mode: EntryMode, id: ObjectId) -> Result<u64, Error> {
-        if !mode.is_tree() || !self.checked.insert(id) {
-            return Ok(0);
+    /// The size of the tree `id`, 0 for anything that is not a tree, and whether this is the first
+    /// time it is asked for. Fails on a missing tree: the walk would too, but only after it had
+    /// looked for every other one in the directory, and a miss is slow.
+    fn tree_size(&mut self, mode: EntryMode, id: ObjectId) -> Result<(u64, bool), Error> {
+        if !mode.is_tree() {
+            return Ok((0, false));
         }
-        Ok(self.reader.object_size(id)?.unwrap_or_default())
+        match self.sizes.entry(id) {
+            hash_map::Entry::Occupied(known) => Ok((*known.get(), false)),
+            hash_map::Entry::Vacant(new) => {
+                let size = match self.reader.object_size(id)? {
+                    Some(size) => size,
+                    None => {
+                        let tree = self.reader.repo.find_tree(id).map_err(Error::object)?;
+                        tree.data.len() as u64
+                    }
+                };
+                Ok((*new.insert(size), true))
+            }
+        }
     }
 
     /// Passes the current entry on if a regular or executable file changed in it.
