@@ -3,7 +3,7 @@
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
-use gix::bstr::{BString, ByteSlice};
+use gix::bstr::{BStr, BString, ByteSlice};
 use gix::dir::entry::{Kind, Status};
 use gix::dir::walk::EmissionMode;
 
@@ -123,6 +123,18 @@ impl ReaderHandle {
         let workdir = self.workdir()?.to_path_buf();
         let index = self.repo.index_or_empty().map_err(Error::object)?;
         self.check_tracked_gitignores(&workdir, &index)?;
+        self.walk_checked(index, patterns, filter, only_in)
+    }
+
+    /// [`Self::walk_paths`] once the tracked `.gitignore` files that gix will read are known to be
+    /// within their ceiling.
+    fn walk_checked(
+        &self,
+        index: gix::worktree::Index,
+        patterns: Vec<BString>,
+        filter: &PathFilter,
+        only_in: Option<&str>,
+    ) -> Result<(Vec<String>, usize), Error> {
         let options = self
             .repo
             .dirwalk_options()
@@ -184,38 +196,66 @@ impl ReaderHandle {
         workdir: &Path,
         index: &gix::index::State,
     ) -> Result<(), Error> {
-        for entry in index.entries() {
+        for entry in tracked_gitignores(index) {
             let path = entry.path(index);
-            let name = path.rfind_byte(b'/').map_or(path, |i| path[i + 1..].into());
-            // In any case: on a file system that ignores it, another spelling is the same file.
-            if !name.eq_ignore_ascii_case(b".gitignore") {
-                continue;
-            }
-            let opened = match open_beneath(workdir, path) {
-                Ok(opened) => opened,
-                // What this process cannot open, gix cannot read either. The walk skips a
-                // directory like that, and hashing reports a file like that.
-                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => continue,
-                Err(source) => {
-                    return Err(Error::Io {
-                        path: workdir.join(path.to_str_lossy().as_ref()),
-                        source,
-                    });
-                }
-            };
-            let size = match opened {
-                Some((_, size)) => size,
+            let size = match gitignore_at(workdir, path)? {
+                Gitignore::Size(size) => size,
                 // Left out by a sparse checkout: gix reads it from the repository instead.
-                None if entry
-                    .flags
-                    .contains(gix::index::entry::Flags::SKIP_WORKTREE) =>
-                {
+                Gitignore::Missing if is_left_out(entry) => {
                     self.object_size(entry.id)?.unwrap_or_default()
                 }
-                None => continue,
+                Gitignore::Missing | Gitignore::Unreadable => continue,
             };
             if size > MAX_GITIGNORE_BYTES {
                 return Err(too_large(&path.to_str_lossy(), size, MAX_GITIGNORE_BYTES));
+            }
+        }
+        Ok(())
+    }
+
+    /// [`Self::check_tracked_gitignores`] for a walk to the one file `path`: gix then reads only
+    /// the `.gitignore` files in the root and the folders above it.
+    ///
+    /// It goes from the path to the disk, not through the names in the index: the index can spell
+    /// a folder in a way that differs as text but is the same folder on this disk.
+    fn check_gitignores_above(
+        &self,
+        workdir: &Path,
+        index: &gix::index::State,
+        path: &str,
+    ) -> Result<(), Error> {
+        // The mark first: it is at hand, and the names of a large index are not.
+        let left_out: Vec<_> = index
+            .entries()
+            .iter()
+            .filter(|entry| is_left_out(entry) && is_gitignore(index, entry))
+            .collect();
+        let mut tracked_folders = None;
+        let above = path.match_indices('/').map(|(i, _)| &path[..=i]);
+        for folder in std::iter::once("").chain(above) {
+            let name = format!("{folder}.gitignore");
+            match gitignore_at(workdir, name.as_bytes().as_bstr())? {
+                Gitignore::Size(size) if size > MAX_GITIGNORE_BYTES => {
+                    if let Some(tracked) = tracked_as(workdir, index, &name, &mut tracked_folders)?
+                    {
+                        return Err(too_large(&tracked, size, MAX_GITIGNORE_BYTES));
+                    }
+                }
+                Gitignore::Size(_) | Gitignore::Unreadable => {}
+                // gix reads one left out by a sparse checkout from the repository instead.
+                Gitignore::Missing => {
+                    for entry in &left_out {
+                        let tracked = entry.path(index);
+                        if !tracked.eq_ignore_ascii_case(name.as_bytes()) {
+                            continue;
+                        }
+                        let size = self.object_size(entry.id)?.unwrap_or_default();
+                        if size > MAX_GITIGNORE_BYTES {
+                            let tracked = tracked.to_str_lossy();
+                            return Err(too_large(&tracked, size, MAX_GITIGNORE_BYTES));
+                        }
+                    }
+                }
             }
         }
         Ok(())
@@ -248,7 +288,8 @@ impl ReaderHandle {
     /// includes files under such a directory. Returns `None` when the path is
     /// missing, ignored, a symbolic link, inside a nested repository, or otherwise not listed.
     ///
-    /// Fails with [`Error::TooLarge`] when any tracked `.gitignore` is over 1 MiB.
+    /// Fails with [`Error::TooLarge`] when a tracked `.gitignore` in the root or a folder above
+    /// `path` is over 1 MiB.
     pub fn worktree_entry(&self, path: &str) -> Result<Option<FileEntry>, Error> {
         let workdir = self.workdir()?.to_path_buf();
         check_relative_path(&workdir, path)?;
@@ -260,8 +301,18 @@ impl ReaderHandle {
         }
         // `top`: relative to the working tree, not to the process's current directory.
         let literal = BString::from(format!(":(top,literal){path}"));
-        let list = self.walk(vec![literal], &PathFilter::all(), None)?;
-        Ok(list.entries.into_iter().find(|e| e.path == path))
+        let index = self.repo.index_or_empty().map_err(Error::object)?;
+        self.check_gitignores_above(&workdir, &index, path)?;
+        let (found, _) = self.walk_checked(index, vec![literal], &PathFilter::all(), None)?;
+        if !found.iter().any(|f| f == path) {
+            return Ok(None);
+        }
+        let id = hash_regular_file(&workdir, path, self.limits.file_bytes)?;
+        Ok(id.map(|id| FileEntry {
+            path: path.to_owned(),
+            id,
+            origin: Origin::Worktree,
+        }))
     }
 
     /// Looks paths up on disk (see [`OnDisk`]).
@@ -368,6 +419,138 @@ impl ReaderHandle {
             }
         }
         Ok(false)
+    }
+}
+
+/// Whether `entry` is named `.gitignore`, in any case: on a file system that ignores it, another
+/// spelling is the same file.
+fn is_gitignore(index: &gix::index::State, entry: &gix::index::Entry) -> bool {
+    let path = entry.path(index);
+    let name = path.rfind_byte(b'/').map_or(path, |i| path[i + 1..].into());
+    name.eq_ignore_ascii_case(b".gitignore")
+}
+
+fn tracked_gitignores(index: &gix::index::State) -> impl Iterator<Item = &gix::index::Entry> {
+    index
+        .entries()
+        .iter()
+        .filter(|entry| is_gitignore(index, entry))
+}
+
+/// Whether `entry` is marked as left out of the working tree, as a sparse checkout does.
+fn is_left_out(entry: &gix::index::Entry) -> bool {
+    entry
+        .flags
+        .contains(gix::index::entry::Flags::SKIP_WORKTREE)
+}
+
+/// What is on disk where a `.gitignore` may be.
+enum Gitignore {
+    /// A regular file of this size.
+    Size(u64),
+    /// Nothing, or not a regular file reached without symbolic links.
+    Missing,
+    /// Something this process may not open. gix cannot read it either: the walk skips a directory
+    /// like that, and hashing reports a file like that.
+    Unreadable,
+}
+
+fn gitignore_at(workdir: &Path, path: &BStr) -> Result<Gitignore, Error> {
+    match open_beneath(workdir, path) {
+        Ok(Some((_, size))) => Ok(Gitignore::Size(size)),
+        Ok(None) => Ok(Gitignore::Missing),
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => Ok(Gitignore::Unreadable),
+        Err(source) => Err(gitignore_io(workdir, path, source)),
+    }
+}
+
+fn gitignore_io(workdir: &Path, path: &BStr, source: std::io::Error) -> Error {
+    Error::Io {
+        path: workdir.join(path.to_str_lossy().as_ref()),
+        source,
+    }
+}
+
+/// The folders that hold a tracked `.gitignore`, each with its path in the index.
+type TrackedFolders<'a> = Vec<(FolderId, &'a BStr)>;
+
+/// The path the index has for the `.gitignore` found on disk at `name`; `None` when it is not
+/// tracked. `folders` is filled when first needed, once for a lookup, and opens no file.
+///
+/// Folders are compared, not the files in them: git and editors replace a file, so looked at
+/// twice it can be two files, while its folder stays.
+fn tracked_as<'a>(
+    workdir: &Path,
+    index: &'a gix::index::State,
+    name: &str,
+    folders: &mut Option<TrackedFolders<'a>>,
+) -> Result<Option<String>, Error> {
+    if index.entry_index_by_path(name.into()).is_ok() {
+        return Ok(Some(name.to_owned()));
+    }
+    let id = |path: &BStr| folder_id(workdir, path).map_err(|e| gitignore_io(workdir, path, e));
+    if folders.is_none() {
+        let mut found = Vec::new();
+        for entry in tracked_gitignores(index) {
+            let path = entry.path(index);
+            if let Some(id) = id(path)? {
+                found.push((id, path));
+            }
+        }
+        *folders = Some(found);
+    }
+    let Some(here) = id(name.into())? else {
+        // Gone since the file was found in it: it cannot be told, so it is refused.
+        return Ok(Some(name.to_owned()));
+    };
+    for (_, path) in folders.iter().flatten().filter(|(id, _)| *id == here) {
+        // `.GitIgnore` is this file only where the disk ignores case. If not, it is judged for
+        // itself, as a listing does.
+        if path.ends_with(b".gitignore")
+            || matches!(gitignore_at(workdir, path)?, Gitignore::Size(size) if size > MAX_GITIGNORE_BYTES)
+        {
+            return Ok(Some(path.to_str_lossy().into_owned()));
+        }
+    }
+    Ok(None)
+}
+
+/// Tells folders apart on this disk, whatever name they are reached by.
+#[cfg(unix)]
+type FolderId = (u64, u64);
+#[cfg(not(unix))]
+type FolderId = PathBuf;
+
+/// The folder on disk that holds `path`; `None` when there is none, or it cannot be reached.
+fn folder_id(workdir: &Path, path: &BStr) -> std::io::Result<Option<FolderId>> {
+    #[cfg(all(test, unix))]
+    OPENS.with(|opens| opens.set(opens.get() + 1));
+    let folder = path.rfind_byte(b'/').map_or(&b""[..], |i| &path[..i]);
+    let Ok(folder) = gix::path::from_byte_slice(folder) else {
+        return Ok(None);
+    };
+    let folder = workdir.join(folder);
+    #[cfg(unix)]
+    let id = std::fs::symlink_metadata(folder).map(|meta| {
+        use std::os::unix::fs::MetadataExt as _;
+        (meta.dev(), meta.ino())
+    });
+    // Unproven, like everything on non-Unix platforms.
+    #[cfg(not(unix))]
+    let id = folder.canonicalize();
+    match id {
+        Ok(id) => Ok(Some(id)),
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound
+                    | std::io::ErrorKind::NotADirectory
+                    | std::io::ErrorKind::PermissionDenied
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(e),
     }
 }
 
@@ -518,6 +701,8 @@ fn open_beneath(workdir: &Path, path: &[u8]) -> std::io::Result<Option<(std::fs:
     use rustix::fs::{CWD, FileType, Mode, OFlags, fstat, openat};
     use rustix::io::Errno;
 
+    #[cfg(test)]
+    OPENS.with(|opens| opens.set(opens.get() + 1));
     let parts: Vec<&[u8]> = path.split(|b| *b == b'/').collect();
     let Some((last, parents)) = parts.split_last() else {
         return Ok(None);
@@ -664,8 +849,19 @@ fn sets_content_attribute(bytes: &[u8]) -> bool {
     false
 }
 
+#[cfg(all(test, unix))]
+thread_local! {
+    /// How often this thread called [`open_beneath`] or [`folder_id`].
+    static OPENS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 #[cfg(test)]
 mod tests {
+    #![allow(
+        clippy::disallowed_methods,
+        reason = "the fixture is built with the git command line; the reader under test is not"
+    )]
+
     use super::*;
 
     /// Fails the test if it is read.
@@ -736,6 +932,57 @@ mod tests {
             assert_eq!(disk.has(path).unwrap(), there, "{path:?}");
         }
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_lookup_opens_only_the_gitignores_above_it() {
+        let dir = std::env::temp_dir().join(format!("arch-core-lookup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let write = |path: &str, content: &[u8]| {
+            let path = dir.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, content).unwrap();
+        };
+        for i in 0..20 {
+            write(&format!("a/beside{i}/.gitignore"), b"*.tmp\n");
+        }
+        for path in [".gitignore", "a/.gitignore", "a/b/.gitignore"] {
+            write(path, b"*.tmp\n");
+        }
+        for args in [&["init", "-q", "--object-format=sha1"][..], &["add", "-A"]] {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(args)
+                .env_clear()
+                .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+                .env("HOME", &dir)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+        }
+        let handle = crate::git_reader::GitReader::open_isolated(&dir)
+            .unwrap()
+            .handle();
+        let opens = |path: &str| {
+            write(path, b"f");
+            let before = OPENS.get();
+            assert!(handle.worktree_entry(path).unwrap().is_some());
+            OPENS.get() - before
+        };
+        // The `.gitignore` in the root, in `a` and in `a/b`, then the file.
+        assert_eq!(opens("a/b/f"), 4);
+
+        // The folders of two large ones that are not tracked are compared with those of the 23
+        // tracked ones, which are looked at once.
+        let large = vec![b'#'; MAX_GITIGNORE_BYTES as usize + 1];
+        write("c/.gitignore", &large);
+        write("c/d/.gitignore", &large);
+        assert_eq!(opens("c/d/f"), 4 + 2 + 23);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

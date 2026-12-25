@@ -48,7 +48,8 @@
 //!   differs are loaded, and those have the same ceiling again on each side, by size, each time
 //!   one is loaded. Two commits that can each be listed never pass that one.
 //! - **A tracked `.gitignore`** (1 MiB, fixed) when `WORKTREE` is walked: gix keeps about 47 times
-//!   its size in memory.
+//!   its size in memory. Looking up one file ([`ReaderHandle::worktree_entry`]) refuses only for
+//!   those in the root and the folders above it, the only ones gix then reads.
 //!
 //! A line diff has no error: past a limit on its work, [`ReaderHandle::changed_lines`] answers
 //! [`LineChanges::WholeFile`]. The limits are constants that count steps, not time, so the same
