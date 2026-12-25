@@ -10,7 +10,10 @@ mod support;
 use std::collections::BTreeSet;
 
 use arch_core::git_reader::{GitReader, PathFilter, Source};
-use support::{Node, SERVICE, Version, build_history, golden, java_files, parse_golden, source};
+use support::{
+    Node, SERVICE, Version, build_history, golden, golden_edges, java_files, parse_golden,
+    parse_golden_edges, source,
+};
 
 const GOLDENS: [(&str, Version); 2] = [
     ("base.nodes", Version::Base),
@@ -601,4 +604,87 @@ fn goldens_differ_by_the_ticket_change() {
             "{id} is in {path}, which the ticket does not change"
         );
     }
+}
+
+// ------------------------------------------------------------------ edges
+
+const EDGE_GOLDENS: [(&str, &str); 2] = [
+    ("base.edges", "base.nodes"),
+    ("ticket.edges", "ticket.nodes"),
+];
+
+#[test]
+fn edge_goldens_are_sorted_unique_and_point_at_golden_nodes() {
+    for (name, nodes) in EDGE_GOLDENS {
+        let edges = golden_edges(name);
+        assert!(!edges.is_empty(), "{name} lists no edges");
+        let lines: Vec<String> = edges
+            .iter()
+            .map(|e| format!("{}\t{}\t{}", e.from, e.to, e.label))
+            .collect();
+        for pair in lines.windows(2) {
+            assert!(
+                pair[0] < pair[1],
+                "{name}: {} must sort before {}",
+                pair[0],
+                pair[1]
+            );
+        }
+        assert!(edges.iter().all(|e| e.label == "guessed"), "{name}");
+        let pairs: BTreeSet<(&str, &str)> = edges
+            .iter()
+            .map(|e| (e.from.as_str(), e.to.as_str()))
+            .collect();
+        assert_eq!(pairs.len(), edges.len(), "{name}: one edge per (from, to)");
+        let nodes = golden(nodes);
+        let ids = ids(&nodes);
+        for e in &edges {
+            for end in [&e.from, &e.to] {
+                assert!(
+                    ids.contains(end.as_str()),
+                    "{name}: {end} is not a golden node"
+                );
+                assert!(end.contains('#'), "{name}: {end} is not a callable");
+            }
+        }
+    }
+}
+
+#[test]
+fn edge_golden_parser_rejects_malformed_lines() {
+    let ok = "# header\njava:a.B#m()\tjava:a.B#n()\tresolved\n";
+    assert!(parse_golden_edges(ok).is_ok());
+    for bad in [
+        "java:a.B#m()\tjava:a.B#n()\tresolved", // no final newline
+        "java:a.B#m()\tjava:a.B#n()\tsure\n",   // unknown label
+        "java:a.B#m()\tjava:a.B#n()\n",         // two fields
+        "java:a.B#m() java:a.B#n()\tguessed\n", // space, not a tab
+        "java:a.B#m()\tjava:a.B#n()\tguessed\n# late\n", // comment after edges
+    ] {
+        assert!(parse_golden_edges(bad).is_err(), "accepted {bad:?}");
+    }
+}
+
+#[test]
+fn edge_goldens_differ_by_the_ticket_change() {
+    let set = |name| -> BTreeSet<String> {
+        golden_edges(name)
+            .into_iter()
+            .map(|e| format!("{}\t{}\t{}", e.from, e.to, e.label))
+            .collect()
+    };
+    let (base, ticket) = (set("base.edges"), set("ticket.edges"));
+    let service = "java:com.acme.articles.service.ArticleService#";
+    assert_eq!(
+        base.difference(&ticket).cloned().collect::<Vec<_>>(),
+        [format!(
+            "{service}count()\tjava:com.acme.articles.repository.ArticleRepository#findAll()\tguessed"
+        )]
+    );
+    assert_eq!(
+        ticket.difference(&base).cloned().collect::<Vec<_>>(),
+        [format!(
+            "{service}find(String)\t{service}normalise(String)\tguessed"
+        )]
+    );
 }

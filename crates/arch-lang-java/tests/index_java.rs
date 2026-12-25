@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use arch_core::extract::PackRegistry;
 use arch_core::git_reader::{GitReader, PathFilter, ReaderHandle, Source};
-use arch_core::index::{Index, IndexReport, StoredOutcome};
+use arch_core::index::{CallLabel, Index, IndexReport, StoredOutcome};
 use arch_lang_java::JavaPack;
 use support::{Version, build_history, extract, git, java_files, scratch, source};
 
@@ -111,7 +111,7 @@ fn branch_changing_three_files_parses_three() {
 }
 
 #[test]
-fn java_calls_are_stored_but_not_joined_yet() {
+fn java_calls_are_stored_and_joined() {
     let (dir, folder) = history("index_java_calls");
     index(&folder, &open(&dir), "refs/heads/main");
     let mut idx = Index::open(&folder).expect("open the index");
@@ -124,8 +124,19 @@ fn java_calls_are_stored_but_not_joined_yet() {
     let source = source(Version::Base, path).expect("the sample has the file");
     assert_eq!(x, &extract(source.as_bytes()));
     assert!(!x.imports.is_empty() && !x.calls.is_empty());
-    // The answer says the calls were not joined, so the file does not look as if it calls
-    // nothing.
     let edges = idx.call_edges(&registry(), list, path).unwrap().unwrap();
-    assert!(edges.unlinked && edges.edges.is_empty() && !edges.truncated);
+    assert!(!edges.unlinked && !edges.truncated);
+    // One of them; `spring_sample_edges.rs` has them all.
+    let find = edges
+        .edges
+        .iter()
+        .find(|e| e.to.ends_with(".ArticleRepository#findById(long)"))
+        .expect("an edge to another file");
+    assert_eq!(
+        (find.from.as_str(), find.label),
+        (
+            "java:com.acme.articles.service.ArticleService#find(long)",
+            CallLabel::Guessed
+        )
+    );
 }

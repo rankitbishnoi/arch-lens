@@ -29,8 +29,8 @@ pub(crate) enum ScopeKind {
 /// A type variable as rule D writes it: its first bound, erased.
 pub(crate) type Erased = Result<Rc<str>, NoId>;
 
-/// One lexical scope, innermost last in the walker's stack. The maps are only looked up, never
-/// iterated, so their order cannot reach the output.
+/// One lexical scope. The order of its maps cannot reach the output: they are looked up, and
+/// iterated only to fill [`Scopes::known`].
 #[derive(Debug)]
 pub(crate) struct Scope {
     pub(crate) kind: ScopeKind,
@@ -47,6 +47,68 @@ impl Scope {
             types: HashSet::new(),
             vars: HashMap::new(),
         }
+    }
+}
+
+/// The open scopes. Looking a name up costs the same however many are open.
+#[derive(Debug, Default)]
+pub(crate) struct Scopes {
+    /// Innermost last.
+    open: Vec<Scope>,
+    /// For each name, the places in `open` of the scopes that declare it, innermost last.
+    known: HashMap<String, Vec<usize>>,
+}
+
+impl Scopes {
+    pub(crate) fn push(&mut self, scope: Scope) {
+        let place = self.open.len();
+        for name in scope.types.iter().chain(scope.vars.keys()) {
+            let places = self.known.entry(name.clone()).or_default();
+            if places.last() != Some(&place) {
+                places.push(place);
+            }
+        }
+        self.open.push(scope);
+    }
+
+    pub(crate) fn pop(&mut self) {
+        let Some(scope) = self.open.pop() else { return };
+        for name in scope.types.iter().chain(scope.vars.keys()) {
+            if let Some(places) = self.known.get_mut(name)
+                && places.last() == Some(&self.open.len())
+            {
+                places.pop();
+                if places.is_empty() {
+                    self.known.remove(name);
+                }
+            }
+        }
+    }
+
+    /// Declares a local type in the innermost block.
+    pub(crate) fn declare_local(&mut self, name: &str) {
+        let block = self.open.iter().rposition(|s| s.kind == ScopeKind::Block);
+        let Some((place, scope)) = block.and_then(|at| Some((at, self.open.get_mut(at)?))) else {
+            return;
+        };
+        if scope.types.insert(name.to_owned()) {
+            // A scope inside the block may declare the name already.
+            let places = self.known.entry(name.to_owned()).or_default();
+            if let Err(at) = places.binary_search(&place) {
+                places.insert(at, place);
+            }
+        }
+    }
+
+    /// The scopes that declare `name`, innermost first.
+    fn declaring(&self, name: &str) -> impl Iterator<Item = &Scope> {
+        let places = self.known.get(name).map_or(&[][..], Vec::as_slice);
+        places.iter().rev().filter_map(|at| self.open.get(*at))
+    }
+
+    /// Whether any open scope declares a type called `name`.
+    pub(crate) fn declare_type(&self, name: &str) -> bool {
+        self.declaring(name).any(|s| s.types.contains(name))
     }
 }
 
@@ -69,8 +131,7 @@ enum Found<'a> {
 /// Writes parameter types by rule D, against the scopes open at one point of the walk.
 pub(crate) struct Resolver<'a> {
     pub(crate) bytes: &'a [u8],
-    /// The open scopes, innermost last.
-    pub(crate) scopes: &'a [Scope],
+    pub(crate) scopes: &'a Scopes,
     pub(crate) imports: &'a Imports,
     pub(crate) ids: &'a IdText,
 }
@@ -125,7 +186,7 @@ pub(crate) fn dimension_count(node: Option<Node<'_>>) -> usize {
 impl<'a> Resolver<'a> {
     /// Looks `name` up from the innermost scope outwards, then in the imports.
     fn lookup(&self, name: &str) -> Found<'a> {
-        for scope in self.scopes.iter().rev() {
+        if let Some(scope) = self.scopes.declaring(name).next() {
             // A type's member types come before its own type variables. Every other scope
             // declares only one of the two.
             if scope.types.contains(name) {
@@ -189,7 +250,7 @@ impl<'a> Resolver<'a> {
     }
 
     /// Appends a type name given as its segments.
-    fn name(&self, segments: &[&str], out: &mut String) -> Result<(), NoId> {
+    pub(crate) fn name(&self, segments: &[&str], out: &mut String) -> Result<(), NoId> {
         let Some((first, rest)) = segments.split_first() else {
             return Err(NoId::Unreadable);
         };
@@ -263,5 +324,67 @@ impl<'a> Resolver<'a> {
             }
         }
         done
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scope(kind: ScopeKind, types: &[&str], vars: &[&str]) -> Scope {
+        let mut scope = Scope::new(kind);
+        scope.types = types.iter().map(|t| (*t).to_owned()).collect();
+        let bound: Rc<str> = Rc::from("Object");
+        let vars = vars.iter().map(|v| ((*v).to_owned(), Ok(bound.clone())));
+        scope.vars = vars.collect();
+        scope
+    }
+
+    /// The number of types and of variables in each scope that declares `name`.
+    fn declaring(scopes: &Scopes, name: &str) -> Vec<(usize, usize)> {
+        let sizes = scopes
+            .declaring(name)
+            .map(|s| (s.types.len(), s.vars.len()));
+        sizes.collect()
+    }
+
+    #[test]
+    fn only_the_scopes_that_declare_a_name_are_looked_at() {
+        let mut scopes = Scopes::default();
+        scopes.push(scope(ScopeKind::File, &["A"], &[]));
+        for _ in 0..250 {
+            scopes.push(scope(ScopeKind::Type, &["Q"], &["T"]));
+        }
+        assert_eq!(scopes.declaring("Z").count(), 0);
+        assert_eq!(declaring(&scopes, "A"), [(1, 0)]);
+        // The innermost comes first, and a name that is both is there once.
+        scopes.push(scope(ScopeKind::Type, &["A", "B"], &["A"]));
+        assert_eq!(declaring(&scopes, "A"), [(2, 1), (1, 0)]);
+        scopes.pop();
+        assert_eq!(declaring(&scopes, "A"), [(1, 0)]);
+        for _ in 0..251 {
+            scopes.pop();
+        }
+        assert!(scopes.known.is_empty());
+    }
+
+    #[test]
+    fn a_local_type_is_declared_in_the_innermost_block() {
+        let mut scopes = Scopes::default();
+        scopes.push(scope(ScopeKind::Block, &[], &[]));
+        scopes.push(scope(ScopeKind::Other, &["L"], &["V"]));
+        scopes.declare_local("L");
+        scopes.declare_local("L");
+        // The scope inside the block still comes first.
+        assert_eq!(declaring(&scopes, "L"), [(1, 1), (1, 0)]);
+        assert!(scopes.declare_type("L") && !scopes.declare_type("V"));
+        scopes.pop();
+        assert_eq!(declaring(&scopes, "L"), [(1, 0)]);
+        scopes.pop();
+        assert_eq!(declaring(&scopes, "L"), []);
+        assert!(scopes.known.is_empty());
+        // With no block open it is declared nowhere.
+        scopes.declare_local("L");
+        assert!(scopes.known.is_empty());
     }
 }

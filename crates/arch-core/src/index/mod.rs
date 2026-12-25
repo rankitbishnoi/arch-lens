@@ -1268,8 +1268,8 @@ impl Index {
     /// ([`LanguagePack::call_linker`](crate::extract::LanguagePack::call_linker)). `None` when
     /// the list does not hold the path. A file whose pack failed or does not join calls, and one
     /// stored by a pack or pack version `registry` does not have, give no edges, with
-    /// [`CallEdges::unlinked`] set. **No pack joins calls yet**, the
-    /// Java pack included.
+    /// [`CallEdges::unlinked`] set. The Java pack labels every edge
+    /// [`Guessed`](CallLabel::Guessed).
     ///
     /// Edges are worked out on each call, from what the list holds now, so a file's edges
     /// and their labels can change when other files of the list change. Only edges out of this

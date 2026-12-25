@@ -25,10 +25,18 @@ pub(crate) struct Limits {
     pub(crate) imports: usize,
     /// Call sites kept per file; the rest are left out.
     pub(crate) calls: usize,
-    /// All the call text written for the file in bytes: imports, and calls' names and
-    /// receivers. Past it the rest of the imports and calls are left out.
+    /// All the call text written for the file in bytes: imports, calls' names and receivers,
+    /// the types of receivers, arguments, supertypes and variables, and [`ARGUMENT_BYTES`] for
+    /// each argument. Past it the rest of the imports, calls and supertypes are left out. A file
+    /// gets this much at most: see [`call_text_per_byte`](Self::call_text_per_byte).
     pub(crate) call_text_bytes: usize,
+    /// The call text a file may take for each of its own bytes. A stored type can repeat a long
+    /// import, so without this a repository of small crafted files could fill the disk.
+    pub(crate) call_text_per_byte: usize,
 }
+
+/// What one argument of a call counts towards the call text, besides its type's name.
+pub(crate) const ARGUMENT_BYTES: usize = 32;
 
 /// The limits the pack runs with.
 pub(crate) const LIMITS: Limits = Limits {
@@ -40,12 +48,22 @@ pub(crate) const LIMITS: Limits = Limits {
     imports: 4_096,
     calls: 200_000,
     call_text_bytes: 32 << 20,
+    call_text_per_byte: 32,
 };
 
 impl Limits {
     /// The parse limit in steps.
     pub(crate) fn parse_steps(&self) -> usize {
         self.parse_checks.saturating_mul(STEPS_PER_CHECK)
+    }
+
+    /// The limits for a file of `len` bytes: its call text grows with it, up to the ceiling.
+    pub(crate) fn for_file(self, len: usize) -> Self {
+        let grown = len.saturating_mul(self.call_text_per_byte);
+        Self {
+            call_text_bytes: self.call_text_bytes.min(grown),
+            ..self
+        }
     }
 }
 
@@ -118,7 +136,7 @@ mod tests {
 
     use arch_core::extract::{Definition, FileExtraction};
 
-    use super::{LIMITS, Limits};
+    use super::{ARGUMENT_BYTES, LIMITS, Limits};
     use crate::walk;
 
     fn extract(source: &str, limits: &Limits) -> FileExtraction {
@@ -619,8 +637,168 @@ mod tests {
     fn call_limits_are_the_decided_values() {
         // Decision log row 28a. A change here changes stored results: raise JavaPack::VERSION.
         assert_eq!(
-            (LIMITS.imports, LIMITS.calls, LIMITS.call_text_bytes),
-            (4_096, 200_000, 32 << 20)
+            (
+                LIMITS.imports,
+                LIMITS.calls,
+                LIMITS.call_text_bytes,
+                LIMITS.call_text_per_byte
+            ),
+            (4_096, 200_000, 32 << 20, 32)
+        );
+    }
+
+    #[test]
+    fn call_text_grows_with_the_file() {
+        let most = |len: usize| LIMITS.for_file(len).call_text_bytes;
+        assert_eq!(most(0), 0);
+        assert_eq!(most(16 << 10), 512 << 10);
+        assert_eq!(most((1 << 20) - 1), (32 << 20) - 32);
+        assert_eq!(most(1 << 20), 32 << 20);
+        assert_eq!(most(4 << 20), 32 << 20);
+        // The densest calls written by hand, one-digit arguments, still fit.
+        let digits = vec!["1"; 50_000].join(",");
+        let x = extract(
+            &format!("class C {{ void m() {{ f({digits}); }} }}"),
+            &LIMITS,
+        );
+        assert_eq!((x.calls.len(), x.is_flagged()), (1, false));
+    }
+
+    /// The call text stored for `x`: every name and type, and what each argument counts.
+    fn stored(x: &FileExtraction) -> usize {
+        let imports: usize = x.imports.iter().map(|i| i.target.len()).sum();
+        let calls = x.calls.iter().map(|c| {
+            let types = c.arguments.iter().chain([&c.receiver_type]).flatten();
+            c.name.len()
+                + c.receiver.as_ref().map_or(0, String::len)
+                + types.map(|t| t.name.len()).sum::<usize>()
+                + ARGUMENT_BYTES * c.arguments.len()
+        });
+        let supertypes = x.definitions.iter().flat_map(|d| &d.supertypes);
+        imports + calls.sum::<usize>() + supertypes.map(|t| t.name.len()).sum::<usize>()
+    }
+
+    #[test]
+    fn small_files_make_a_bounded_index() {
+        // A long import, and as many uses of it as fit in 16 KB, in each place a type is kept.
+        let import = format!("import {}B;", "a".repeat(200) + ".");
+        for (start, unit, end) in [
+            ("", "x.m(x);", ""),
+            ("", "new B();", ""),
+            ("", "f(x,x);", ""),
+            ("", "B y;", ""),
+            ("interface D extends B", ",B", " { }"),
+        ] {
+            let body = format!("{start}{}{end}", unit.repeat(16_000 / unit.len()));
+            let source = format!("{import} class C {{ void m(B x) {{ {body} x.m(); }} }}");
+            let x = extract(&source, &LIMITS);
+            assert!(stored(&x) <= 32 * source.len(), "{unit}: {}", stored(&x));
+            assert_eq!(x.problems.len(), 1, "{unit}: {:?}", x.problems);
+            let free = Limits {
+                call_text_per_byte: usize::MAX,
+                ..LIMITS
+            };
+            assert!(!extract(&source, &free).is_flagged(), "{unit}");
+        }
+    }
+
+    #[test]
+    fn a_type_over_the_limit_is_reported() {
+        let long = "T".repeat(LIMITS.id_bytes + 1);
+        let import = format!("import a.{}.B;", "b".repeat(LIMITS.id_bytes));
+        for source in [
+            format!("class C {{\n{long} x; }}"),
+            format!("class C {{\n{long}[] x, y; }}"),
+            format!("class C {{ Object f =\n({long}... x) -> 1; }}"),
+            format!("class C {{ void m() {{\ntry {{ }} catch ({long} x) {{ }} }} }}"),
+            format!("class C {{ void m() {{\nnew {long}(); }} }}"),
+            format!("class C {{ void m() {{\n{long}.m(); }} }}"),
+            format!("class C\nextends {long} {{ }}"),
+            format!("{import} class C {{ void m() {{\nf(new B()); }} }}"),
+        ] {
+            let x = extract(&source, &LIMITS);
+            let found: Vec<_> = problems(&x)
+                .into_iter()
+                .filter(|p| p.0.starts_with("the name of a type"))
+                .collect();
+            let [(message, line)] = found.as_slice() else {
+                panic!("{:?}", x.problems);
+            };
+            assert!(message.contains("limit of 16384 bytes"), "{message}");
+            assert_eq!(*line, Some(1), "{}", &source[..40]);
+        }
+        // Past the limit for the file: the last supertype does not fit, and nothing follows it.
+        let source = "class C\nextends Base { }";
+        let limited = |call_text_bytes| {
+            let limits = Limits {
+                call_text_bytes,
+                ..LIMITS
+            };
+            extract(source, &limits)
+        };
+        let fits = limited(4);
+        assert_eq!(
+            (fits.definitions[0].supertypes.len(), fits.is_flagged()),
+            (1, false)
+        );
+        let over = limited(3);
+        assert_eq!(over.definitions[0].supertypes.len(), 0);
+        assert_eq!(
+            problems(&over),
+            [(
+                "the text of the imports and calls, with their types, takes more than the limit of 3 bytes in 1 place; the ones there are left out",
+                Some(1)
+            )]
+        );
+        // A variable's type is reported where it is declared.
+        let x = extract(
+            "class C {\nBase x; }",
+            &Limits {
+                call_text_bytes: 3,
+                ..LIMITS
+            },
+        );
+        assert_eq!(problems(&x)[0].1, Some(0));
+        assert_eq!(x.problems.len(), 1);
+    }
+
+    #[test]
+    fn a_shared_type_is_counted_once() {
+        let least = |source: &str| {
+            let (mut low, mut high) = (0usize, 1 << 16);
+            while low < high {
+                let middle = low.midpoint(high);
+                let limits = Limits {
+                    call_text_bytes: middle,
+                    call_text_per_byte: usize::MAX,
+                    ..LIMITS
+                };
+                if extract(source, &limits).is_flagged() {
+                    low = middle + 1;
+                } else {
+                    high = middle;
+                }
+            }
+            low
+        };
+        assert_eq!(least("class C { Item a, b, c; }"), "Item".len());
+        // One with brackets of its own is another name.
+        assert_eq!(
+            least("class C { Item a, b[]; }"),
+            "Item".len() + "Item[]".len()
+        );
+        // A call counts its name, its receiver, the receiver's type, each argument's type and 32
+        // for each argument.
+        let field = "Item".len();
+        assert_eq!(
+            least("class C { Item a; void m() { a.go(a, x()); } }"),
+            field
+                + "go".len()
+                + "a".len()
+                + 2 * "Item".len()
+                + 2 * ARGUMENT_BYTES
+                + "x".len()
+                + "this".len()
         );
     }
 
@@ -678,7 +856,8 @@ mod tests {
 
     #[test]
     fn call_text_past_the_limit_is_left_out_with_one_problem() {
-        // `a.B` is 3 bytes, `go` on `this.x` 8 and `go` on `new T` 7: 18 in all.
+        // `a.B` is 3 bytes and `go` on `this.x` 8. `go` on `new T` is 7, and 2 for the type `T`,
+        // counted when it is worked out and when it is kept: 20 in all.
         let source = "import a.B;\nclass C {\n void a() { this.x.go(); }\n void b() { new T().go(); }\n void c() { c(); } }";
         let limited = |bytes| {
             extract(
@@ -696,17 +875,17 @@ mod tests {
             ("<init>", None),
             ("c", None),
         ];
-        // `<init>` is 6 bytes and `c` 1.
-        let x = limited(18 + 6 + 1);
+        // `<init>` is 6 bytes and 2 for its type, and `c` 1 with 4 for `this`.
+        let x = limited(20 + 8 + 5);
         assert_eq!(calls(&x), whole);
         assert!(!x.is_flagged());
-        let x = limited(17);
+        let x = limited(19);
         assert_eq!((x.imports.len(), calls(&x)), (1, whole[..1].to_vec()));
         // Once over, nothing later is kept, however short.
         assert_eq!(
             problems(&x),
             [(
-                "the text of the imports and calls takes more than the limit of 17 bytes in 3 places; the ones there are left out",
+                "the text of the imports and calls, with their types, takes more than the limit of 19 bytes in 3 places; the ones there are left out",
                 Some(3)
             )]
         );

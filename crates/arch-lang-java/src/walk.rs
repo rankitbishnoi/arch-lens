@@ -6,13 +6,16 @@ use std::rc::Rc;
 
 use arch_core::extract::{
     BodyHash, CallSite, Definition, DefinitionKind, FileExtraction, Import, PackError, Problem,
-    Visibility,
+    TypeRef, Visibility,
 };
 use tree_sitter::{Node, ParseOptions, ParseState, Parser, Tree};
 
 use crate::limits::{IdText, Limits, NoId};
-use crate::scope::{Imports, Resolver, Scope, ScopeKind, dimension_count, text, type_segments};
+use crate::scope::{
+    Imports, Resolver, Scope, ScopeKind, Scopes, dimension_count, text, type_segments,
+};
 use crate::tokens::{ATOMIC, Body, COMMENTS, Signature};
+use crate::variables::Variables;
 
 mod calls;
 mod generated;
@@ -115,6 +118,7 @@ struct Pending {
     signature: Signature,
     hash: Body,
     generated_members: bool,
+    supertypes: Vec<TypeRef>,
     /// Numbers definitions in the order the walk opens them, so call sites can name theirs.
     seq: usize,
 }
@@ -205,7 +209,7 @@ struct Walker<'b, 't> {
     imports: Imports,
     frames: Vec<Frame<'t>>,
     /// Parallel to `frames`: the scope each frame opens.
-    scopes: Vec<Scope>,
+    scopes: Scopes,
     /// Kinds of the nodes from the root down to the current one's parent.
     kinds: Vec<&'t str>,
     definitions: Vec<Definition>,
@@ -224,9 +228,11 @@ struct Walker<'b, 't> {
     imports_over: Passed,
     calls: Vec<PendingCall>,
     calls_over: Passed,
-    /// Counts the text of imports and calls.
+    /// Counts the text of imports, calls and their types.
     call_text: IdText,
     call_text_over: Passed,
+    types_too_long: Passed,
+    variables: Variables<'b>,
     next_seq: usize,
     /// Where each finished definition went in `definitions`, by [`Pending::seq`].
     def_index: HashMap<usize, u32>,
@@ -234,6 +240,7 @@ struct Walker<'b, 't> {
 
 impl<'b, 't> Walker<'b, 't> {
     fn new(bytes: &'b [u8], root: Node<'t>, limits: &Limits) -> Self {
+        let limits = &limits.for_file(bytes.len());
         let mut walker = Self {
             bytes,
             limits: *limits,
@@ -241,7 +248,7 @@ impl<'b, 't> Walker<'b, 't> {
             package: None,
             imports: HashMap::new(),
             frames: Vec::new(),
-            scopes: Vec::new(),
+            scopes: Scopes::default(),
             kinds: Vec::new(),
             definitions: Vec::new(),
             problems: Vec::new(),
@@ -259,6 +266,8 @@ impl<'b, 't> Walker<'b, 't> {
             calls_over: Passed::default(),
             call_text: IdText::for_calls(*limits),
             call_text_over: Passed::default(),
+            types_too_long: Passed::default(),
+            variables: Variables::default(),
             next_seq: 0,
             def_index: HashMap::new(),
         };
@@ -313,6 +322,7 @@ impl<'b, 't> Walker<'b, 't> {
             def_at: None,
         });
         walker.scopes.push(file);
+        walker.variables.open();
         walker
     }
 
@@ -408,6 +418,7 @@ impl<'b, 't> Walker<'b, 't> {
             return false;
         }
         self.observe(node);
+        self.declare_variables(node);
         if (self.is_sealed() || self.opens_scope(kind)) && self.past_scope_limit(node) {
             self.enter_below_limit(node);
         } else if TYPE_KINDS.contains(&kind) {
@@ -419,7 +430,10 @@ impl<'b, 't> Walker<'b, 't> {
                 "block" | "constructor_body" | "switch_block_statement_group" => {
                     self.open(node, ScopeKind::Block, false, false, None, None);
                 }
-                "lambda_expression" => self.open(node, ScopeKind::Other, true, false, None, None),
+                "lambda_expression" => {
+                    self.open(node, ScopeKind::Other, true, false, None, None);
+                    self.declare_lambda_parameter(node);
+                }
                 "class_body" if self.is_anonymous_body(kind) => {
                     let mut scope = Scope::new(ScopeKind::Anonymous);
                     scope.types = self.member_type_names(node);
@@ -430,6 +444,7 @@ impl<'b, 't> Walker<'b, 't> {
                         generated: false,
                     };
                     self.open_scope(node, scope, true, false, Some(class_like), None);
+                    self.declare_fields(node);
                 }
                 _ => {}
             }
@@ -520,6 +535,7 @@ impl<'b, 't> Walker<'b, 't> {
         }
         if self.frames.last().is_some_and(|f| f.node_id == node.id()) && self.frames.len() > 1 {
             self.scopes.pop();
+            self.variables.close();
             if let Some(frame) = self.frames.pop()
                 && let Some(def) = frame.def
             {
@@ -575,6 +591,7 @@ impl<'b, 't> Walker<'b, 't> {
         };
         self.frames.push(frame);
         self.scopes.push(scope);
+        self.variables.open();
     }
 
     /// The names of the types declared directly in a type body.
@@ -705,14 +722,7 @@ impl<'b, 't> Walker<'b, 't> {
         let number = match &name {
             Some(name) if !member => {
                 let number = self.next_number(name);
-                if let Some(block) = self
-                    .scopes
-                    .iter_mut()
-                    .rev()
-                    .find(|s| s.kind == ScopeKind::Block)
-                {
-                    block.types.insert(name.clone());
-                }
+                self.scopes.declare_local(name);
                 number
             }
             _ => None,
@@ -790,6 +800,7 @@ impl<'b, 't> Walker<'b, 't> {
                 signature: Signature::default(),
                 hash: Body::default(),
                 generated_members: false,
+                supertypes: self.supertypes(node),
                 seq: self.seq(),
             }),
             _ => None,
@@ -801,6 +812,9 @@ impl<'b, 't> Walker<'b, 't> {
             generated,
         };
         self.open_scope(node, scope, false, poisoned, Some(class_like), def);
+        if let Some(body) = node.child_by_field_name("body") {
+            self.declare_fields(body);
+        }
         // Its members' annotations are read from inside its own scope.
         let generated = generated || self.has_lombok_member(node);
         if let Some(frame) = self.frames.last_mut() {
@@ -922,6 +936,7 @@ impl<'b, 't> Walker<'b, 't> {
             signature: Signature::default(),
             hash: Body::default(),
             generated_members: false,
+            supertypes: Vec::new(),
             seq: self.seq(),
         };
         let index = self.frames.len().saturating_sub(1);
@@ -971,23 +986,14 @@ impl<'b, 't> Walker<'b, 't> {
                     resolver.brackets(dims, &mut out)?;
                 }
                 "spread_parameter" => {
-                    let mut inner = param.walk();
-                    let children: Vec<Node<'t>> = param.named_children(&mut inner).collect();
-                    let Some(ty) = children.iter().find(|c| {
-                        !matches!(
-                            c.kind(),
-                            "modifiers"
-                                | "annotation"
-                                | "marker_annotation"
-                                | "variable_declarator"
-                        ) && !COMMENTS.contains(&c.kind())
-                    }) else {
+                    let Some(ty) = spread_type(param) else {
                         continue;
                     };
                     separate(&mut out)?;
-                    resolver.render(*ty, &mut out)?;
-                    let extra = children
-                        .iter()
+                    resolver.render(ty, &mut out)?;
+                    let mut inner = param.walk();
+                    let extra = param
+                        .named_children(&mut inner)
                         .find(|c| c.kind() == "variable_declarator")
                         .and_then(|d| d.child_by_field_name("dimensions"));
                     let dims = dimension_count(extra).saturating_add(1);
@@ -1143,8 +1149,14 @@ impl<'b, 't> Walker<'b, 't> {
         }));
         self.problems.extend(self.call_text_over.problem(|places| {
             format!(
-                "the text of the imports and calls takes more than the limit of {} bytes in {places}; the ones there are left out",
+                "the text of the imports and calls, with their types, takes more than the limit of {} bytes in {places}; the ones there are left out",
                 self.limits.call_text_bytes
+            )
+        }));
+        self.problems.extend(self.types_too_long.problem(|places| {
+            format!(
+                "the name of a type would be longer than the limit of {} bytes in {places}; the calls there may have no target",
+                self.limits.id_bytes
             )
         }));
         let def_index = &self.def_index;
@@ -1164,6 +1176,17 @@ impl<'b, 't> Walker<'b, 't> {
         extraction.problems = self.problems;
         extraction
     }
+}
+
+/// The type of a varargs parameter, which the grammar gives no field.
+fn spread_type(param: Node<'_>) -> Option<Node<'_>> {
+    let mut cursor = param.walk();
+    param.named_children(&mut cursor).find(|c| {
+        !matches!(
+            c.kind(),
+            "modifiers" | "annotation" | "marker_annotation" | "variable_declarator"
+        ) && !COMMENTS.contains(&c.kind())
+    })
 }
 
 /// The 0-based line `node` starts on, if it fits in `u32`.
@@ -1231,7 +1254,8 @@ fn finish_definition(def: Pending) -> Definition {
         def.signature.finish(),
         def.visibility,
     )
-    .with_visibility_text(def.visibility_text);
+    .with_visibility_text(def.visibility_text)
+    .with_supertypes(def.supertypes);
     if let Some(parent) = def.parent {
         out = out.with_parent(parent);
     }

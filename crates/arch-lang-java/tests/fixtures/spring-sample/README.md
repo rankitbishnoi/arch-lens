@@ -14,6 +14,8 @@ unit tests use JUnit 5's names but are only compiled (against `../junit-stub`), 
   config and fixed names and dates, so the commit ids are the same on every machine.
 - `golden/base.nodes` and `golden/ticket.nodes` are the expected nodes at `main` and `ticket`,
   and `golden/ticket.diff` is the expected diff between them.
+- `golden/base.edges` and `golden/ticket.edges` are the expected call edges at `main` and
+  `ticket`.
 
 To get a repository to point ArchLens at:
 
@@ -61,6 +63,14 @@ local classes inside lambdas, and annotation types) are covered by the small fil
 the ticket change above. `ArticleService` itself is not in it: a type's body leaves out its
 methods, so the class only contains the changes.
 
+## Golden edge lists
+
+One edge per line, `<from-id>` TAB `<to-id>` TAB `resolved` or `guessed`, sorted in byte order,
+with `#` comment lines at the top only, and one edge per (from, to). Every label is `guessed`: the
+Java pack uses no other. The lists are written by hand from the sources, by the rules under
+"Calls" in the Java pack's crate docs. The header of each file says which true edge is missing and
+what has no edge by design.
+
 ## What the tests here check, and what they don't
 
 The tests in `crates/arch-lang-java/tests/spring_sample_*.rs` check that:
@@ -77,9 +87,13 @@ The tests in `crates/arch-lang-java/tests/spring_sample_*.rs` check that:
   with no file flagged (`spring_sample_extract.rs`);
 - the diff of `ticket` against `main`, through the index, equals the golden diff, and marks
   `ArticleService` as containing changes (`spring_sample_diff.rs`);
-- every type in the lists matches a class file javac writes for it.
+- every type in the lists matches a class file javac writes for it;
+- the edge lists are well formed, one edge per pair, between golden nodes, all `guessed`, and
+  differ by exactly the ticket change;
+- the call edges the index joins equal the edge lists at `main` and `ticket`
+  (`spring_sample_edges.rs`);
+- every edge is a call javac compiled: the caller's method, or a lambda javac moved out of it,
+  invokes the target's class, name and parameter types.
 
 When a fixture file changes on purpose, the pinned commit ids in `spring_sample_history.rs`
 change with it; update them in the same commit.
-
-Expected call edges come with call-edge extraction.

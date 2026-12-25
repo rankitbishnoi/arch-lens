@@ -13,6 +13,8 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+pub mod list;
+
 /// Path of a changed file the ticket branch touches, relative to the project root.
 pub const SERVICE: &str = "src/main/java/com/acme/articles/service/ArticleService.java";
 
@@ -166,6 +168,68 @@ pub fn golden(name: &str) -> Vec<Node> {
     parse_golden(&golden_text(name)).unwrap_or_else(|e| panic!("golden/{name}: {e}"))
 }
 
+/// One line of a golden edge list.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Edge {
+    /// The calling node's ID.
+    pub from: String,
+    /// The called node's ID.
+    pub to: String,
+    /// `resolved` or `guessed`.
+    pub label: String,
+}
+
+/// Parses a golden edge list: `#` comment lines at the top only, then one
+/// `<from>\t<to>\t<label>` per line, no blank lines, no surrounding whitespace, ending in a
+/// newline.
+pub fn parse_golden_edges(text: &str) -> Result<Vec<Edge>, String> {
+    if !text.ends_with('\n') {
+        return Err("the file does not end in a newline".into());
+    }
+    let mut edges = Vec::new();
+    let mut in_header = true;
+    for (i, line) in text.lines().enumerate() {
+        let n = i + 1;
+        if line.starts_with('#') {
+            if !in_header {
+                return Err(format!("line {n}: a comment after the first edge"));
+            }
+            continue;
+        }
+        in_header = false;
+        if line.trim() != line || line.is_empty() {
+            return Err(format!(
+                "line {n}: blank, or leading or trailing whitespace"
+            ));
+        }
+        let mut parts = line.split('\t');
+        let (Some(from), Some(to), Some(label), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return Err(format!("line {n}: not exactly <from> TAB <to> TAB <label>"));
+        };
+        if from.is_empty() || to.is_empty() || from.contains(' ') || to.contains(' ') {
+            return Err(format!("line {n}: an empty field or a space"));
+        }
+        if !matches!(label, "resolved" | "guessed") {
+            return Err(format!(
+                "line {n}: the label is neither resolved nor guessed"
+            ));
+        }
+        edges.push(Edge {
+            from: from.to_owned(),
+            to: to.to_owned(),
+            label: label.to_owned(),
+        });
+    }
+    Ok(edges)
+}
+
+/// The parsed golden edge list `golden/<name>`; panics if it is malformed.
+pub fn golden_edges(name: &str) -> Vec<Edge> {
+    parse_golden_edges(&golden_text(name)).unwrap_or_else(|e| panic!("golden/{name}: {e}"))
+}
+
 /// The `java-edges` fixture directory: small javac-valid files for the ID rule's edge cases.
 pub fn edges() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/java-edges")
@@ -266,4 +330,318 @@ pub fn javac_available() -> bool {
         let _ = writeln!(std::io::stderr(), "skipped: javac not found");
     }
     found
+}
+
+/// One `invoke*` instruction: owner (binary name), method name, and the simple names of its
+/// parameter types with `[]` per array dimension.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Invoke {
+    pub owner: String,
+    pub name: String,
+    pub params: Vec<String>,
+}
+
+/// The simple names of the types in a JVM method descriptor's parameter list.
+fn descriptor_params(descriptor: &str) -> Vec<String> {
+    let inside = descriptor
+        .strip_prefix('(')
+        .and_then(|d| d.split_once(')'))
+        .map_or("", |(p, _)| p);
+    let mut out = Vec::new();
+    let mut chars = inside.chars().peekable();
+    let mut dims = 0;
+    while let Some(c) = chars.next() {
+        let base = match c {
+            '[' => {
+                dims += 1;
+                continue;
+            }
+            'J' => "long".to_owned(),
+            'I' => "int".to_owned(),
+            'Z' => "boolean".to_owned(),
+            'B' => "byte".to_owned(),
+            'C' => "char".to_owned(),
+            'S' => "short".to_owned(),
+            'F' => "float".to_owned(),
+            'D' => "double".to_owned(),
+            'L' => {
+                let name: String = chars.by_ref().take_while(|c| *c != ';').collect();
+                name.replace(['/', '$'], ".")
+            }
+            other => panic!("unexpected descriptor character {other:?} in {descriptor}"),
+        };
+        out.push(format!("{base}{}", "[]".repeat(dims)));
+        dims = 0;
+    }
+    out
+}
+
+/// The last segment of a type name written with `.`, `/` or `$`, generics left out.
+fn simple_name(name: &str) -> String {
+    let name = name.split('<').next().unwrap_or(name);
+    name.rsplit(['.', '/', '$'])
+        .next()
+        .unwrap_or(name)
+        .to_owned()
+}
+
+/// The parameter types of a callable id, as written there.
+fn id_params_written(member: &str) -> Vec<String> {
+    let inside = member
+        .split_once('(')
+        .map_or("", |(_, rest)| rest.trim_end_matches(')'));
+    if inside.is_empty() {
+        return Vec::new();
+    }
+    inside.split(',').map(str::to_owned).collect()
+}
+
+/// The parameter types of a callable id, as simple names.
+fn id_params(id: &str) -> Vec<String> {
+    let inside = id
+        .split_once('(')
+        .map_or("", |(_, rest)| rest.trim_end_matches(')'));
+    if inside.is_empty() {
+        return Vec::new();
+    }
+    inside
+        .split(',')
+        .map(|p| {
+            let dims = p.matches("[]").count();
+            format!(
+                "{}{}",
+                simple_name(p.trim_end_matches("[]")),
+                "[]".repeat(dims)
+            )
+        })
+        .collect()
+}
+
+/// A method javac wrote: class binary name, method name (`<init>` for a constructor), and
+/// parameter simple names.
+pub type Method = (String, String, Vec<String>);
+
+/// The invocations in each method of every class javac wrote.
+pub fn invokes_by_method(classes: &Path, prefix: &str) -> Vec<(Method, Vec<Invoke>)> {
+    let mut out = Vec::new();
+    for class in class_names(classes) {
+        if !class.starts_with(prefix) {
+            continue;
+        }
+        let file = classes.join(format!("{}.class", class.replace('.', "/")));
+        let output = Command::new("javap")
+            .args(["-c", "-p"])
+            .arg(&file)
+            .output()
+            .expect("run javap");
+        assert!(
+            output.status.success(),
+            "javap failed on {}",
+            file.display()
+        );
+        let text = String::from_utf8_lossy(&output.stdout).into_owned();
+        let simple_class = simple_name(&class);
+        let mut current: Option<(Method, Vec<Invoke>)> = None;
+        for line in text.lines() {
+            let is_header = line.starts_with("  ")
+                && !line.starts_with("   ")
+                && line.contains('(')
+                && line.trim_end().ends_with(';');
+            if is_header {
+                if let Some(done) = current.take() {
+                    out.push(done);
+                }
+                let (before, after) = line.split_once('(').expect("a parameter list");
+                let name = before.rsplit(' ').next().expect("a method name");
+                let name = if simple_name(name) == simple_class && !name.contains("lambda$") {
+                    "<init>".to_owned()
+                } else {
+                    name.to_owned()
+                };
+                let inside = after.split_once(')').map_or("", |(p, _)| p);
+                let params: Vec<String> = if inside.is_empty() {
+                    Vec::new()
+                } else {
+                    inside
+                        .split(", ")
+                        .map(|p| {
+                            let p = p.replace("...", "[]");
+                            let dims = p.matches("[]").count();
+                            format!(
+                                "{}{}",
+                                simple_name(p.trim_end_matches("[]")),
+                                "[]".repeat(dims)
+                            )
+                        })
+                        .collect()
+                };
+                current = Some(((class.clone(), name, params), Vec::new()));
+                continue;
+            }
+            let Some((_, comment)) = line.split_once("// ") else {
+                continue;
+            };
+            if !line.contains("invoke") {
+                continue;
+            }
+            let Some(target) = comment
+                .strip_prefix("Method ")
+                .or_else(|| comment.strip_prefix("InterfaceMethod "))
+            else {
+                continue;
+            };
+            let (owner_name, descriptor) = target.split_once(':').expect("owner.name:descriptor");
+            // javac leaves the owner out when it is the class itself.
+            let (owner, name) = owner_name
+                .rsplit_once('.')
+                .map_or((class.clone(), owner_name), |(o, n)| {
+                    (o.replace('/', "."), n)
+                });
+            if let Some((_, invokes)) = current.as_mut() {
+                invokes.push(Invoke {
+                    owner,
+                    name: name.trim_matches('"').to_owned(),
+                    params: descriptor_params(descriptor),
+                });
+            }
+        }
+        if let Some(done) = current.take() {
+            out.push(done);
+        }
+    }
+    out
+}
+
+/// The full name, with `.` for `$`, that a parameter type written in callable `owner`'s id
+/// stands for, among the classes javac wrote: a member type of `owner` or a class around it,
+/// then a type of its package, then `java.lang`.
+fn full_param(param: &str, owner: &str, classes: &std::collections::BTreeSet<String>) -> String {
+    let dims = param.matches("[]").count();
+    let element = param.trim_end_matches("[]");
+    let brackets = "[]".repeat(dims);
+    let primitive = [
+        "boolean", "byte", "char", "short", "int", "long", "float", "double",
+    ];
+    if primitive.contains(&element) || element.contains('.') {
+        return format!("{element}{brackets}");
+    }
+    let mut scope = owner.to_owned();
+    loop {
+        let member = format!("{scope}${element}");
+        if classes.contains(&member) {
+            return format!("{}{brackets}", member.replace('$', "."));
+        }
+        match scope.rsplit_once('$') {
+            Some((outer, _)) => scope = outer.to_owned(),
+            None => break,
+        }
+    }
+    let package = owner.rsplit_once('.').map_or("", |(p, _)| p);
+    let in_package = format!("{package}.{element}");
+    if classes.contains(&in_package) {
+        return format!("{in_package}{brackets}");
+    }
+    format!("java.lang.{element}{brackets}")
+}
+
+/// Whether `invoke` is a constructor of an inner class that takes its outer instance first
+/// and then exactly `params`: only one extra parameter, only for a nested class.
+fn outer_instance_first(invoke: &Invoke, class: &str, name: &str, params: &[String]) -> bool {
+    let outer = class.rsplit_once('$').map(|(o, _)| o.replace('$', "."));
+    name == "<init>"
+        && invoke.params.len() == params.len() + 1
+        && invoke.params.first().map(String::as_str) == outer.as_deref()
+        && invoke.params.get(1..) == Some(params)
+}
+
+/// Checks that javac compiled a call from callable `from` to callable `to` (ids without the
+/// `java:` prefix): `from`'s method, or a lambda javac moved out of it, invokes `to`'s class,
+/// name and parameter types. An inner class's constructor may take its outer instance first, and
+/// nothing else extra.
+pub fn javac_calls(
+    methods: &[(Method, Vec<Invoke>)],
+    classes: &std::collections::BTreeSet<String>,
+    from: &str,
+    to: &str,
+) -> Result<(), String> {
+    let (from_class, from_member) = from.split_once('#').ok_or("not a callable")?;
+    let from_name = from_member.split('(').next().unwrap_or_default();
+    let from_params = id_params(from_member);
+    let invokes: Vec<&Invoke> = methods
+        .iter()
+        .filter(|((class, name, params), _)| {
+            class == from_class
+                && ((name == from_name && *params == from_params)
+                    || name.starts_with(&format!("lambda${from_name}$")))
+        })
+        .flat_map(|(_, invokes)| invokes)
+        .collect();
+    if invokes.is_empty() {
+        return Err(format!("no method of javac's for {from}"));
+    }
+    let (to_class, to_member) = to.split_once('#').ok_or("not a callable")?;
+    let to_name = to_member.split('(').next().unwrap_or_default();
+    let to_params: Vec<String> = id_params_written(to_member)
+        .iter()
+        .map(|p| full_param(p, to_class, classes))
+        .collect();
+    let found = invokes.iter().any(|i| {
+        i.owner == to_class
+            && i.name == to_name
+            && (i.params == to_params || outer_instance_first(i, to_class, to_name, &to_params))
+    });
+    if found {
+        Ok(())
+    } else {
+        Err(format!(
+            "javac compiled no call from {from} to {to}: {invokes:#?}"
+        ))
+    }
+}
+
+/// Writes `files` under `dir`.
+pub fn write_files(dir: &Path, files: &[(String, String)]) {
+    for (path, text) in files {
+        let full = dir.join(path);
+        std::fs::create_dir_all(full.parent().expect("a parent")).expect("create parents");
+        std::fs::write(full, text).expect("write a file");
+    }
+}
+
+/// A registry with the Java pack.
+pub fn registry() -> arch_core::extract::PackRegistry {
+    let mut registry = arch_core::extract::PackRegistry::new();
+    registry
+        .register(Box::new(arch_lang_java::JavaPack::new()))
+        .expect("register the Java pack");
+    registry
+}
+
+/// An index of a new repository that holds `files`, and the name of its list.
+pub fn indexed(
+    name: &str,
+    files: &[(String, String)],
+    options: arch_core::index::IndexOptions,
+) -> (arch_core::index::Index, String) {
+    use arch_core::git_reader::{GitReader, PathFilter, Source};
+    let dir = scratch(name);
+    std::fs::create_dir_all(&dir).expect("create the repository");
+    git(&dir, &["init", "-q", "-b", "main"]);
+    write_files(&dir, files);
+    git(&dir, &["add", "-A"]);
+    let who = [
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=fixture@example.com",
+    ];
+    git(&dir, &[&who[..], &["commit", "-q", "-m", "files"]].concat());
+    let handle = GitReader::open_isolated(&dir).expect("open").handle();
+    let folder = scratch(&format!("{name}-index"));
+    let mut index = arch_core::index::Index::open_with(folder, options).expect("open the index");
+    let source = Source::Ref("main".into());
+    let report = index
+        .index_source(&handle, &source, &PathFilter::all(), &registry())
+        .expect("index");
+    (index, report.list)
 }

@@ -3,7 +3,7 @@
 
 mod support;
 
-use arch_core::extract::{FileExtraction, ImportKind};
+use arch_core::extract::{FileExtraction, ImportKind, TypeRef};
 use support::extract;
 
 /// One call site: caller id, name, receiver, arity, line.
@@ -13,8 +13,6 @@ fn sites(x: &FileExtraction) -> Vec<Site<'_>> {
     x.calls
         .iter()
         .map(|c| {
-            // Types come with the joining rules.
-            assert_eq!((&c.receiver_type, c.arguments.len()), (&None, 0));
             let caller = c.caller.map(|i| x.definitions[i as usize].id.as_str());
             (
                 caller,
@@ -156,6 +154,188 @@ enum E { A(constant()) { void x() { body(); } }; E(int i) { } }
             (Some("java:p.E"), "body"),
         ]
     );
+}
+
+/// The receiver type and the argument types stored for each call to a method named `m`.
+fn types(source: &str) -> Vec<(String, String)> {
+    let x = extract(source.as_bytes());
+    assert!(!x.is_flagged(), "{source}: {:?}", x.problems);
+    let name = |ty: &Option<TypeRef>| match ty {
+        Some(ty) => {
+            assert!(!ty.resolved);
+            ty.name.clone()
+        }
+        None => "?".to_owned(),
+    };
+    x.calls
+        .iter()
+        .filter(|c| c.name == "m")
+        .map(|c| {
+            assert!(c.arguments.is_empty() || c.arguments.len() == c.arity as usize);
+            let arguments: Vec<String> = c.arguments.iter().map(name).collect();
+            (name(&c.receiver_type), arguments.join(","))
+        })
+        .collect()
+}
+
+/// The receiver types of the calls to `m` in `body`, inside a method of a class with a few
+/// fields.
+fn receivers(body: &str) -> Vec<String> {
+    let source = format!(
+        "package p; import q.Repo; import r.Outer; class C<T extends Repo> {{
+           Repo repo; T bound; java.util.List<Repo> list; Repo[] many;
+           void f(String repo2, T t, int... n) {{ {body} }} }}"
+    );
+    types(&source).into_iter().map(|t| t.0).collect()
+}
+
+#[test]
+fn call_sites_carry_likely_types() {
+    for (body, expected) in [
+        // No receiver, `this`, `super`.
+        (
+            "m(); this.m(); super.m(); (this).m();",
+            &["this", "this", "super", "this"][..],
+        ),
+        // In a class that is not a definition they stand for something else.
+        (
+            "new Object() { Item i; void k() { m(); this.m(); super.m(); this.i.m(); this.repo.m(); } };",
+            &["this", "?", "?", "Item", "?"],
+        ),
+        (
+            "Runnable r = () -> { class L { void k() { this.m(); } } };",
+            &["?"],
+        ),
+        // Fields, parameters, locals; a type variable is erased to its bound.
+        (
+            "repo.m(); this.repo.m(); repo2.m(); t.m(); bound.m(); list.m(); many.m(); n.m();",
+            &[
+                "q.Repo",
+                "q.Repo",
+                "String",
+                "q.Repo",
+                "q.Repo",
+                "java.util.List",
+                "q.Repo[]",
+                "int[]",
+            ],
+        ),
+        (
+            "Item a, b[], c[][]; a.m(); b.m(); c.m();",
+            &["Item", "Item[]", "Item[][]"],
+        ),
+        // `var` from what it is given, where that is `new` or a cast.
+        (
+            "var a = new Item(1); var b = (Repo) x(); var c = x(); var d = \"\"; a.m(); b.m(); c.m(); d.m();",
+            &["Item", "q.Repo", "?", "?"],
+        ),
+        // A nearer variable hides one further out until its scope ends, also one of no type.
+        (
+            "{ Item repo = null; repo.m(); this.repo.m(); } repo.m();",
+            &["Item", "q.Repo", "q.Repo"],
+        ),
+        (
+            "x(repo -> repo.m()); x((repo, a) -> { repo.m(); }); x((Item repo) -> repo.m()); repo.m();",
+            &["?", "?", "Item", "q.Repo"],
+        ),
+        ("repo.m(); Item repo = null; repo.m();", &["q.Repo", "Item"]),
+        // Loops, `catch`, resources and patterns.
+        (
+            "for (Item i : x()) i.m(); for (var i : new Item()) i.m(); for (Repo i = null;;) i.m();",
+            &["Item", "?", "q.Repo"],
+        ),
+        (
+            "try (Item i = x(); var j = new Repo()) { i.m(); j.m(); } catch (A | B e) { e.m(); }",
+            &["Item", "q.Repo", "A"],
+        ),
+        (
+            "if (x() instanceof Item i && i.m()) { } if (x() instanceof Pair(Item a, var b)) { a.m(); b.m(); }",
+            &["Item", "Item", "?"],
+        ),
+        (
+            "switch (x()) { case Item i -> i.m(); case Repo i -> i.m(); default -> { } }",
+            &["Item", "q.Repo"],
+        ),
+        // Expressions that name their type.
+        (
+            "new Repo().m(); ((Item) x()).m(); \"\".m(); (/* c */ new Item()).m(); new Item() { }.m();",
+            &["q.Repo", "Item", "String", "Item", "Item"],
+        ),
+        // A name that is no variable and starts with a capital is a type.
+        (
+            "Repo.m(); Outer.Inner.m(); C.this.m(); a.b.Item.m();",
+            &["q.Repo", "r.Outer.Inner", "C", "a.b.Item"],
+        ),
+        // Nothing shows these.
+        (
+            "other.m(); x().m(); repo.x.m(); repo.Kind.m(); Outer.CONSTANT.m(); Outer.super.m(); this.none.m(); many[0].m(); C.this.repo.m();",
+            &["?"; 9],
+        ),
+    ] {
+        assert_eq!(receivers(body), expected, "{body}");
+    }
+    // Fields written after the method, an enum's, an interface's constants, a record's
+    // components.
+    for source in [
+        "class C { void f() { i.m(); } Item i; }",
+        "enum E { A, B; void f() { i.m(); } Item i; }",
+        "interface I { Item i = null; default void f() { i.m(); } }",
+        "record R(Item i) { void f() { i.m(); } }",
+        "class C { Item i; class D { void f() { i.m(); } } }",
+    ] {
+        assert_eq!(
+            types(source),
+            [("Item".to_owned(), String::new())],
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn call_sites_carry_likely_argument_types() {
+    let source = "import q.Repo; class C { void f(Repo r, String[] s) {
+        m(r, s, 1, 0x1F, 1L, true, \"\", C.class, new Item(), (long) 1, 'c', null, 1.0, r.x, x(), /* c */ this);
+        m(x(), null);
+    } }";
+    assert_eq!(
+        types(source),
+        [
+            (
+                "this".to_owned(),
+                "q.Repo,String[],int,int,long,boolean,String,Class,Item,long,?,?,?,?,?,this"
+                    .to_owned()
+            ),
+            // None known: nothing is stored.
+            ("this".to_owned(), String::new()),
+        ]
+    );
+}
+
+#[test]
+fn types_carry_their_supertypes() {
+    let x = extract(
+        b"package p; import q.Base; import q.One;
+class A<T extends Base> extends Base<T> implements One, /* c */ b.Two<T>, Three { class Three { } }
+interface I extends One, Three { }
+enum E implements One { X { }; }
+record R(int a) implements One { }
+class N { class Three { } class M extends Three { } }
+class P { }
+",
+    );
+    assert!(!x.is_flagged(), "{:?}", x.problems);
+    let supertypes = |label: &str| -> Vec<&str> {
+        let d = x.definitions.iter().find(|d| d.label == label);
+        let d = d.expect("the type is a definition");
+        assert!(d.supertypes.iter().all(|t| !t.resolved));
+        d.supertypes.iter().map(|t| t.name.as_str()).collect()
+    };
+    assert_eq!(supertypes("A"), ["q.Base", "q.One", "b.Two", "Three"]);
+    assert_eq!(supertypes("I"), ["q.One", "Three"]);
+    assert_eq!(supertypes("E"), ["q.One"]);
+    assert_eq!(supertypes("R"), ["q.One"]);
+    assert_eq!(supertypes("M"), ["Three"]);
+    assert!(supertypes("P").is_empty());
 }
 
 /// The ids of the types marked as having generated members.
