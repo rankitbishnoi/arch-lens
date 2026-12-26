@@ -739,6 +739,35 @@ The store in `arch_core::index`, as the owner decided it on 2026-12-18 (decision
   keeps per worktree (`refs/bisect/*`, `refs/worktree/*`); and a branch named like a
   40-character commit id can give a list that name and another commit's files.
 
+### Updating the working tree's list (measured 2026-12-26)
+
+`Index::update_worktree` takes the paths that changed and brings the working tree's list up to date
+without reading the other files (decision log 39). Measured with the settings of the shipped binary,
+on macOS arm64 with 11 cores, on generated Java files of about 1.7 kB, ten to a folder:
+
+| Change | 10,000 files (load 8 to 9) | 50,000 files (load 16 to 17) |
+|---|---|---|
+| One file edited | 3.1 to 7.3 ms, 11.8 the first time | 8.1 to 11.5 ms, 32.4 the first time |
+| One file added | 4.5 to 5.0 ms | 15.2 to 19.7 ms |
+| One file deleted | 0.5 ms | 0.4 to 0.5 ms |
+| 200 files edited: one walk to them | 85 and 538 ms | 148 and 1,384 ms |
+| 201 files edited: one listing of names | 172 and 226 ms | 654 and 792 ms |
+| 1,000 files edited | 446 and 888 ms | 862 and 1,165 ms |
+| Names listed again, nothing changed | 92 to 102 ms | 414 to 553 ms |
+| The folders to watch | 92 to 106 ms | 384 to 462 ms |
+| For comparison, `index_source` with one file edited | 1.6 and 1.7 s | not measured |
+
+- The table is from before the last changes to the walks. The final code was measured on a much
+  busier machine (load 17 to 46): one file edited took 3.8 to 17.9 ms with 10,000 files, and 14.0 to
+  25.0 ms with 50,000, 95 the first time. Listing names in an update and the listing that
+  `index_source` starts with, run in turn on one tree, took the same time.
+- Reading everything for the first time took 3.5 s and 245 s. Opening a file took far longer in the
+  larger repository, most likely because of the security scanner on that machine.
+- Crafted trees (load 8 to 13): one file 400 folders down took 154 to 182 ms, where the check of the
+  `.gitignore` files alone took 3.9 s before. 200 files, each 200 folders down a path of its own,
+  took two runs of about 4.3 s.
+- Not measured on Linux.
+
 ### Text search (measured 2026-12-13)
 
 **Outcome:** search returns the first 50 matches in FTS order (`ORDER BY fts.rowid LIMIT 50`, after

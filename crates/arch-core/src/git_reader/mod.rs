@@ -48,8 +48,9 @@
 //!   differs are loaded, and those have the same ceiling again on each side, by size, each time
 //!   one is loaded. Two commits that can each be listed never pass that one.
 //! - **A tracked `.gitignore`** (1 MiB, fixed) when `WORKTREE` is walked: gix keeps about 47 times
-//!   its size in memory. Looking up one file ([`ReaderHandle::worktree_entry`]) refuses only for
-//!   those in the root and the folders above it, the only ones gix then reads.
+//!   its size in memory. Looking up files ([`ReaderHandle::worktree_entry`]) goes only into the
+//!   folders above them, and refuses only for those in these folders and the root, just before gix
+//!   would read them.
 //!
 //! A line diff has no error: past a limit on its work, [`ReaderHandle::changed_lines`] answers
 //! [`LineChanges::WholeFile`]. The limits are constants that count steps, not time, so the same
@@ -77,6 +78,9 @@
 //!   objects whose compressed data was padded to be far larger than their content;
 //! - the work of many line diffs together: the limits are for one file;
 //! - several large `.gitignore` files on one path, and untracked ones;
+//! - a walk of the working tree where git ignores case (`core.ignoreCase`), when the index holds
+//!   thousands of paths that differ only in case: gix compares each with all the others, so 50,000
+//!   take about 15 s for each walk, also to look up one file;
 //! - the names gix's own walk of the working tree has queued before they are counted.
 //!
 //! # Line ranges
@@ -89,6 +93,8 @@ mod error;
 mod filter;
 mod ids;
 mod limits;
+mod lookup;
+mod paths;
 mod refs;
 mod tree;
 mod worktree;
@@ -101,8 +107,10 @@ pub use error::{Cause, Error, Oversized};
 pub use filter::PathFilter;
 pub use ids::{BlobId, CommitId};
 pub use limits::ReadLimits;
+pub use lookup::WatchPlan;
+pub(crate) use paths::{Subtrees, folder_order};
 pub(crate) use refs::check_revision;
-pub(crate) use worktree::is_normal_relative_path;
+pub(crate) use worktree::{MAX_PATH_BYTES, There, is_normal_relative_path};
 
 /// Object cache per handle, as the tech-stack page sets it.
 const OBJECT_CACHE_BYTES: usize = 512 * 1024;

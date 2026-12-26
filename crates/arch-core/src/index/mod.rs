@@ -98,6 +98,12 @@
 //! number of definitions.
 //! [`Progress`] reports where a run is, at most every 100 ms.
 //!
+//! [`Index::update_worktree`] brings the working tree's list up to date for only the files that
+//! changed, under the same lock and through the same steps. It writes the rows that changed in one
+//! commit, or, past the bound above, the whole list as a run does. It deletes the stored files it
+//! replaced and leaves the other cleaning up, and the last `TRUNCATE`, to a run that reads
+//! everything, so the log can stay at up to the 128 MB from which any commit empties it.
+//!
 //! # Damage
 //!
 //! Each file version's row holds an xxh3-64 checksum over its fields and its definition rows,
@@ -223,6 +229,7 @@ pub(crate) mod schema;
 mod store;
 pub(crate) mod summary;
 mod tokens;
+mod update;
 mod wal;
 
 use std::fmt;
@@ -244,6 +251,7 @@ use crate::meaning_write::{Dir, Missing};
 pub use clean::{CleanReport, clean, clean_all};
 pub use lists::list_name;
 pub use location::{default_cache_root, repo_folder};
+pub use update::{MayRead, UpdateReport, WorktreeChange};
 
 use generations::{
     IndexingLock, Opened, first_pointer, lock_indexing, open_generation, pointer_bytes,
@@ -391,7 +399,8 @@ impl From<git_reader::Error> for IndexError {
     }
 }
 
-/// What one [`Index::index_source`] run did.
+/// What one [`Index::index_source`] run did, or, for the files it dealt with, one
+/// [`Index::update_worktree`] run ([`UpdateReport::index`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct IndexReport {
@@ -425,6 +434,31 @@ pub struct IndexReport {
     pub rebuilt: bool,
 }
 
+impl IndexReport {
+    fn of(list: String, listed: usize) -> Self {
+        IndexReport {
+            list,
+            listed,
+            parsed: 0,
+            reused: 0,
+            failed: 0,
+            unreadable: 0,
+            deleted: 0,
+            wal_peak_bytes: 0,
+            trigger_checkpoints: 0,
+            busy_checkpoints: 0,
+            final_checkpoint_busy: false,
+            rebuilt: false,
+        }
+    }
+
+    fn count_wal(&mut self, wal: &Wal) {
+        self.wal_peak_bytes = wal.stats.peak_bytes;
+        self.trigger_checkpoints = wal.stats.trigger_checkpoints;
+        self.busy_checkpoints = wal.stats.busy_checkpoints;
+    }
+}
+
 /// Settings for indexing, given when the index is opened ([`Index::open_with`]). The defaults
 /// are the decided values; only the number of worker threads is meant to be changed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -440,6 +474,7 @@ pub struct IndexOptions {
     check_pause: Duration,
     join: calls::JoinLimits,
     page: callers::PageLimits,
+    update: update::UpdateLimits,
 }
 
 impl Default for IndexOptions {
@@ -457,6 +492,7 @@ impl Default for IndexOptions {
             check_pause: Duration::ZERO,
             join: calls::JoinLimits::default(),
             page: callers::PageLimits::default(),
+            update: update::UpdateLimits::default(),
         }
     }
 }
@@ -540,6 +576,22 @@ impl IndexOptions {
     #[doc(hidden)]
     pub fn with_check_pause(mut self, pause: Duration) -> Self {
         self.check_pause = pause;
+        self
+    }
+
+    /// For tests only. The most files and folders one [`Index::update_worktree`] run looks at, and
+    /// the most it opens (default 20,000 of each).
+    #[doc(hidden)]
+    pub fn with_update_steps(mut self, steps: usize) -> Self {
+        self.update.steps = steps;
+        self
+    }
+
+    /// For tests only. How long one [`Index::update_worktree`] run waits for one
+    /// [`MayRead::Yes`] (default 5 s); in all it waits six times that.
+    #[doc(hidden)]
+    pub fn with_update_wait(mut self, wait: Duration) -> Self {
+        self.update.wait = wait;
         self
     }
 
@@ -1195,6 +1247,28 @@ impl Index {
         self.unreported.get_or_insert_with(|| MOVED.to_owned());
     }
 
+    /// Takes the indexing lock, waiting for as long as another run holds it, and moves to the
+    /// live generation, rebuilding it when it is damaged.
+    fn hold(&mut self, reporter: Option<&mut Reporter<'_>>) -> Result<IndexingLock, IndexError> {
+        // Let go of a replaced generation before waiting, so it can be deleted; anything else
+        // this finds is found again under the lock.
+        if let Ok(Refresh::Moved) = self.refresh() {
+            self.note_moved();
+        }
+        let lock = lock_indexing(&self.dir, &self.folder, reporter)?;
+        // The pointer may have moved while this waited; it cannot move while the lock is held.
+        match self.refresh_held(&lock) {
+            Ok(true) => self.note_moved(),
+            Ok(false) => {}
+            Err(e) => {
+                let damage = self.damage(&e).ok_or(e)?;
+                self.rebuild(&lock, &damage)?;
+            }
+        }
+        generations::sweep(&self.dir, &self.folder, self.live.generation, &lock)?;
+        Ok(lock)
+    }
+
     /// Indexes the files of `source` that pass `filter` and that a pack in `registry` claims:
     /// each file whose content and pack have no stored result is read and extracted, on
     /// several threads with at most 4 MiB of source being parsed at once, and stored; the rest
@@ -1235,22 +1309,7 @@ impl Index {
         progress: &mut dyn FnMut(&Progress),
     ) -> Result<IndexReport, IndexError> {
         let mut reporter = Reporter::new(progress);
-        // Let go of a replaced generation before waiting, so it can be deleted; anything else
-        // this finds is found again under the lock.
-        if let Ok(Refresh::Moved) = self.refresh() {
-            self.note_moved();
-        }
-        let lock = lock_indexing(&self.dir, &self.folder, Some(&mut reporter))?;
-        // The pointer may have moved while this waited; it cannot move while the lock is held.
-        match self.refresh_held(&lock) {
-            Ok(true) => self.note_moved(),
-            Ok(false) => {}
-            Err(e) => {
-                let damage = self.damage(&e).ok_or(e)?;
-                self.rebuild(&lock, &damage)?;
-            }
-        }
-        generations::sweep(&self.dir, &self.folder, self.live.generation, &lock)?;
+        let lock = self.hold(Some(&mut reporter))?;
         let list = list_name(handle, source)?;
         let plan = plan_source(handle, source, filter, registry)?;
         let mut report = match self.run(handle, registry, &plan, list.clone(), &mut reporter) {
@@ -1279,23 +1338,24 @@ impl Index {
         list: String,
         reporter: &mut Reporter<'_>,
     ) -> Result<IndexReport, IndexError> {
+        self.with_indexing_cache(|conn, options, wal| {
+            index_run(conn, handle, registry, plan, list, options, wal, reporter)
+        })
+    }
+
+    /// Runs `write` on the live generation with the page cache for indexing.
+    fn with_indexing_cache<T>(
+        &mut self,
+        write: impl FnOnce(&mut Connection, &IndexOptions, &mut Wal) -> Result<T, IndexError>,
+    ) -> Result<T, IndexError> {
         let mut wal = self.wal();
         let conn = &mut self.live.conn;
         set_cache_kib(conn, INDEXING_CACHE_KIB)?;
-        let result = index_run(
-            conn,
-            handle,
-            registry,
-            plan,
-            list,
-            &self.options,
-            &mut wal,
-            reporter,
-        );
+        let result = write(conn, &self.options, &mut wal);
         let restored = set_cache_kib(conn, QUERY_CACHE_KIB);
-        let report = result?;
+        let out = result?;
         restored?;
-        Ok(report)
+        Ok(out)
     }
 
     /// The WAL policy for the live generation.
@@ -1314,19 +1374,7 @@ impl Index {
     /// by another process, returns [`IndexError::Rebuilt`] without dropping anything: the new
     /// index may hold the list again if it was indexed since, so call again to drop it.
     pub fn drop_list(&mut self, list: &str) -> Result<bool, IndexError> {
-        if let Ok(Refresh::Moved) = self.refresh() {
-            self.note_moved();
-        }
-        let lock = lock_indexing(&self.dir, &self.folder, None)?;
-        match self.refresh_held(&lock) {
-            Ok(true) => self.note_moved(),
-            Ok(false) => {}
-            Err(e) => {
-                let damage = self.damage(&e).ok_or(e)?;
-                self.rebuild(&lock, &damage)?;
-            }
-        }
-        generations::sweep(&self.dir, &self.folder, self.live.generation, &lock)?;
+        let lock = self.hold(None)?;
         if let Some(damage) = self.unreported.take() {
             return Err(IndexError::Rebuilt { damage });
         }
@@ -1349,7 +1397,8 @@ impl Index {
         lists::clear_leftovers(conn, &mut wal, batch)?;
         let dropped = lists::drop_list(conn, &mut wal, list, batch)?;
         let mut quiet = |_: &Progress| {};
-        lists::delete_unused(conn, &mut wal, commit_bytes, &mut Reporter::new(&mut quiet))?;
+        let reporter = &mut Reporter::new(&mut quiet);
+        lists::delete_unused(conn, &mut wal, commit_bytes, None, reporter)?;
         wal.finish(conn)?;
         Ok(dropped)
     }
@@ -1513,20 +1562,7 @@ fn index_run(
 ) -> Result<IndexReport, IndexError> {
     let batch = options.list_batch();
     lists::clear_leftovers(conn, wal, batch)?;
-    let mut report = IndexReport {
-        list,
-        listed: plan.claimed.len(),
-        parsed: 0,
-        reused: 0,
-        failed: 0,
-        unreadable: 0,
-        deleted: 0,
-        wal_peak_bytes: 0,
-        trigger_checkpoints: 0,
-        busy_checkpoints: 0,
-        final_checkpoint_busy: false,
-        rebuilt: false,
-    };
+    let mut report = IndexReport::of(list, plan.claimed.len());
     reporter.now.listed = report.listed;
     reporter.now.phase = Phase::Indexing;
     let entries = parallel::index_files(
@@ -1545,15 +1581,26 @@ fn index_run(
     };
     lists::replace(conn, wal, &report.list, commit.as_deref(), &entries, batch)?;
     drop(entries);
+    clean_up(conn, handle, options, wal, &mut report, reporter)?;
+    Ok(report)
+}
+
+/// The end of a full run: vanished lists dropped, unused files deleted, the final checkpoint.
+fn clean_up(
+    conn: &mut Connection,
+    handle: &ReaderHandle,
+    options: &IndexOptions,
+    wal: &mut Wal,
+    report: &mut IndexReport,
+    reporter: &mut Reporter<'_>,
+) -> Result<(), IndexError> {
     reporter.now.done = 0;
     reporter.phase(Phase::Deleting);
-    lists::drop_vanished(conn, wal, handle, batch)?;
-    report.deleted = lists::delete_unused(conn, wal, options.commit_bytes, reporter)?;
+    lists::drop_vanished(conn, wal, handle, options.list_batch())?;
+    report.deleted = lists::delete_unused(conn, wal, options.commit_bytes, None, reporter)?;
     report.final_checkpoint_busy = wal.finish(conn)?;
-    report.wal_peak_bytes = wal.stats.peak_bytes;
-    report.trigger_checkpoints = wal.stats.trigger_checkpoints;
-    report.busy_checkpoints = wal.stats.busy_checkpoints;
-    Ok(report)
+    report.count_wal(wal);
+    Ok(())
 }
 
 /// Refuses a folder that anyone but its owner can read, write or enter.

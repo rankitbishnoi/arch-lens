@@ -26,7 +26,7 @@ All notable changes to ArchLens are recorded here. The format follows
   file or a tree built to repeat itself cannot use up memory. `ReadLimits` changes the file and
   listing ceilings when a repository is opened. Listing `WORKTREE` still includes a larger file,
   and refuses a tracked `.gitignore` over 1 MiB; looking up one file refuses only for those in the
-  folders above it.
+  folders above it, and reads no others, whatever characters its name has.
 - `arch-core` also stops comparing past a set amount of work, so comparing two commits, or two
   versions of one file, cannot run for minutes on crafted input. Two commits whose changed
   directories come to more than the listing ceiling are refused with an error, never with part of
@@ -84,6 +84,15 @@ All notable changes to ArchLens are recorded here. The format follows
   index yet. Until the Java parser is
   bounded, a crafted Java file can make indexing crash or hang every time it starts on that
   repository, and a hung run keeps every other process from indexing it until it is stopped.
+- `arch-core` can update the index for only the files that changed: `Index::update_worktree` takes
+  the paths that were edited, added, renamed or deleted, and the working tree's list comes out as
+  indexing it again would make it. One changed file takes milliseconds in a repository of 50,000,
+  where indexing again reads every file. Many changes at once, or a changed ignore rule, take one
+  listing of the names. The work of one call is bounded, and it returns what it left for the next.
+  It asks its caller, at least every 200 files, whether git is writing them, and waits while it
+  is. One file that cannot be read does not stop an update of the others.
+  `ReaderHandle::watch_plan` says which folders a file watcher should watch. No command uses
+  either yet.
 - `arch-core` can confine what a caller such as an agent or a browser page sends to the one
   repository a server was started for. It refuses a repository owned by another user unless
   `safe.directory` allows it, and accepts only plain paths inside the working tree. It checks a

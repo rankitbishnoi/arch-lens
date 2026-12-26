@@ -82,6 +82,25 @@ fn refusals_and_large_files_stay_small() {
     assert!(matches!(listed, Err(Error::TooLarge { .. })), "{listed:?}");
     assert!(held < MIB, "a refused .gitignore held {held} bytes");
 
+    // Nor for a lookup beside it, which gix by itself would take into every folder for a name
+    // with a wildcard.
+    std::fs::rename(dir.join(".gitignore"), dir.join("rules")).unwrap();
+    write(
+        &dir,
+        "sub/.gitignore",
+        std::fs::read(dir.join("rules")).unwrap(),
+    );
+    git(&dir, &["add", "-A"]);
+    write(&dir, "sub/new.txt", "n");
+    write(&dir, "*.txt", "n");
+    let handle = GitReader::open_isolated(&dir).unwrap().handle();
+    let (looked_up, held) = peak(|| handle.worktree_entry("*.txt"));
+    assert!(looked_up.unwrap().is_some());
+    assert!(
+        held < MIB,
+        "a lookup beside a large .gitignore held {held} bytes"
+    );
+
     let limits = ReadLimits::default().with_listing_bytes(64 << 10);
     let handle = GitReader::open_isolated_with(&dir, limits)
         .unwrap()

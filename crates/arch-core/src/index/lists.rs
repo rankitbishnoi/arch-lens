@@ -1,5 +1,6 @@
 //! File lists: which blob each path of a ref, commit or working tree holds.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use rusqlite::{Connection, OptionalExtension as _, params};
@@ -181,7 +182,7 @@ pub(crate) fn state(conn: &Connection, name: &str) -> Result<Option<ListState>, 
 }
 
 /// The rows of list `ref_id`, sorted by path.
-fn rows(conn: &Connection, ref_id: i64) -> Result<Vec<(String, i64)>, IndexError> {
+pub(crate) fn rows(conn: &Connection, ref_id: i64) -> Result<Vec<(String, i64)>, IndexError> {
     let rows = conn
         .prepare_cached("SELECT path, blob_id FROM ref_files WHERE ref_id = ?1 ORDER BY path")?
         .query_map([ref_id], |r| Ok((r.get(0)?, r.get(1)?)))?
@@ -190,8 +191,30 @@ fn rows(conn: &Connection, ref_id: i64) -> Result<Vec<(String, i64)>, IndexError
     Ok(rows)
 }
 
+/// The rows of list `ref_id` at `path` and under it, sorted by path.
+pub(crate) fn rows_at(
+    conn: &Connection,
+    ref_id: i64,
+    path: &str,
+) -> Result<Vec<(String, i64)>, IndexError> {
+    // Everything under a folder starts with its path and `/`, and `0` is the character after.
+    let rows = conn
+        .prepare_cached(
+            "SELECT path, blob_id FROM ref_files WHERE ref_id = ?1 AND path = ?2
+             UNION ALL
+             SELECT path, blob_id FROM ref_files WHERE ref_id = ?1 AND path > ?3 AND path < ?4",
+        )?
+        .query_map(
+            params![ref_id, path, format!("{path}/"), format!("{path}0")],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?
+        .collect::<Result<_, _>>()
+        .map_err(super::typed)?;
+    Ok(rows)
+}
+
 /// One step of a merge between the stored rows and the new ones.
-enum Change<'a> {
+pub(crate) enum Change<'a> {
     Delete(&'a str),
     Upsert(&'a str, i64),
 }
@@ -244,6 +267,75 @@ pub(crate) fn check_complete(conn: &Connection, ref_id: i64, name: &str) -> Resu
     Ok(())
 }
 
+/// Whether `changed` fits in one commit.
+fn fits(changed: &[Change<'_>], batch: Batch) -> bool {
+    let bytes = changed.iter().map(|c| match *c {
+        Change::Delete(path) | Change::Upsert(path, _) => path.len() as u64,
+    });
+    changed.len() <= batch.paths && bytes.sum::<u64>() <= batch.bytes
+}
+
+/// Makes `changed` to the rows of list `name`, whose row in `refs` is there, and returns its id.
+fn write_changes(tx: &Connection, name: &str, changed: &[Change<'_>]) -> Result<i64, IndexError> {
+    let ref_id = find(tx, name)?.ok_or_else(|| {
+        super::invariant(format!("list {name:?} was written but cannot be found"))
+    })?;
+    let mut delete = tx.prepare_cached("DELETE FROM ref_files WHERE ref_id = ?1 AND path = ?2")?;
+    let mut upsert = tx.prepare_cached(
+        "INSERT INTO ref_files(ref_id, path, blob_id) VALUES(?1, ?2, ?3)
+         ON CONFLICT(ref_id, path) DO UPDATE SET blob_id = excluded.blob_id",
+    )?;
+    for change in changed {
+        match *change {
+            Change::Delete(path) => delete.execute(params![ref_id, path])?,
+            Change::Upsert(path, blob) => upsert.execute(params![ref_id, path, blob])?,
+        };
+    }
+    Ok(ref_id)
+}
+
+/// Makes `changed` (each path once) to the stored working-tree list `name`, reading only the
+/// rows that change. The list gets a new version also when nothing changed, as in [`replace`],
+/// which writes the whole list when the change does not fit in one `batch`.
+pub(crate) fn change(
+    conn: &mut Connection,
+    wal: &mut Wal,
+    name: &str,
+    changed: &[Change<'_>],
+    batch: Batch,
+) -> Result<(), IndexError> {
+    if fits(changed, batch) {
+        return wal.step(conn, |tx| {
+            let version = next_version(tx)?;
+            tx.prepare_cached("UPDATE refs SET indexed_at = ?2, version = ?3 WHERE name = ?1")?
+                .execute(params![name, now(), version])?;
+            write_changes(tx, name, changed)?;
+            let mut stored = tx.prepare_cached("SELECT 1 FROM blobs WHERE blob_id = ?1")?;
+            for change in changed {
+                if let Change::Upsert(path, blob) = change
+                    && !stored.exists([blob])?
+                {
+                    return Err(super::invariant(format!(
+                        "list {name:?} would point {path:?} at a stored file that is missing"
+                    )));
+                }
+            }
+            Ok(())
+        });
+    }
+    let ref_id = find(conn, name)?
+        .ok_or_else(|| super::invariant(format!("list {name:?} is not stored")))?;
+    let mut entries: BTreeMap<String, i64> = rows(conn, ref_id)?.into_iter().collect();
+    for change in changed {
+        match *change {
+            Change::Delete(path) => entries.remove(path),
+            Change::Upsert(path, blob) => entries.insert(path.to_owned(), blob),
+        };
+    }
+    let entries: Vec<_> = entries.into_iter().collect();
+    replace(conn, wal, name, None, &entries, batch)
+}
+
 /// Replaces list `name` with `entries` (sorted by path, each path once). A change that fits in
 /// one `batch` is written in place in one commit. A larger one is written in commits of at most
 /// a `batch` under a staging name and switched in with one small commit, so readers see the old
@@ -276,13 +368,7 @@ pub(crate) fn replace(
         || old_id.is_none()
         || !changed.is_empty()
         || old_commit.as_deref() != commit;
-    let changed_bytes: u64 = changed
-        .iter()
-        .map(|c| match *c {
-            Change::Delete(path) | Change::Upsert(path, _) => path.len() as u64,
-        })
-        .sum();
-    if changed.len() <= batch.paths && changed_bytes <= batch.bytes {
+    if fits(&changed, batch) {
         return wal.step(conn, |tx| {
             if moved {
                 let version = next_version(tx)?;
@@ -297,21 +383,7 @@ pub(crate) fn replace(
                 tx.prepare_cached("UPDATE refs SET indexed_at = ?2 WHERE name = ?1")?
                     .execute(params![name, now()])?;
             }
-            let ref_id = find(tx, name)?.ok_or_else(|| {
-                super::invariant(format!("list {name:?} was written but cannot be found"))
-            })?;
-            let mut delete =
-                tx.prepare_cached("DELETE FROM ref_files WHERE ref_id = ?1 AND path = ?2")?;
-            let mut upsert = tx.prepare_cached(
-                "INSERT INTO ref_files(ref_id, path, blob_id) VALUES(?1, ?2, ?3)
-                 ON CONFLICT(ref_id, path) DO UPDATE SET blob_id = excluded.blob_id",
-            )?;
-            for change in &changed {
-                match *change {
-                    Change::Delete(path) => delete.execute(params![ref_id, path])?,
-                    Change::Upsert(path, blob) => upsert.execute(params![ref_id, path, blob])?,
-                };
-            }
+            let ref_id = write_changes(tx, name, &changed)?;
             check_complete(tx, ref_id, name)
         });
     }
@@ -456,17 +528,32 @@ pub(crate) fn clear_leftovers(
     Ok(())
 }
 
-/// Fills `temp.unused` with every stored file no list uses and its weight: the WAL its rows
-/// were estimated to write ([`wal_estimate`](super::store::wal_estimate)), from the stored
-/// bytes (SQL `length` counts characters of text, so each column is read as a blob).
-fn fill_unused(conn: &Connection) -> Result<(), IndexError> {
+/// Fills `temp.unused` with every stored file no list uses, or those `among` some, and its
+/// weight: the WAL its rows were estimated to write
+/// ([`wal_estimate`](super::store::wal_estimate)), from the stored bytes (SQL `length` counts
+/// characters of text, so each column is read as a blob).
+fn fill_unused(conn: &Connection, among: Option<&[i64]>) -> Result<(), IndexError> {
     let (num, den) = TEXT_FACTOR;
     conn.execute_batch(
         "CREATE TEMP TABLE IF NOT EXISTS unused(blob_id INTEGER PRIMARY KEY, weight INTEGER NOT NULL);
-         DELETE FROM temp.unused;",
+         CREATE TEMP TABLE IF NOT EXISTS among(blob_id INTEGER PRIMARY KEY);
+         DELETE FROM temp.unused;
+         DELETE FROM temp.among;",
     )?;
+    let blobs = match among {
+        None => "blobs b",
+        Some(among) => {
+            let mut insert =
+                conn.prepare_cached("INSERT OR IGNORE INTO temp.among(blob_id) VALUES(?1)")?;
+            for id in among {
+                insert.execute([id])?;
+            }
+            // CROSS JOIN: SQLite then reads the few, not every stored file.
+            "temp.among a CROSS JOIN blobs b ON b.blob_id = a.blob_id"
+        }
+    };
     conn.execute(
-        "INSERT INTO temp.unused
+        &format!("INSERT INTO temp.unused
          SELECT b.blob_id, ?1 + length(b.extras) + length(b.call_names) / ?7 * (?8 + ?7) + coalesce(length(CAST(b.namespace AS BLOB)), 0) + coalesce((
              SELECT sum((length(CAST(d.id AS BLOB)) + length(CAST(d.label AS BLOB)) + length(CAST(d.signature AS BLOB))
                          + length(CAST(d.pack_kind AS BLOB)) + length(CAST(d.visibility_text AS BLOB))
@@ -474,8 +561,8 @@ fn fill_unused(conn: &Connection) -> Result<(), IndexError> {
                         + CASE WHEN length(CAST(d.id AS BLOB)) >= ?5 THEN ?6 + length(CAST(d.id AS BLOB)) ELSE 0 END
                         + CASE WHEN length(CAST(d.label AS BLOB)) >= ?5 THEN ?6 + length(CAST(d.label AS BLOB)) ELSE 0 END)
              FROM defs d WHERE d.k >= (b.blob_id << 24) AND d.k < ((b.blob_id + 1) << 24)), 0)
-         FROM blobs b
-         WHERE NOT EXISTS (SELECT 1 FROM ref_files f WHERE f.blob_id = b.blob_id)",
+         FROM {blobs}
+         WHERE NOT EXISTS (SELECT 1 FROM ref_files f WHERE f.blob_id = b.blob_id)"),
         params![
             BLOB_BYTES as i64,
             num as i64,
@@ -490,16 +577,18 @@ fn fill_unused(conn: &Connection) -> Result<(), IndexError> {
     Ok(())
 }
 
-/// Deletes every stored file that no list uses, with its definitions, their text-search rows
-/// and the names it calls, in commits of at most `commit_bytes` of estimated WAL or 256 files, in blob-id order;
+/// Deletes every stored file that no list uses, or only those `among` some, with its definitions,
+/// their text-search rows and the names it calls, in commits of at most `commit_bytes` of
+/// estimated WAL or 256 files, in blob-id order;
 /// a file heavier than the cap goes alone. Returns how many were deleted.
 pub(crate) fn delete_unused(
     conn: &mut Connection,
     wal: &mut Wal,
     commit_bytes: u64,
+    among: Option<&[i64]>,
     reporter: &mut Reporter<'_>,
 ) -> Result<usize, IndexError> {
-    fill_unused(conn)?;
+    fill_unused(conn, among)?;
     let mut deleted = 0;
     let mut after = -1i64;
     loop {
@@ -599,7 +688,7 @@ mod tests {
         let names: Vec<u8> = (1..=300i64).flat_map(i64::to_le_bytes).collect();
         let names = CallNames::decode(&names).unwrap();
         store::insert(&conn, key, Ok(&x), &names).unwrap();
-        fill_unused(&conn).unwrap();
+        fill_unused(&conn, None).unwrap();
         let weight: i64 = conn
             .query_row("SELECT weight FROM temp.unused", [], |r| r.get(0))
             .unwrap();
