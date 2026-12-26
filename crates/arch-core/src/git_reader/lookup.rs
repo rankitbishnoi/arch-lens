@@ -1,0 +1,419 @@
+//! Looking up some paths of the working tree by the rules of a full listing, and finding the
+//! folders to watch.
+
+use std::sync::atomic::AtomicBool;
+
+use gix::bstr::{BString, ByteSlice};
+use gix::dir::EntryRef;
+use gix::dir::entry::{Kind, Status};
+use gix::dir::walk::{Action, Delegate, EmissionMode, ForDeletionMode};
+
+use super::limits::ENTRY_BYTES;
+use super::paths::Subtrees;
+use super::worktree::{Gitignores, Opener, hash_with};
+use super::{Error, FileEntry, Origin, Oversized, ReaderHandle};
+
+/// Stack for the thread gix's walk runs on. The walk calls itself for each level of folders, and
+/// a path of 4,096 bytes can have 2,048 of them.
+const WALK_STACK: usize = 16 << 20;
+
+/// The most paths given to gix as patterns. With them it skips what is beside the paths, where it
+/// would check every untracked file against the ignore rules; but it compares each entry with each
+/// pattern, so many of them cost more than they save.
+const MAX_PATTERNS: usize = 16;
+
+/// The most folders a [`WatchPlan`] holds.
+const MAX_WATCHED: usize = 100_000;
+
+/// The most ignored folders a [`WatchPlan`] names.
+const MAX_IGNORED: usize = 10_000;
+
+/// The folders of the working tree that a watcher should watch
+/// ([`ReaderHandle::watch_plan`]). Paths are repository-relative.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct WatchPlan {
+    /// Every folder that is not ignored, sorted, with `""` for the root. An ignored folder that
+    /// holds tracked files is among them, and so is the top folder of a nested repository, whose
+    /// `.git` can go. Never a `.git` folder, or one whose name is not UTF-8.
+    pub folders: Vec<String>,
+    /// The ignored folders, sorted, each without those under it: at most 10,000. Looking up a
+    /// path under one that was left out finds that it is not listed.
+    pub ignored: Vec<String>,
+    /// Whether `folders` holds them all. The plan stops at 100,000 folders, or when the paths
+    /// come to more than a listing may ([`ReadLimits::listing_bytes`](super::ReadLimits)).
+    pub complete: bool,
+}
+
+/// What [`ReaderHandle::look_up`] found.
+pub(crate) struct LookedUp {
+    /// The files a listing would include, sorted.
+    pub(crate) files: Vec<String>,
+    /// How many files and folders were looked at to keep gix from reading a large `.gitignore`.
+    pub(crate) looked: usize,
+}
+
+impl ReaderHandle {
+    /// Which files at or under `paths` (`""` for all) a listing of the working tree would include, from one
+    /// walk that goes only into the folders above and under them, and into no ignored one. Opens
+    /// none of the files.
+    ///
+    /// Fails with [`Error::TooLarge`] when a tracked `.gitignore` in one of those folders is over
+    /// 1 MiB, before gix reads it, and when the files come to more than a listing may.
+    pub(crate) fn look_up(&self, mut paths: Vec<String>) -> Result<LookedUp, Error> {
+        let workdir = self.workdir()?;
+        let index = self.repo.index_or_empty().map_err(Error::object)?;
+        let within = Subtrees::of(&mut paths, self.folds_case()?);
+        let gitignores = Gitignores::new(self, workdir, &index, &within)?;
+        let mut look = Look {
+            within: &within,
+            gitignores,
+            counted: 0,
+            limit: self.limits.listing_bytes,
+            files: Vec::new(),
+            refused: None,
+        };
+        // `top`: relative to the working tree, not to the process's current directory.
+        let mut patterns = Vec::new();
+        if paths.len() <= MAX_PATTERNS && !paths.iter().any(String::is_empty) {
+            let literal = |path| BString::from(format!(":(top,literal){path}"));
+            patterns.extend(paths.iter().map(literal));
+        }
+        self.walk_folders(&index, patterns, None, &mut look)?;
+        if let Some(error) = look.refused {
+            return Err(error);
+        }
+        look.files.sort_unstable();
+        Ok(LookedUp {
+            files: look.files,
+            looked: look.gitignores.looked,
+        })
+    }
+
+    /// The folders to watch to notice every change to a listing of the working tree, from one
+    /// walk that reads no file but `.gitignore` files. A folder made after the walk passed is not
+    /// in the plan, so watch the folders, then plan again until nothing new is in it. Plan again
+    /// too when a folder is made, and when an ignore rule or the set of tracked files changes.
+    ///
+    /// Fails with [`Error::TooLarge`] when a tracked `.gitignore` in one of the folders is over 1
+    /// MiB, and with [`Error::Io`] when one is not a file, such as a FIFO. The caller makes sure that git is not writing the working tree meanwhile.
+    pub fn watch_plan(&self) -> Result<WatchPlan, Error> {
+        self.watch_plan_of(MAX_WATCHED)
+    }
+
+    fn watch_plan_of(&self, most: usize) -> Result<WatchPlan, Error> {
+        let workdir = self.workdir()?;
+        let index = self.repo.index_or_empty().map_err(Error::object)?;
+        let all = Subtrees::of(&mut vec![String::new()], false);
+        let mut plan = Plan {
+            gitignores: Gitignores::new(self, workdir, &index, &all)?,
+            refused: None,
+            found: WatchPlan {
+                complete: true,
+                ..WatchPlan::default()
+            },
+            most,
+            bytes: 0,
+            limit: self.limits.listing_bytes,
+        };
+        let ignored = Some(EmissionMode::Matching);
+        self.walk_folders(&index, Vec::new(), ignored, &mut plan)?;
+        if let Some(error) = plan.refused {
+            return Err(error);
+        }
+        let mut found = plan.found;
+        found.folders.sort_unstable();
+        found.ignored.sort_unstable();
+        Ok(found)
+    }
+
+    /// Whether paths that differ only in case are one path here (`core.ignoreCase`).
+    pub(crate) fn folds_case(&self) -> Result<bool, Error> {
+        let options = self.repo.filesystem_options().map_err(Error::object)?;
+        Ok(options.ignore_case)
+    }
+
+    /// `paths` as a listing spells them: on macOS, git and gix turn decomposed characters into
+    /// composed ones (`core.precomposeUnicode`), whatever the name on disk is.
+    pub(crate) fn as_listed(&self, paths: &[String]) -> Result<Vec<String>, Error> {
+        let options = self.repo.filesystem_options().map_err(Error::object)?;
+        if !options.precompose_unicode {
+            return Ok(paths.to_vec());
+        }
+        // Name by name, as a listing does it.
+        let compose = |path: &String| {
+            let names = path.split('/');
+            let names = names.map(|name| gix::utils::str::precompose(name.into()));
+            names.collect::<Vec<_>>().join("/")
+        };
+        Ok(paths.iter().map(compose).collect())
+    }
+
+    /// Hashes files one after the other: see [`Hashing`].
+    pub(crate) fn hashing(&self) -> Result<Hashing<'_>, Error> {
+        Ok(Hashing {
+            opener: Opener::new(self.workdir()?),
+            max: self.limits.file_bytes,
+        })
+    }
+
+    /// Runs gix's walk, as `git status` walks, with `delegate`, on a thread with room for the
+    /// deepest folders.
+    fn walk_folders(
+        &self,
+        index: &gix::index::State,
+        patterns: Vec<BString>,
+        ignored: Option<EmissionMode>,
+        delegate: &mut (dyn Delegate + Send),
+    ) -> Result<(), Error> {
+        let options = self
+            .repo
+            .dirwalk_options()
+            .map_err(Error::object)?
+            .emit_tracked(true)
+            .emit_untracked(EmissionMode::Matching)
+            .emit_ignored(ignored)
+            .recurse_repositories(false);
+        let repo = self.repo.clone().into_sync();
+        std::thread::scope(|scope| {
+            let walk = std::thread::Builder::new()
+                .name("arch-lens-walk".to_owned())
+                .stack_size(WALK_STACK)
+                .spawn_scoped(scope, move || {
+                    let never = AtomicBool::new(false);
+                    repo.to_thread_local()
+                        .dirwalk(index, patterns, &never, options, delegate)
+                        .map(drop)
+                        .map_err(Error::object)
+                });
+            match walk {
+                Ok(walk) => walk
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+                Err(source) => Err(Error::Io {
+                    path: self.path.clone(),
+                    source,
+                }),
+            }
+        })
+    }
+}
+
+/// Files of the working tree being hashed, best in [`folder_order`](super::paths::folder_order):
+/// the folders it went into stay open, so a folder of many files is opened once.
+pub(crate) struct Hashing<'w> {
+    opener: Opener<'w>,
+    max: u64,
+}
+
+impl Hashing<'_> {
+    /// The entry for the regular file at `path`; `None` when there is none. Unlike a listing, it
+    /// refuses a file over the ceiling, which nothing could read, with [`Error::TooLarge`].
+    pub(crate) fn entry(&mut self, path: &str) -> Result<Option<FileEntry>, Error> {
+        let id = hash_with(&mut self.opener, path, self.max, false)?;
+        Ok(id.map(|id| FileEntry {
+            path: path.to_owned(),
+            id,
+            origin: Origin::Worktree,
+        }))
+    }
+
+    /// How many folders and files were opened so far.
+    pub(crate) fn opened(&self) -> usize {
+        self.opener.opened
+    }
+}
+
+/// Whether gix's walk goes into `entry` when it lists the working tree.
+fn is_listed_folder(entry: &EntryRef<'_>, root_is_repository: bool) -> bool {
+    entry
+        .status
+        .can_recurse(entry.disk_kind, None, None, root_is_repository)
+}
+
+/// The walk of [`ReaderHandle::look_up`].
+struct Look<'a> {
+    within: &'a Subtrees,
+    gitignores: Gitignores<'a>,
+    counted: u64,
+    limit: u64,
+    files: Vec<String>,
+    /// Why the walk was stopped.
+    refused: Option<Error>,
+}
+
+impl Delegate for Look<'_> {
+    fn emit(&mut self, entry: EntryRef<'_>, _: Option<Status>) -> Action {
+        if self.refused.is_some() {
+            return Action::Break(());
+        }
+        if entry.disk_kind == Some(Kind::File)
+            && matches!(entry.status, Status::Tracked | Status::Untracked)
+            && let Ok(path) = entry.rela_path.to_str()
+            && self.within.hold(path)
+        {
+            self.counted = self.counted.saturating_add(path.len() as u64 + ENTRY_BYTES);
+            if self.counted > self.limit {
+                self.refused = Some(Error::TooLarge {
+                    what: Oversized::Listing,
+                    path: String::new(),
+                    size: self.counted,
+                    limit: self.limit,
+                });
+                return Action::Break(());
+            }
+            self.files.push(path.to_owned());
+        }
+        Action::Continue(())
+    }
+
+    /// gix reads a folder's `.gitignore` once it is in the folder, so that is checked here. Left
+    /// to itself, gix also goes into folders beside the paths, for one when a path has a `*` in it.
+    fn can_recurse(
+        &mut self,
+        entry: EntryRef<'_>,
+        _: Option<ForDeletionMode>,
+        root_is_repository: bool,
+    ) -> bool {
+        // Nothing under a folder whose name is not UTF-8 is listed.
+        let Ok(folder) = entry.rela_path.to_str() else {
+            return false;
+        };
+        if self.refused.is_some()
+            || !is_listed_folder(&entry, root_is_repository)
+            || !self.within.touch(folder)
+        {
+            return false;
+        }
+        match self.gitignores.check(folder) {
+            Ok(()) => true,
+            Err(error) => {
+                self.refused = Some(error);
+                false
+            }
+        }
+    }
+}
+
+/// The walk of [`ReaderHandle::watch_plan`].
+struct Plan<'a> {
+    gitignores: Gitignores<'a>,
+    /// Why the walk was stopped.
+    refused: Option<Error>,
+    found: WatchPlan,
+    most: usize,
+    bytes: u64,
+    limit: u64,
+}
+
+impl Plan<'_> {
+    /// Counts a path against the ceiling of a listing; false when it does not fit.
+    fn fits(&mut self, path: &str) -> bool {
+        self.bytes = self.bytes.saturating_add(path.len() as u64 + ENTRY_BYTES);
+        self.bytes <= self.limit
+    }
+
+    /// Adds a folder to watch; false once the plan is full.
+    fn watch(&mut self, folder: &str) -> bool {
+        let found = &self.found;
+        let room = found.complete && found.folders.len() < self.most && self.fits(folder);
+        self.found.complete = room;
+        if room {
+            self.found.folders.push(folder.to_owned());
+        }
+        room
+    }
+}
+
+impl Delegate for Plan<'_> {
+    fn emit(&mut self, entry: EntryRef<'_>, _: Option<Status>) -> Action {
+        if entry.disk_kind.is_some_and(|kind| kind.is_dir())
+            && let Ok(path) = entry.rela_path.to_str()
+        {
+            if matches!(entry.status, Status::Ignored(_)) {
+                if self.found.ignored.len() < MAX_IGNORED && self.fits(path) {
+                    self.found.ignored.push(path.to_owned());
+                }
+            } else if entry.disk_kind == Some(Kind::Repository) {
+                self.watch(path);
+            }
+        }
+        if self.found.complete && self.refused.is_none() {
+            Action::Continue(())
+        } else {
+            Action::Break(())
+        }
+    }
+
+    fn can_recurse(
+        &mut self,
+        entry: EntryRef<'_>,
+        _: Option<ForDeletionMode>,
+        root_is_repository: bool,
+    ) -> bool {
+        let Ok(folder) = entry.rela_path.to_str() else {
+            return false;
+        };
+        if self.refused.is_some()
+            || !is_listed_folder(&entry, root_is_repository)
+            || !self.watch(folder)
+        {
+            return false;
+        }
+        self.refused = self.gitignores.check(folder).err();
+        self.refused.is_none()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::git_reader::GitReader;
+    use crate::git_reader::worktree::tests::scratch;
+
+    #[cfg(unix)]
+    #[test]
+    fn watch_plan_leaves_out_ignored_folders() {
+        let (dir, git) = scratch("watch-plan");
+        git(&["init", "-q", "--object-format=sha1"]);
+        let write = |path: &str, content: &str| {
+            let path = dir.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, content).unwrap();
+        };
+        write(".gitignore", "target/\n*.log\nout/\n");
+        write("src/a/x", "x");
+        write("target/debug/x", "x");
+        write("logs/only.log", "x");
+        write("out/kept/x", "x");
+        write("out/gone/x", "x");
+        write("nested/deep/x", "x");
+        std::fs::create_dir_all(dir.join("empty/inside")).unwrap();
+        std::os::unix::fs::symlink("src", dir.join("link")).unwrap();
+        git(&["init", "-q", "--object-format=sha1", "nested"]);
+        git(&["add", "-f", "out/kept/x"]);
+        let handle = GitReader::open_isolated(&dir).unwrap().handle();
+        let plan = handle.watch_plan().unwrap();
+        assert_eq!(
+            plan.folders,
+            [
+                "",
+                "empty",
+                "empty/inside",
+                "logs",
+                "nested",
+                "out",
+                "out/kept",
+                "src",
+                "src/a"
+            ]
+        );
+        assert_eq!(plan.ignored, ["out/gone", "target"]);
+        assert!(plan.complete);
+
+        // All of them fit in a plan of that size, and one fewer says it is not whole.
+        assert_eq!(handle.watch_plan_of(9).unwrap(), plan);
+        let cut = handle.watch_plan_of(8).unwrap();
+        assert!(!cut.complete && cut.folders.len() == 8, "{cut:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

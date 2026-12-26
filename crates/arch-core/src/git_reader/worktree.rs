@@ -1,5 +1,6 @@
 //! Files of the working tree, read from disk.
 
+use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
@@ -8,6 +9,7 @@ use gix::dir::entry::{Kind, Status};
 use gix::dir::walk::EmissionMode;
 
 use super::limits::{ENTRY_BYTES, MAX_GITIGNORE_BYTES};
+use super::paths::{Subtrees, folder_of, is_under};
 use super::{
     BlobId, CommitId, Error, FileEntry, FileList, Origin, Oversized, PathFilter, ReaderHandle,
 };
@@ -22,6 +24,19 @@ pub(crate) struct OnDisk<'w> {
     workdir: &'w Path,
     /// A directory under the working tree, no link among it and its parents; `""` for the root.
     dir: String,
+    /// How many files and folders were looked at.
+    pub(crate) looked: usize,
+}
+
+/// What [`OnDisk::look`] found at a path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum There {
+    /// A regular file.
+    File,
+    /// A directory.
+    Folder,
+    /// Nothing, or something that is never listed, such as a symbolic link.
+    Neither,
 }
 
 impl OnDisk<'_> {
@@ -31,29 +46,39 @@ impl OnDisk<'_> {
         if path.split('/').any(|part| matches!(part, "" | "." | "..")) {
             return Ok(false);
         }
-        let parent = path.rfind('/').map_or("", |i| &path[..i]);
-        while !is_under(parent, &self.dir) {
+        let (at, there) = self.look(path)?;
+        Ok(at.len() == path.len() && there == There::File)
+    }
+
+    /// What is at `path`, a repository-relative path without a `..`. When something on the way
+    /// to it is not a directory, the answer is that thing and its path: no file is under it.
+    pub(crate) fn look<'p>(&mut self, path: &'p str) -> std::io::Result<(&'p str, There)> {
+        let parent = folder_of(path);
+        while !is_under(parent.as_bytes(), self.dir.as_bytes()) {
             let up = self.dir.rfind('/').unwrap_or(0);
             self.dir.truncate(up);
         }
-        let rest = parent[self.dir.len()..].trim_start_matches('/').to_owned();
-        for part in rest.split('/').filter(|part| !part.is_empty()) {
-            let before = self.dir.len();
-            if before > 0 {
-                self.dir.push('/');
+        let there = |kind: Option<std::fs::FileType>| match kind {
+            Some(kind) if kind.is_file() => There::File,
+            Some(kind) if kind.is_dir() => There::Folder,
+            _ => There::Neither,
+        };
+        while self.dir.len() < parent.len() {
+            let from = self.dir.len() + usize::from(!self.dir.is_empty());
+            let end = parent[from..].find('/').map_or(parent.len(), |i| from + i);
+            let at = &path[..end];
+            let kind = there(self.kind(at)?);
+            if kind != There::Folder {
+                return Ok((at, kind));
             }
-            self.dir.push_str(part);
-            let is_dir = self.kind(&self.dir).map(|k| k.is_some_and(|k| k.is_dir()));
-            if !matches!(is_dir, Ok(true)) {
-                self.dir.truncate(before);
-                return is_dir;
-            }
+            self.dir.replace_range(.., at);
         }
-        Ok(self.kind(path)?.is_some_and(|k| k.is_file()))
+        Ok((path, there(self.kind(path)?)))
     }
 
     /// What is at `path`, a link itself and not what it leads to; `None` when nothing is.
-    fn kind(&self, path: &str) -> std::io::Result<Option<std::fs::FileType>> {
+    fn kind(&mut self, path: &str) -> std::io::Result<Option<std::fs::FileType>> {
+        self.looked += 1;
         match std::fs::symlink_metadata(self.workdir.join(path)) {
             Ok(meta) => Ok(Some(meta.file_type())),
             Err(e)
@@ -67,12 +92,6 @@ impl OnDisk<'_> {
             Err(e) => Err(e),
         }
     }
-}
-
-/// Whether directory `path` is `dir` or under it; every one is under `""`.
-fn is_under(path: &str, dir: &str) -> bool {
-    path.strip_prefix(dir)
-        .is_some_and(|rest| dir.is_empty() || rest.is_empty() || rest.starts_with('/'))
 }
 
 /// How often a file that keeps getting shorter while it is hashed is tried before giving up.
@@ -215,54 +234,6 @@ impl ReaderHandle {
         Ok(())
     }
 
-    /// [`Self::check_tracked_gitignores`] for a walk to the one file `path`: gix then reads only
-    /// the `.gitignore` files in the root and the folders above it.
-    ///
-    /// It goes from the path to the disk, not through the names in the index: the index can spell
-    /// a folder in a way that differs as text but is the same folder on this disk.
-    fn check_gitignores_above(
-        &self,
-        workdir: &Path,
-        index: &gix::index::State,
-        path: &str,
-    ) -> Result<(), Error> {
-        // The mark first: it is at hand, and the names of a large index are not.
-        let left_out: Vec<_> = index
-            .entries()
-            .iter()
-            .filter(|entry| is_left_out(entry) && is_gitignore(index, entry))
-            .collect();
-        let mut tracked_folders = None;
-        let above = path.match_indices('/').map(|(i, _)| &path[..=i]);
-        for folder in std::iter::once("").chain(above) {
-            let name = format!("{folder}.gitignore");
-            match gitignore_at(workdir, name.as_bytes().as_bstr())? {
-                Gitignore::Size(size) if size > MAX_GITIGNORE_BYTES => {
-                    if let Some(tracked) = tracked_as(workdir, index, &name, &mut tracked_folders)?
-                    {
-                        return Err(too_large(&tracked, size, MAX_GITIGNORE_BYTES));
-                    }
-                }
-                Gitignore::Size(_) | Gitignore::Unreadable => {}
-                // gix reads one left out by a sparse checkout from the repository instead.
-                Gitignore::Missing => {
-                    for entry in &left_out {
-                        let tracked = entry.path(index);
-                        if !tracked.eq_ignore_ascii_case(name.as_bytes()) {
-                            continue;
-                        }
-                        let size = self.object_size(entry.id)?.unwrap_or_default();
-                        if size > MAX_GITIGNORE_BYTES {
-                            let tracked = tracked.to_str_lossy();
-                            return Err(too_large(&tracked, size, MAX_GITIGNORE_BYTES));
-                        }
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
     pub(crate) fn worktree_files(&self, filter: &PathFilter) -> Result<FileList, Error> {
         self.walk(Vec::new(), filter, None)
     }
@@ -316,17 +287,13 @@ impl ReaderHandle {
     pub fn worktree_entry(&self, path: &str) -> Result<Option<FileEntry>, Error> {
         let workdir = self.workdir()?.to_path_buf();
         check_relative_path(&workdir, path)?;
-        // Only a regular file can be an entry; a directory would make the pathspec below match
-        // (and hash) everything under it.
+        // Only a regular file can be an entry; a directory would be looked up with everything
+        // under it.
         match std::fs::symlink_metadata(workdir.join(path)) {
             Ok(meta) if meta.file_type().is_file() => {}
             _ => return Ok(None),
         }
-        // `top`: relative to the working tree, not to the process's current directory.
-        let literal = BString::from(format!(":(top,literal){path}"));
-        let index = self.repo.index_or_empty().map_err(Error::object)?;
-        self.check_gitignores_above(&workdir, &index, path)?;
-        let (found, _) = self.walk_checked(index, vec![literal], &PathFilter::all(), None)?;
+        let found = self.look_up(vec![path.to_owned()])?.files;
         if !found.iter().any(|f| f == path) {
             return Ok(None);
         }
@@ -343,6 +310,7 @@ impl ReaderHandle {
         Ok(OnDisk {
             workdir: self.workdir()?,
             dir: String::new(),
+            looked: 0,
         })
     }
 
@@ -494,48 +462,146 @@ fn gitignore_io(workdir: &Path, path: &BStr, source: std::io::Error) -> Error {
     }
 }
 
-/// The folders that hold a tracked `.gitignore`, each with its path in the index.
-type TrackedFolders<'a> = Vec<(FolderId, &'a BStr)>;
-
-/// The path the index has for the `.gitignore` found on disk at `name`; `None` when it is not
-/// tracked. `folders` is filled when first needed, once for a lookup, and opens no file.
+/// Keeps gix from reading a tracked `.gitignore` over [`MAX_GITIGNORE_BYTES`] on a walk that goes
+/// into some of the folders: each is checked before the walk goes into it.
 ///
-/// Folders are compared, not the files in them: git and editors replace a file, so looked at
-/// twice it can be two files, while its folder stays.
-fn tracked_as<'a>(
-    workdir: &Path,
+/// It goes from the folder on disk, not through the names in the index: the index can spell a
+/// folder in a way that differs as text but is the same folder on this disk.
+pub(super) struct Gitignores<'a> {
+    workdir: &'a Path,
     index: &'a gix::index::State,
-    name: &str,
-    folders: &mut Option<TrackedFolders<'a>>,
-) -> Result<Option<String>, Error> {
-    if index.entry_index_by_path(name.into()).is_ok() {
-        return Ok(Some(name.to_owned()));
-    }
-    let id = |path: &BStr| folder_id(workdir, path).map_err(|e| gitignore_io(workdir, path, e));
-    if folders.is_none() {
-        let mut found = Vec::new();
-        for entry in tracked_gitignores(index) {
+    /// Those over the ceiling that a sparse checkout leaves out, which gix reads from the
+    /// repository instead: by path in lower case, the path in the index and the size.
+    left_out: HashMap<Vec<u8>, (&'a BStr, u64)>,
+    /// The folders that hold a tracked one, with its paths in the index. Filled when first
+    /// needed, and opens no file.
+    tracked: Option<HashMap<FolderId, Vec<&'a BStr>>>,
+    /// How many files and folders were looked at.
+    pub(super) looked: usize,
+}
+
+impl<'a> Gitignores<'a> {
+    /// For a walk to the paths `within`.
+    pub(super) fn new(
+        handle: &ReaderHandle,
+        workdir: &'a Path,
+        index: &'a gix::index::State,
+        within: &Subtrees,
+    ) -> Result<Self, Error> {
+        let mut left_out = HashMap::new();
+        // The mark first: it is at hand, and the names of a large index are not.
+        for entry in index.entries() {
+            if !is_left_out(entry) || !is_gitignore(index, entry) {
+                continue;
+            }
             let path = entry.path(index);
-            if let Some(id) = id(path)? {
-                found.push((id, path));
+            if !path
+                .to_str()
+                .is_ok_and(|path| within.touch(folder_of(path)))
+            {
+                continue;
+            }
+            let size = handle.object_size(entry.id)?.unwrap_or_default();
+            if size > MAX_GITIGNORE_BYTES {
+                left_out.insert(path.to_ascii_lowercase(), (path, size));
             }
         }
-        *folders = Some(found);
+        Ok(Gitignores {
+            workdir,
+            index,
+            left_out,
+            tracked: None,
+            looked: 0,
+        })
     }
-    let Some(here) = id(name.into())? else {
-        // Gone since the file was found in it: it cannot be told, so it is refused.
-        return Ok(Some(name.to_owned()));
-    };
-    for (_, path) in folders.iter().flatten().filter(|(id, _)| *id == here) {
-        // `.GitIgnore` is this file only where the disk ignores case. If not, it is judged for
-        // itself, as a listing does.
-        if path.ends_with(b".gitignore")
-            || matches!(gitignore_at(workdir, path)?, Gitignore::Size(size) if size > MAX_GITIGNORE_BYTES)
-        {
-            return Ok(Some(path.to_str_lossy().into_owned()));
+
+    /// Fails when the `.gitignore` in `folder` (`""` for the root) is tracked and over the
+    /// ceiling. An untracked one is the user's own file.
+    pub(super) fn check(&mut self, folder: &str) -> Result<(), Error> {
+        let name = if folder.is_empty() {
+            ".gitignore".to_owned()
+        } else {
+            format!("{folder}/.gitignore")
+        };
+        self.looked += 1;
+        let on_disk = std::fs::symlink_metadata(self.workdir.join(&name));
+        let (tracked, size) = match on_disk {
+            Ok(meta) if meta.is_file() => {
+                if meta.len() <= MAX_GITIGNORE_BYTES {
+                    return Ok(());
+                }
+                match self.tracked_as(&name)? {
+                    Some(tracked) => (tracked, meta.len()),
+                    None => return Ok(()),
+                }
+            }
+            // A FIFO, for one: gix would wait for someone to write to it.
+            Ok(meta) if !meta.is_dir() && !meta.is_symlink() => {
+                let why = "a .gitignore that is not a file; refusing to open it";
+                let source = std::io::Error::new(std::io::ErrorKind::InvalidInput, why);
+                return Err(gitignore_io(
+                    self.workdir,
+                    name.as_bytes().as_bstr(),
+                    source,
+                ));
+            }
+            _ => match self.left_out.get(&name.as_bytes().to_ascii_lowercase()) {
+                Some((tracked, size)) => {
+                    return Err(too_large(
+                        &tracked.to_str_lossy(),
+                        *size,
+                        MAX_GITIGNORE_BYTES,
+                    ));
+                }
+                None => return Ok(()),
+            },
+        };
+        // gix cannot read what this process may not open.
+        match gitignore_at(self.workdir, name.as_bytes().as_bstr())? {
+            Gitignore::Unreadable => Ok(()),
+            _ => Err(too_large(&tracked, size, MAX_GITIGNORE_BYTES)),
         }
     }
-    Ok(None)
+
+    /// The path the index has for the `.gitignore` found on disk at `name`; `None` when it is not
+    /// tracked.
+    ///
+    /// Folders are compared, not the files in them: git and editors replace a file, so looked at
+    /// twice it can be two files, while its folder stays.
+    fn tracked_as(&mut self, name: &str) -> Result<Option<String>, Error> {
+        if self.index.entry_index_by_path(name.into()).is_ok() {
+            return Ok(Some(name.to_owned()));
+        }
+        let workdir = self.workdir;
+        let id = |path: &BStr| folder_id(workdir, path).map_err(|e| gitignore_io(workdir, path, e));
+        if self.tracked.is_none() {
+            let mut found: HashMap<_, Vec<_>> = HashMap::new();
+            for entry in tracked_gitignores(self.index) {
+                let path = entry.path(self.index);
+                self.looked += 1;
+                if let Some(id) = id(path)? {
+                    found.entry(id).or_default().push(path);
+                }
+            }
+            self.tracked = Some(found);
+        }
+        self.looked += 1;
+        let Some(here) = id(name.into())? else {
+            // Gone since the file was found in it: it cannot be told, so it is refused.
+            return Ok(Some(name.to_owned()));
+        };
+        let same_folder = self.tracked.iter().filter_map(|tracked| tracked.get(&here));
+        for path in same_folder.flatten() {
+            // `.GitIgnore` is this file only where the disk ignores case. If not, it is judged for
+            // itself, as a listing does.
+            if path.ends_with(b".gitignore")
+                || matches!(gitignore_at(workdir, path)?, Gitignore::Size(size) if size > MAX_GITIGNORE_BYTES)
+            {
+                return Ok(Some(path.to_str_lossy().into_owned()));
+            }
+        }
+        Ok(None)
+    }
 }
 
 /// Tells folders apart on this disk, whatever name they are reached by.
@@ -546,8 +612,6 @@ type FolderId = PathBuf;
 
 /// The folder on disk that holds `path`; `None` when there is none, or it cannot be reached.
 fn folder_id(workdir: &Path, path: &BStr) -> std::io::Result<Option<FolderId>> {
-    #[cfg(all(test, unix))]
-    OPENS.with(|opens| opens.set(opens.get() + 1));
     let folder = path.rfind_byte(b'/').map_or(&b""[..], |i| &path[..i]);
     let Ok(folder) = gix::path::from_byte_slice(folder) else {
         return Ok(None);
@@ -667,14 +731,29 @@ fn hash_in_pieces(mut reader: impl Read, size: u64) -> std::io::Result<Option<Bl
 /// covers the length it had when it was opened, so a log that keeps growing still lists. One
 /// that got shorter is tried again, then reported as [`Error::ChangedSinceListed`].
 fn hash_regular_file(workdir: &Path, path: &str, max: u64) -> Result<Option<BlobId>, Error> {
+    hash_with(&mut Opener::new(workdir), path, max, true)
+}
+
+/// [`hash_regular_file`], opening through `opener`. Without `larger`, a file over `max` bytes is
+/// refused with [`Error::TooLarge`].
+pub(super) fn hash_with(
+    opener: &mut Opener<'_>,
+    path: &str,
+    max: u64,
+    larger: bool,
+) -> Result<Option<BlobId>, Error> {
+    let workdir = opener.workdir;
     let io = |source| Error::Io {
         path: workdir.join(path),
         source,
     };
     for _ in 0..HASH_ATTEMPTS {
-        let Some((file, size)) = open_beneath(workdir, path.as_bytes()).map_err(io)? else {
+        let Some((file, size)) = opener.open(path.as_bytes()).map_err(io)? else {
             return Ok(None);
         };
+        if size > max && !larger {
+            return Err(too_large(path, size, max));
+        }
         if size > max {
             if let Some(id) = hash_in_pieces(&file, size).map_err(io)? {
                 return Ok(Some(id));
@@ -710,82 +789,186 @@ fn read_regular_file(
     }
 }
 
-/// Opens `path` (relative, `/`-separated) under `workdir` one directory at a time, each step
-/// relative to the directory opened before it and refusing symbolic links (`O_NOFOLLOW`). The
-/// file itself is opened without blocking, so a FIFO cannot hang the read, and must be a
-/// regular file. Because each step opens from the previous step's descriptor rather than by
-/// name, swapping a directory below `workdir` for a symbolic link at any moment cannot lead
-/// outside `workdir`. `workdir` itself is opened by its (resolved) path, so the guarantee holds
-/// beneath it, not for a later change to `workdir` or a directory above it.
-/// `None` when the path is gone or is not a regular file reached without symbolic links;
-/// otherwise the file and its size.
-#[cfg(unix)]
+/// Opens `path` (relative, `/`-separated) under `workdir`: see [`Opener`].
 fn open_beneath(workdir: &Path, path: &[u8]) -> std::io::Result<Option<(std::fs::File, u64)>> {
-    use rustix::fs::{CWD, FileType, Mode, OFlags, fstat, openat};
+    Opener::new(workdir).open(path)
+}
+
+/// How many levels of directories an [`Opener`] keeps open, besides the last one it went into.
+#[cfg(unix)]
+const LEVELS_KEPT: usize = 32;
+
+/// Opens files under `workdir` one directory at a time, each step relative to the directory
+/// opened before it and refusing symbolic links (`O_NOFOLLOW`). The file itself is opened without
+/// blocking, so a FIFO cannot hang the read, and must be a regular file. Because each step opens
+/// from the previous step's descriptor rather than by name, swapping a directory below `workdir`
+/// for a symbolic link at any moment cannot lead outside `workdir`. `workdir` itself is opened by
+/// its (resolved) path, so the guarantee holds beneath it, not for a later change to `workdir` or
+/// a directory above it.
+///
+/// It stays in the directory of the last file, and keeps those above it open, so the next file
+/// near it takes fewer steps. That holds a directory as it was: use one for a short time.
+pub(super) struct Opener<'w> {
+    workdir: &'w Path,
+    /// How many files and directories were opened, or tried.
+    pub(super) opened: usize,
+    /// The directory it is in, under `workdir`; `""` for that itself.
+    #[cfg(unix)]
+    dir: Vec<u8>,
+    /// `workdir`, and the first directories on the way to `dir`, each with where it ends in `dir`.
+    #[cfg(unix)]
+    levels: Vec<(usize, std::os::fd::OwnedFd)>,
+    /// `dir`, when it is further down than `levels` go.
+    #[cfg(unix)]
+    deepest: Option<std::os::fd::OwnedFd>,
+}
+
+#[cfg(unix)]
+impl<'w> Opener<'w> {
+    pub(super) fn new(workdir: &'w Path) -> Self {
+        Opener {
+            workdir,
+            opened: 0,
+            dir: Vec::new(),
+            levels: Vec::new(),
+            deepest: None,
+        }
+    }
+
+    /// Opens the file at `path` (relative, `/`-separated). `None` when the path is gone or is not
+    /// a regular file reached without symbolic links; otherwise the file and its size.
+    pub(super) fn open(&mut self, path: &[u8]) -> std::io::Result<Option<(std::fs::File, u64)>> {
+        use rustix::fs::{FileType, Mode, OFlags, fstat, openat};
+
+        if path
+            .split(|b| *b == b'/')
+            .any(|part| matches!(part, b"" | b"." | b".."))
+        {
+            return Ok(None);
+        }
+        let (folder, name) = match path.rfind_byte(b'/') {
+            Some(i) => (&path[..i], &path[i + 1..]),
+            None => (&b""[..], path),
+        };
+        if !self.enter(folder)? {
+            return Ok(None);
+        }
+        let Some(dir) = self.here() else {
+            return Ok(None);
+        };
+        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        let file = openat(dir, name, flags, Mode::empty());
+        self.opened += 1;
+        let Some(fd) = unless_gone(file)? else {
+            return Ok(None);
+        };
+        let stat = fstat(&fd)?;
+        if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+            return Ok(None);
+        }
+        let size = u64::try_from(stat.st_size).unwrap_or(u64::MAX);
+        Ok(Some((std::fs::File::from(fd), size)))
+    }
+
+    /// The directory it is in.
+    fn here(&self) -> Option<&std::os::fd::OwnedFd> {
+        self.deepest
+            .as_ref()
+            .or_else(|| self.levels.last().map(|(_, fd)| fd))
+    }
+
+    /// Goes to `folder` from the nearest directory above it that is still open. False when a
+    /// directory on the way is gone or is not one.
+    fn enter(&mut self, folder: &[u8]) -> std::io::Result<bool> {
+        use rustix::fs::{CWD, Mode, OFlags, openat};
+
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+        if self.levels.is_empty() {
+            self.opened += 1;
+            match unless_gone(openat(CWD, self.workdir, flags, Mode::empty()))? {
+                Some(fd) => self.levels.push((0, fd)),
+                None => return Ok(false),
+            }
+        }
+        if !is_under(folder, &self.dir) {
+            self.deepest = None;
+            // The root is above everything, so it stays.
+            while let Some((end, _)) = self.levels.last() {
+                self.dir.truncate(*end);
+                if is_under(folder, &self.dir) {
+                    break;
+                }
+                self.levels.pop();
+            }
+        }
+        let flags = flags | OFlags::NOFOLLOW;
+        while self.dir.len() < folder.len() {
+            let from = self.dir.len() + usize::from(!self.dir.is_empty());
+            let part = &folder[from..];
+            let part = &part[..part.find_byte(b'/').unwrap_or(part.len())];
+            let Some(dir) = self.here() else {
+                return Ok(false);
+            };
+            let opened = openat(dir, part, flags, Mode::empty());
+            self.opened += 1;
+            let Some(fd) = unless_gone(opened)? else {
+                return Ok(false);
+            };
+            let end = from + part.len();
+            self.dir.clear();
+            self.dir.extend_from_slice(&folder[..end]);
+            if self.levels.len() <= LEVELS_KEPT {
+                self.levels.push((end, fd));
+            } else {
+                self.deepest = Some(fd);
+            }
+        }
+        Ok(true)
+    }
+}
+
+/// `None` for an error that means the entry is gone or has changed type: a link refused by
+/// `O_NOFOLLOW` (`ELOOP`, or `ENOTDIR` for a directory step), a socket (`ENXIO` on Linux,
+/// `EOPNOTSUPP` on macOS).
+#[cfg(unix)]
+fn unless_gone(
+    opened: rustix::io::Result<std::os::fd::OwnedFd>,
+) -> std::io::Result<Option<std::os::fd::OwnedFd>> {
     use rustix::io::Errno;
 
-    #[cfg(test)]
-    OPENS.with(|opens| opens.set(opens.get() + 1));
-    let parts: Vec<&[u8]> = path.split(|b| *b == b'/').collect();
-    let Some((last, parents)) = parts.split_last() else {
-        return Ok(None);
-    };
-    if parts.iter().any(|p| matches!(*p, b"" | b"." | b"..")) {
-        return Ok(None);
-    }
-    // Errors that mean the entry is gone or has changed type: a link refused by O_NOFOLLOW
-    // (ELOOP, or ENOTDIR for a directory step), a socket (ENXIO on Linux, EOPNOTSUPP on macOS).
-    let gone = |e: Errno| -> std::io::Result<Option<(std::fs::File, u64)>> {
-        if matches!(
-            e,
-            Errno::NOENT | Errno::LOOP | Errno::NOTDIR | Errno::NXIO | Errno::OPNOTSUPP
-        ) {
+    match opened {
+        Ok(fd) => Ok(Some(fd)),
+        Err(Errno::NOENT | Errno::LOOP | Errno::NOTDIR | Errno::NXIO | Errno::OPNOTSUPP) => {
             Ok(None)
-        } else {
-            Err(e.into())
         }
-    };
-    let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
-    let mut dir = match openat(CWD, workdir, dir_flags, Mode::empty()) {
-        Ok(fd) => fd,
-        Err(e) => return gone(e),
-    };
-    for part in parents {
-        dir = match openat(&dir, *part, dir_flags | OFlags::NOFOLLOW, Mode::empty()) {
-            Ok(fd) => fd,
-            Err(e) => return gone(e),
-        };
+        Err(e) => Err(e.into()),
     }
-    let file_flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
-    let fd = match openat(&dir, *last, file_flags, Mode::empty()) {
-        Ok(fd) => fd,
-        Err(e) => return gone(e),
-    };
-    let stat = fstat(&fd)?;
-    if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
-        return Ok(None);
-    }
-    let size = u64::try_from(stat.st_size).unwrap_or(u64::MAX);
-    Ok(Some((std::fs::File::from(fd), size)))
 }
 
 /// Without `openat`, a best effort: refuse a final symbolic link and non-regular files.
 /// Unproven, like everything on non-Unix platforms.
 #[cfg(not(unix))]
-fn open_beneath(workdir: &Path, path: &[u8]) -> std::io::Result<Option<(std::fs::File, u64)>> {
-    let Ok(path) = path.to_str() else {
-        return Ok(None);
-    };
-    let full = workdir.join(path);
-    match std::fs::symlink_metadata(&full) {
-        Ok(meta) if meta.file_type().is_file() => {
-            let file = std::fs::File::open(full)?;
-            let size = file.metadata()?.len();
-            Ok(Some((file, size)))
+impl<'w> Opener<'w> {
+    pub(super) fn new(workdir: &'w Path) -> Self {
+        Opener { workdir, opened: 0 }
+    }
+
+    pub(super) fn open(&mut self, path: &[u8]) -> std::io::Result<Option<(std::fs::File, u64)>> {
+        let Ok(path) = path.to_str() else {
+            return Ok(None);
+        };
+        self.opened += 1;
+        let full = self.workdir.join(path);
+        match std::fs::symlink_metadata(&full) {
+            Ok(meta) if meta.file_type().is_file() => {
+                let file = std::fs::File::open(full)?;
+                let size = file.metadata()?.len();
+                Ok(Some((file, size)))
+            }
+            Ok(_) => Ok(None),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
         }
-        Ok(_) => Ok(None),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e),
     }
 }
 
@@ -872,14 +1055,8 @@ fn sets_content_attribute(bytes: &[u8]) -> bool {
     false
 }
 
-#[cfg(all(test, unix))]
-thread_local! {
-    /// How often this thread called [`open_beneath`] or [`folder_id`].
-    static OPENS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     #![allow(
         clippy::disallowed_methods,
         reason = "the fixture is built with the git command line; the reader under test is not"
@@ -932,6 +1109,7 @@ mod tests {
         let mut disk = OnDisk {
             workdir: &dir,
             dir: String::new(),
+            looked: 0,
         };
         for (path, there) in [
             ("a/b/c/f", true),
@@ -957,11 +1135,91 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
+    /// An empty folder for one test, and `git` in it.
+    pub(in crate::git_reader) fn scratch(name: &str) -> (PathBuf, impl Fn(&[&str])) {
+        let dir = std::env::temp_dir().join(format!("arch-core-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let at = dir.clone();
+        let git = move |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&at)
+                .args(args)
+                .env_clear()
+                .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+                .env("HOME", &at)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+        };
+        (dir, git)
+    }
+
+    fn handle(dir: &Path) -> ReaderHandle {
+        crate::git_reader::GitReader::open_isolated(dir)
+            .unwrap()
+            .handle()
+    }
+
+    /// Going to a file far down, or to many files in one folder there, takes one step per level,
+    /// not one per level for each level or file.
     #[cfg(unix)]
     #[test]
-    fn a_lookup_opens_only_the_gitignores_above_it() {
-        let dir = std::env::temp_dir().join(format!("arch-core-lookup-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+    fn a_deep_folder_is_opened_once_per_level() {
+        const LEVELS: usize = 400;
+        let (dir, git) = scratch("deep");
+        git(&["init", "-q", "--object-format=sha1"]);
+        let deep = "d/".repeat(LEVELS);
+        std::fs::create_dir_all(dir.join(&deep)).unwrap();
+        // One in every folder on the way too, and one in the root.
+        for level in 0..=LEVELS {
+            std::fs::write(dir.join("d/".repeat(level)).join("f"), "f").unwrap();
+        }
+        let files: Vec<String> = (0..50).map(|i| format!("{deep}f{i}")).collect();
+        for file in &files {
+            std::fs::write(dir.join(file), "f").unwrap();
+        }
+        let handle = handle(&dir);
+
+        let mut disk = handle.on_disk().unwrap();
+        for file in &files {
+            assert_eq!(disk.look(file).unwrap(), (file.as_str(), There::File));
+        }
+        assert_eq!(disk.looked, LEVELS + files.len());
+        let found = handle.look_up(files.clone()).unwrap();
+        assert_eq!(found.files.len(), files.len());
+        // A `.gitignore` in the root and on each level.
+        assert_eq!(found.looked, LEVELS + 1);
+        let mut hashing = handle.hashing().unwrap();
+        for file in &files {
+            assert!(hashing.entry(file).unwrap().is_some());
+        }
+        assert_eq!(hashing.opened(), 1 + LEVELS + files.len());
+
+        // A file on each level, from the top down.
+        let mut hashing = handle.hashing().unwrap();
+        for level in 0..=LEVELS {
+            let path = "d/".repeat(level) + "f";
+            assert!(hashing.entry(&path).unwrap().is_some());
+        }
+        assert_eq!(hashing.opened(), 1 + LEVELS + LEVELS + 1);
+        // Back up to a level that was closed, and to one that stayed open.
+        let before = hashing.opened();
+        let up = |level: usize| "d/".repeat(level) + "f";
+        assert!(hashing.entry(&up(100)).unwrap().is_some());
+        assert_eq!(hashing.opened() - before, 100 - LEVELS_KEPT + 1);
+        assert!(hashing.entry(&up(10)).unwrap().is_some());
+        assert_eq!(hashing.opened() - before, 100 - LEVELS_KEPT + 2);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_lookup_looks_only_at_the_gitignores_above_it() {
+        let (dir, git) = scratch("lookup");
         let write = |path: &str, content: &[u8]| {
             let path = dir.join(path);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -973,38 +1231,24 @@ mod tests {
         for path in [".gitignore", "a/.gitignore", "a/b/.gitignore"] {
             write(path, b"*.tmp\n");
         }
-        for args in [&["init", "-q", "--object-format=sha1"][..], &["add", "-A"]] {
-            let out = std::process::Command::new("git")
-                .arg("-C")
-                .arg(&dir)
-                .args(args)
-                .env_clear()
-                .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-                .env("HOME", &dir)
-                .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                .env("GIT_CONFIG_NOSYSTEM", "1")
-                .output()
-                .unwrap();
-            assert!(out.status.success(), "git {args:?}: {out:?}");
-        }
-        let handle = crate::git_reader::GitReader::open_isolated(&dir)
-            .unwrap()
-            .handle();
-        let opens = |path: &str| {
+        git(&["init", "-q", "--object-format=sha1"]);
+        git(&["add", "-A"]);
+        let handle = handle(&dir);
+        let looked = |path: &str| {
             write(path, b"f");
-            let before = OPENS.get();
-            assert!(handle.worktree_entry(path).unwrap().is_some());
-            OPENS.get() - before
+            let found = handle.look_up(vec![path.to_owned()]).unwrap();
+            assert_eq!(found.files, [path]);
+            found.looked
         };
-        // The `.gitignore` in the root, in `a` and in `a/b`, then the file.
-        assert_eq!(opens("a/b/f"), 4);
+        // The `.gitignore` in the root, in `a` and in `a/b`.
+        assert_eq!(looked("a/b/f"), 3);
 
         // The folders of two large ones that are not tracked are compared with those of the 23
         // tracked ones, which are looked at once.
         let large = vec![b'#'; MAX_GITIGNORE_BYTES as usize + 1];
         write("c/.gitignore", &large);
         write("c/d/.gitignore", &large);
-        assert_eq!(opens("c/d/f"), 4 + 2 + 23);
+        assert_eq!(looked("c/d/f"), 3 + 2 + 23);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

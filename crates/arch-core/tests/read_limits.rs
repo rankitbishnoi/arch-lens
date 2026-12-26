@@ -717,6 +717,17 @@ fn a_lookup_is_refused_below_an_oversized_gitignore() {
     assert!(handle.worktree_entry("a/b/c/new.txt").unwrap().is_some());
 }
 
+/// Only the files looked up count towards the ceiling of a listing, not those beside them.
+#[test]
+fn a_lookup_does_not_count_what_is_beside_it() {
+    let dir = init("limits-lookup-beside");
+    for i in 0..100 {
+        write(&dir, &format!("beside{i:03}.txt"), "b");
+    }
+    let handle = open(&dir, ReadLimits::default().with_listing_bytes(64));
+    assert!(handle.worktree_entry("beside007.txt").unwrap().is_some());
+}
+
 /// git and editors save a file by renaming a new one over it. A lookup at that moment must not
 /// take a tracked `.gitignore` for the user's own.
 #[test]
