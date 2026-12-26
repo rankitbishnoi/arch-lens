@@ -26,6 +26,8 @@
 //!   `system.json`, and every parent that holds a change (see Diffs).
 //! - [`Query::validate`]: what in the `.arch` files does not hold: files that cannot be used, flow
 //!   steps and annotations whose node is not there (see Validation).
+//! - [`Query::check`]: a ticket's plan held against what its branch changed, together with that
+//!   validation (see Checks).
 //!
 //! Not here yet: lines between boxes, change counts below Level 1 and on pages, planned nodes on
 //! these screens, and groups under inferred build units. A diff does not cover calls yet.
@@ -299,6 +301,91 @@
 //! - With the working tree, the list is as it was last indexed and the `.arch` files as the first call
 //!   after that read them: index it again before validating.
 //!
+//! # Checks
+//!
+//! [`Query::check`] holds the plan of a ticket record against what changed since the base, and says
+//! what is planned and not built, and what is built and not planned. It decides nothing about what
+//! blocks.
+//!
+//! **What it is measured against.** [`check_inputs`] works out the default branch, the merge-base
+//! with it and the ticket's key; the caller indexes the base and the source, then checks. The answer
+//! repeats all of it, with who named the branch, because a branch can change `defaultBranch` or
+//! `tickets.keyPattern` for itself.
+//!
+//! **What changed** is what [`Query::diff`] says changed: definitions added, modified, removed or
+//! renamed, flows, annotations and the entries of `system.json`. Changed lines are not compared
+//! ([`LineCheck::NotCompared`]): an edit to a comment changes no definition, so it shows only as a
+//! changed file ([`Check::files`]). A file that could not be fully compared is there too, whatever it
+//! shows, since it may hold definitions that no pack could read.
+//!
+//! **Each plan entry** gets one [`PlanOutcome`], from whether each list holds its id and then from the
+//! diff:
+//!
+//! | Planned | At the base | At the source | Outcome |
+//! |---|---|---|---|
+//! | add | no | yes | built |
+//! | add | yes | yes, changed, or one more or one fewer copy | built another way |
+//! | add | yes | yes, the same | not built |
+//! | add | either | no | not built |
+//! | modify | yes | yes, changed, moved or with changes in it | built |
+//! | modify | yes | yes, one more or one fewer copy | built another way |
+//! | modify | yes | yes, the same | not built |
+//! | modify | no | yes | built another way |
+//! | modify | yes | no: renamed | built another way |
+//! | modify | yes | no | not built |
+//! | remove | yes | no: renamed | built if the plan adds the new id, else built another way |
+//! | remove | yes | no | built |
+//! | remove | either | yes | not built |
+//! | modify, remove | no | no | not built |
+//!
+//! It is unsure instead when the diff could not compare the definition, when an id that neither side
+//! has may be in a file that could not be read (as for a missing id, see Validation; and as there, the
+//! files it could not be held against are in [`Check::unread_sources`]), when a file may
+//! be missing from a sparse checkout, when one to remove is gone and the working tree has a new or
+//! changed file that was not indexed, and when the definition to modify is the same in a file that
+//! changed, since a line of it may have changed. An id that is still there is never removed, whatever
+//! else is unsure. A record has no list for renames, so the old id under `remove` with the new one
+//! under `add` is how a rename is planned; a rename from another id also builds one to add, and names
+//! both ([`PlanEntry::renamed`]). An id in two lists is judged once for each. Several files can declare
+//! one id: [`PlanEntry::places`] says where it changed. A new copy beside the one to add, or of an id
+//! that the base has, is listed as not planned, and so is a copy that went and was not to be removed.
+//! An edit to nothing but the annotation counts as a modification, and [`Happened::Annotated`] says so.
+//!
+//! A planned type is built when only something in it changed, but planning it does not cover its
+//! members: each is listed as not planned, with `under_planned` when the type was added, removed or
+//! renamed. Whether one is inside the other is told by their lines, so a member that lies wholly on
+//! the first or last line of its type is not marked. A relation in `system.json` has no id to plan, so
+//! it is listed too, marked when the plan names one of its ends.
+//!
+//! **Unassigned code** is a file that is new, or has a new definition, and that no container claims.
+//!
+//! **When it cannot do its job** it says so and still gives the validation: [`Comparison`] says that
+//! there is no base or that the diff was refused, and every entry is then unsure; [`TicketState`] says
+//! why there is no plan, and every change is then not planned. An error is only what gives no answer at
+//! all, such as a list that is not indexed. [`Check::complete`] is `false` whenever something was not
+//! compared, read or listed.
+//!
+//! **Bounds.** Each list stops at [`MAX_FINDINGS`], and all but the validation's together at
+//! [`MAX_VALIDATION_BYTES`], the plan first; [`Check::summary`] counts everything. The validation has
+//! its own room and is what [`Query::validate`] gives. Only past [`MAX_VALIDATION_READ_BYTES`] can the
+//! two differ in which files were looked at first, since the planned ids are looked for too.
+//!
+//! What it cannot tell:
+//!
+//! - Everything a diff cannot tell (see Diffs), and that an id was at the base only in a file that
+//!   could not be read there and has gone since: it is then not built, as one that never was.
+//! - A container is an entry of `system.json`: planning to modify it is not met by a change in its code.
+//! - An entry of `system.json` whose id does not start with `sys:`, `infra:` or `ext:` meets no plan: a
+//!   planned id with another start is taken for a definition's. A change to such an entry is listed.
+//! - A plan's own changes: the record is read at the source, where the branch may have edited it.
+//! - Bookkeeping, `approvers.json`, `config.json` and other tickets' records: changes in them are not
+//!   listed, and between two commits only count in [`Check::other_files`].
+//! - With the working tree: a file that the base has and no list held, such as one too large to index,
+//!   when it is deleted or replaced by a link, and any new link.
+//! - Whether the default branch is the right one when nobody named it: with no `HEAD` at `origin`, a
+//!   branch called `main` is taken for it. A caller that has to be sure names the branch.
+//! - With a shallow clone ([`CheckInputs::shallow`]), whether a newer merge-base was not fetched.
+//!
 //! # One snapshot per call
 //!
 //! Each call answers from one read transaction on its list (a diff from several, each checking
@@ -347,6 +434,7 @@
 //!
 //! [`IndexError::Rebuilt`]: crate::index::IndexError::Rebuilt
 
+mod check;
 mod claims;
 mod diff;
 mod meaning;
@@ -366,6 +454,12 @@ use crate::git_reader::{ReaderHandle, Source};
 use crate::index::{Index, IndexError, list_name};
 use crate::schema::{Annotation, FlowType, Infra, SystemEdge, SystemEntry};
 
+pub use check::{
+    BaseCommit, BranchFrom, Changed, Check, CheckInputs, CheckSummary, CheckedFile, Comparison,
+    DefaultBranch, Happened, KeyFrom, KeyPatternUsed, LineCheck, MisnamedRecord, PlanEntry,
+    PlanOutcome, PlanPart, PlanPlace, PlanRename, TicketKeyInput, TicketState, Unplanned, Unsure,
+    UnsureReason, check_inputs,
+};
 use claims::Claims;
 pub use diff::{
     AnnotationDiff, AnnotationField, BoxChanges, ChangeCounts, ChangedField, DeclaredChange,
@@ -1654,6 +1748,20 @@ impl<'a> Query<'a> {
         base: Option<&Source>,
     ) -> Result<Validation, QueryError> {
         self.answer_pair(source, base, validate::validate)
+    }
+
+    /// The plan of a ticket held against what changed at `source` since the base, with what
+    /// [`Query::validate`] says of the two. `inputs` is what [`check_inputs`] made for the same
+    /// source: when it found a base, index that commit as [`Source::Commit`] first, and `source`
+    /// again. See the module docs, Checks.
+    pub fn check(&mut self, source: &Source, inputs: &CheckInputs) -> Result<Check, QueryError> {
+        let base = match &inputs.base {
+            BaseCommit::Found { commit } => Some(Source::Commit(commit.parse()?)),
+            BaseCommit::Missing { .. } => None,
+        };
+        self.answer_pair(source, base.as_ref(), |q, pair| {
+            check::check(q, pair, inputs)
+        })
     }
 
     /// The flow with id `id` at `source`.

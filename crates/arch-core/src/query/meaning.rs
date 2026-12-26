@@ -10,8 +10,8 @@ use xxhash_rust::xxh3::Xxh3;
 use crate::git_reader::{BlobId, FileEntry, PathFilter, ReaderHandle, Source};
 use crate::meaning_write::MAX_FILE_BYTES;
 use crate::schema::{
-    Annotation, FileKind, Flow, MeaningFile, SchemaError, SystemFile, TicketKind, TicketRecord,
-    parse_file,
+    Annotation, ConfigFile, FileKind, Flow, MeaningFile, SchemaError, SystemFile, TicketKind,
+    TicketRecord, parse_file,
 };
 use crate::tickets::list::{NOT_UTF8, ReadBudget, list_tickets_within};
 use crate::tickets::{ListProblem, MAX_KEY_LEN, TICKETS_DIR};
@@ -19,7 +19,7 @@ use crate::tickets::{ListProblem, MAX_KEY_LEN, TICKETS_DIR};
 use super::{
     Capped, FileError, MAX_CONTAINER_ID_BYTES, MAX_ERROR_TEXT, MAX_MEANING_BYTES,
     MAX_MEANING_FILES, MAX_PATTERN_BYTES, MAX_PATTERNS, MAX_PROBLEMS, Problem, QueryError,
-    UNASSIGNED,
+    UNASSIGNED, cut,
 };
 
 /// Where `system.json` is.
@@ -53,6 +53,8 @@ pub(crate) struct Meaning {
     pub(crate) tickets: HashMap<String, TicketRecord>,
     /// For each node id a ticket plans to add, the tickets (one shared copy of each id), sorted.
     pub(crate) planned: HashMap<String, Vec<Arc<str>>>,
+    /// Every ticket record read whose id is not its file name, by path. None is in `tickets`.
+    pub(crate) misnamed: Vec<Misnamed>,
     /// Ids that `system.json` declares.
     pub(crate) system_ids: HashSet<String>,
     /// xxh3-64, in hex, of `system.json` as used (an empty one when it is missing or cannot be
@@ -87,6 +89,15 @@ pub(crate) struct Meaning {
     pub(crate) bytes: usize,
 }
 
+/// A ticket record whose id is not its file name.
+#[derive(Debug)]
+pub(crate) struct Misnamed {
+    /// The file.
+    pub(crate) path: String,
+    /// The first 100 characters of the id in it.
+    pub(crate) key: String,
+}
+
 /// A flow or module file's place in the order they are read in: flow files first, then module
 /// files, each in path order.
 pub(crate) type ReadAt = (bool, String);
@@ -118,7 +129,7 @@ fn file_problem(path: &str, message: impl Into<String>) -> Problem {
 
 /// `text`, or its start and an ellipsis when it is longer than [`MAX_ERROR_TEXT`]: an error can
 /// repeat a key or a value of nearly 1 MiB, three times over.
-fn shortened(mut text: String) -> String {
+pub(super) fn shortened(mut text: String) -> String {
     if text.len() > MAX_ERROR_TEXT {
         text.truncate(text.floor_char_boundary(MAX_ERROR_TEXT));
         text.push('…');
@@ -218,6 +229,30 @@ fn entries_in(
         .collect())
 }
 
+/// `.arch/config.json` at `source`: `None` when there is none, or what is wrong with it.
+pub(super) fn config(
+    handle: &ReaderHandle,
+    source: &Source,
+) -> Result<Option<Result<ConfigFile, FileError>>, QueryError> {
+    let top = handle.files_in_dir(source, ".arch")?.entries;
+    let Some(entry) = of_kind(&top, FileKind::Config).next() else {
+        return Ok(None);
+    };
+    let mut budget = ReadBudget::new(1, MAX_MEANING_BYTES);
+    let read = read_file(
+        handle,
+        entry,
+        FileKind::Config,
+        &mut budget,
+        &mut Xxh3::new(),
+    );
+    Ok(Some(match read {
+        Ok(MeaningFile::Config(config)) => Ok(config),
+        Ok(_) => unreachable!("a config file parsed as another kind"),
+        Err(broken) => Err(broken.1),
+    }))
+}
+
 /// The most meaning files read: [`MAX_MEANING_FILES`], or less in tests.
 fn max_files() -> usize {
     #[cfg(test)]
@@ -302,6 +337,12 @@ impl Meaning {
 
         let listing = list_tickets_within(handle, source, &mut budget)?;
         for problem in listing.problems {
+            if let ListProblem::IdMismatch { path, id } = &problem {
+                m.misnamed.push(Misnamed {
+                    path: path.clone(),
+                    key: cut(id),
+                });
+            }
             match problem {
                 ListProblem::Schema(e) => {
                     let path = e.file.to_string_lossy().into_owned();
@@ -369,6 +410,10 @@ impl Meaning {
         m.bytes = budget.spent
             + m.unusable.iter().map(String::len).sum::<usize>()
             + m.file_errors.iter().map(FileError::bytes).sum::<usize>()
+            + m.misnamed
+                .iter()
+                .map(|r| r.path.len() + r.key.len())
+                .sum::<usize>()
             + m.kept_apart();
         Ok(m)
     }

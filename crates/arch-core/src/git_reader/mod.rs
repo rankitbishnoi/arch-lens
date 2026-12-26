@@ -226,8 +226,8 @@ pub enum LineChanges {
     /// Changed line ranges, in order. An added file is one hunk `0..0` → `0..n`, a deleted file
     /// `0..n` → `0..0`.
     Text(Vec<Hunk>),
-    /// One side looks binary (a NUL byte in its first 8,000 bytes, as git decides). Treat the
-    /// whole file as changed.
+    /// One side looks binary (a NUL byte in its first 8,000 bytes, as git decides). Which lines
+    /// changed is not known.
     Binary,
     /// Working out the ranges would take too much work, so they are not known. The hunk covers
     /// every line of both sides, as if all of them had changed; it is not what git would report.

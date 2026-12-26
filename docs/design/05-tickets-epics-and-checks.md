@@ -42,14 +42,16 @@ Runs via `arch-lens validate`, the MCP `arch_validate` tool, and in CI.
 Inputs:
 - base = merge-base of the branch with the default branch
 - the ticket record's plan
-- the actual change: generated diff (base → HEAD) of nodes whose line ranges intersect the git
-  diff, plus meaning-layer changes
+- the actual change: what the diff engine says was added, modified, removed or renamed since the base,
+  in code and in the meaning layer (decision log 37)
 
 The git diff's line ranges come from the same Myers diff, with the same slider heuristic, that
 `git diff` uses. Each hunk has a base-side and a head-side range, 0-based and half-open; a pure
 insertion has an empty base range and a pure deletion an empty head range. Head-side ranges are
-intersected with nodes at HEAD, base-side ranges with nodes at the base. A binary file counts as
-wholly changed. Decided 2026-12-11.
+intersected with nodes at HEAD, base-side ranges with nodes at the base. Decided 2026-12-11. Changed
+lines only add a weaker "touched" for a node the diff engine finds the same, such as one with an edited
+comment. A binary file is listed as not compared, and marks no node (decided 2026-12-24; until then it
+counted as wholly changed). **Changed lines are not part of the check yet**, and its report says so.
 
 Report sections:
 
@@ -66,10 +68,12 @@ Report sections:
 ### What validation reports
 
 `Query::validate` in `arch-core` gives the three findings that need no plan: broken flow steps,
-orphaned meaning and schema errors. The other findings, the command and the MCP tool come later.
+orphaned meaning and schema errors. `Query::check`, below, adds the others. The command and the MCP
+tool come later.
 
 - **Base.** The caller works out the merge-base with the default branch and indexes it. For
-  uncommitted work on the default branch that is `HEAD`. The base is only used to name the new ID of
+  uncommitted work on the default branch that is `HEAD`, once its commits are pushed: `origin`'s
+  branch comes before the local one. The base is only used to name the new ID of
   a renamed node, and only when something is missing.
 - **Without a base** the report is complete except for new IDs, and says so. When the comparison is
   refused because it is too large, the report says why and still lists the rest.
@@ -83,14 +87,64 @@ orphaned meaning and schema errors. The other findings, the command and the MCP 
 - **Length.** The first 5,000 findings of each kind, within 16 MiB, with exact totals. Files with
   errors take at most half of the 16 MiB, so they never hide every broken step. A check decides on
   the totals.
-- The report does not say what blocks. That is for `strictness`, below, and whether a finding in
-  doubt blocks is not decided yet.
+- The report does not say what blocks. That is for `strictness`, below.
+
+### What the check reports
+
+`Query::check` returns the plan with what became of each entry, what changed that the plan does not
+name, unassigned code, misnamed ticket records and the validation report, in one answer.
+
+- **Default branch.** The caller's, else `defaultBranch` in `config.json`, else `origin`'s `HEAD`,
+  `main` or `master`. Each name is looked up at `origin` before the local branches, so a stale local
+  `main` does not make other people's merged work look unplanned. The report names the branch and who
+  chose it, because a branch can set `defaultBranch` to itself; CI should pass the branch. A merge-base
+  found in a shallow clone is used, and the report says that the clone is shallow.
+- **Ticket.** The caller's key, else the one in the branch name. CI checks out a commit and not a
+  branch, so it has to pass the key. The report also gives the key pattern and whether `config.json` set
+  it, because a branch can change it and so have no key.
+- **Each plan entry** is *built*, *built another way*, *not built* or *unsure*. A node to modify that got
+  a new ID is built another way, with both IDs. A rename is planned as `remove` of the old ID with `add`
+  of the new one. Removing an ID that never was, or one of two copies, is not built.
+- **Planning a class does not cover its members.** Each changed member that is not planned by name is
+  listed, marked as under the class when the class is new, removed or renamed. The class itself counts
+  as built when only its methods changed.
+- **Several files with one ID.** An entry says where the ID changed. A new copy beside the one to add, or
+  of an ID the base has, is listed as not planned, and so is a copy that went and was not to be removed.
+- **Entries of `system.json`** are planned by an ID that starts with `sys:`, `infra:` or `ext:`. A planned ID
+  with another start is taken for a definition's, so a container called `orders` meets no plan.
+- **Annotations.** An edit to nothing but a node's annotation counts as modifying it, and the entry says
+  that it was only that.
+- **A file that could not be fully read** is listed in doubt even when its planned nodes were built,
+  because it may hold more than the check can see.
+- **A relation in `system.json`** has no ID, so no plan can name it. A changed one is listed, marked when
+  the plan names one of its ends.
+- **Unsure** covers what the diff cannot compare, an ID that may be in a file that could not be read, a
+  file that a sparse checkout left out, and, until changed lines are compared, a node to modify that is
+  the same in a file that changed.
+- **No base, or a refused diff:** every entry is unsure, and the validation report is still there.
+- **No usable plan:** the report says why (no key, no record, no plan or an empty one, an epic, a broken
+  record, a record that was not read), and every change counts as not planned.
+- **Misnamed ticket record:** one whose key is not its file name is listed as a warning and never used.
+  A ticket's status is never read.
+- **Complete** is false whenever something was not compared, not read or not listed.
 
 The reviewer agent reads the report through MCP and explains it to the developer, who reviews the
 architecture change rather than the raw diff. A "test suite" view of the same data: the plan is
 the expectation, the PR is the actual, every finding is a failed assertion.
 
 **Strictness (owner decision):** `config.json` `strictness` is `onboarding` (only schema errors
-block) for a new repo, and `strict` once the onboarding playbook has emptied Unassigned. In
-`strict`, every finding blocks except unassigned code and built-not-planned, which warn.
+block) for a new repo, and `strict` once the onboarding playbook has emptied Unassigned.
 Per-finding overrides are allowed. A blocking finding gives a non-zero exit code.
+
+| Finding | `onboarding` | `strict` |
+|---|---|---|
+| Schema error | blocks | blocks |
+| Planned, not built | warns | blocks |
+| Broken flow step, orphaned meaning | warns | blocks |
+| Unauthorised approval (enforcement on) | warns | blocks |
+| What the check cannot tell: a finding in doubt or unsure, a refused diff, no base, a known key without a usable plan | warns | blocks |
+| Built another way than planned | warns | warns |
+| Built, not planned | warns | warns |
+| Unassigned code | warns | warns |
+| Misnamed ticket record | warns | warns |
+| No ticket key at all | warns | warns |

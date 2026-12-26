@@ -10,8 +10,8 @@
 mod support;
 
 use arch_core::query::{
-    Diff, FlowSlice, GroupScreen, Level1, MembersScreen, Page, ScreenRef, SearchResults, Snapshots,
-    TicketNodes, Validation,
+    Check, Diff, FlowSlice, GroupScreen, Level1, MembersScreen, Page, ScreenRef, SearchResults,
+    Snapshots, TicketNodes, Validation,
 };
 use serde_json::Value;
 use support::index::branch;
@@ -173,6 +173,10 @@ fn schemas_have_no_snake_case_properties() {
         (
             "Validation",
             serde_json::to_value(schemars::schema_for!(Validation)).unwrap(),
+        ),
+        (
+            "Check",
+            serde_json::to_value(schemars::schema_for!(Check)).unwrap(),
         ),
         (
             "ScreenRef",

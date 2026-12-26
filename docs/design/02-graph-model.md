@@ -124,7 +124,8 @@ A flow step pointing at a node that does not exist is drawn as a red dashed plac
 canvas (decided, decision log 26). Validation lists it as a broken step, with the ID that is
 missing. If the node was renamed since the base, it names the new ID. If the node may be in a file
 that could not be read, it says that the step is in doubt (decision log 35). See 05 · Tickets, Epics
-and the Plan-vs-PR Check, "What validation reports".
+and the Plan-vs-PR Check, "What validation reports". What a plan-vs-PR check makes of a diff is in the
+same page, "What the check reports".
 
 ## Diff semantics
 

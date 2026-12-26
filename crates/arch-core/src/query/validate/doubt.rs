@@ -27,7 +27,7 @@ use super::super::{Pair, Query, QueryError};
 use super::{DoubtReason, MAX_VALIDATION_READ_BYTES};
 
 /// Why an id may be there all the same, and the file behind it.
-pub(super) type Unsure = (DoubtReason, Arc<str>);
+pub(in crate::query) type Unsure = (DoubtReason, Arc<str>);
 
 /// The stored files looked at in one read transaction.
 const BATCH_FILES: usize = 64;
@@ -47,21 +47,22 @@ fn read_limit() -> usize {
 
 /// What the files that could not be fully read leave open.
 #[derive(Debug, Default)]
-pub(super) struct Doubts {
-    /// For each missing id, in their order.
-    pub(super) of: Vec<Option<Unsure>>,
-    /// Every file that was not fully read, by path.
-    pub(super) unread: Vec<Unread>,
+pub(in crate::query) struct Doubts {
+    /// For each id asked about, in their order.
+    pub(in crate::query) of: Vec<Option<Unsure>>,
+    /// Every file that was not fully read, by path. When no id was asked about, only those that the
+    /// list lacks.
+    pub(in crate::query) unread: Vec<Unread>,
     /// Files not looked at because the limit was reached.
-    pub(super) unchecked: u64,
+    pub(in crate::query) unchecked: u64,
 }
 
 /// A file that was not fully read.
 #[derive(Debug)]
-pub(super) struct Unread {
+pub(in crate::query) struct Unread {
     place: Place,
-    pub(super) path: String,
-    pub(super) reason: NotComparable,
+    pub(in crate::query) path: String,
+    pub(in crate::query) reason: NotComparable,
 }
 
 /// Where a path comes among all of them, in path order: comparing two paths by it never reads them,
@@ -226,9 +227,9 @@ struct Walked {
 }
 
 impl Doubts {
-    /// Looks through the source and the list of `pair` for files that may hold one of `ids`. `None`
-    /// when a list has moved.
-    pub(super) fn find(
+    /// Looks through the source and the list of `pair` for files that may hold one of `ids`. With no
+    /// id, only the paths are compared and no stored file is read. `None` when a list has moved.
+    pub(in crate::query) fn find(
         q: &mut Query<'_>,
         pair: &Pair,
         ids: &[&str],
@@ -266,6 +267,10 @@ impl Doubts {
                 path: path.clone(),
                 reason: NotComparable::NotIndexed,
             });
+        }
+
+        if ids.is_empty() {
+            return Ok(Some(out));
         }
 
         // All of them are looked at, since a problem can also make a file's namespace read wrong. Those

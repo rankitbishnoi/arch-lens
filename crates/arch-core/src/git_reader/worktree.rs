@@ -8,7 +8,9 @@ use gix::dir::entry::{Kind, Status};
 use gix::dir::walk::EmissionMode;
 
 use super::limits::{ENTRY_BYTES, MAX_GITIGNORE_BYTES};
-use super::{BlobId, Error, FileEntry, FileList, Origin, Oversized, PathFilter, ReaderHandle};
+use super::{
+    BlobId, CommitId, Error, FileEntry, FileList, Origin, Oversized, PathFilter, ReaderHandle,
+};
 
 /// How much of a file over the ceiling is held at a time while it is hashed.
 const HASH_PIECE_BYTES: usize = 64 << 10;
@@ -268,6 +270,27 @@ impl ReaderHandle {
     /// The paths of [`Self::worktree_files`] with every file let through, none of them opened.
     pub(crate) fn worktree_paths(&self) -> Result<(Vec<String>, usize), Error> {
         self.walk_paths(Vec::new(), &PathFilter::all(), None)
+    }
+
+    /// For each of `paths`, whether the working-tree file there has the content that `commit` holds at
+    /// that path: `None` when it holds none. `false` for one that cannot be read. Hashes each file that
+    /// `commit` holds.
+    pub(crate) fn same_as_commit(
+        &self,
+        commit: CommitId,
+        paths: &[&str],
+    ) -> Result<Vec<Option<bool>>, Error> {
+        let workdir = self.workdir()?;
+        let held = self.tree_files(commit, &PathFilter::all())?.entries;
+        Ok(paths
+            .iter()
+            .map(|&path| {
+                let at = held.binary_search_by(|e| e.path.as_str().cmp(path));
+                let at = at.ok()?;
+                let id = hash_regular_file(workdir, path, self.limits.file_bytes);
+                Some(matches!(id, Ok(Some(id)) if id == held[at].id))
+            })
+            .collect())
     }
 
     /// The working-tree files directly in `dir` (repository-relative, no trailing `/`), by the

@@ -158,6 +158,14 @@ All notable changes to ArchLens are recorded here. The format follows
   not be fully read is marked as in doubt, with the file. Not every such case can be told, so the
   report also lists every source file that was not fully read. It lists the first 5,000 findings of
   each kind, with exact totals. No command runs it yet.
+- `arch-core` compares a ticket's plan with what its branch changed since the merge-base
+  (`Query::check`, with `check_inputs` to find the default branch, the base and the ticket key). Each
+  planned node and flow is reported as built, built another way (with both ids after a rename), not
+  built or unsure, and each change the plan does not name is listed. It also lists new code that no
+  container claims and ticket records whose key is not their file name, and carries the validation
+  report. It works on a branch, a commit or `WORKTREE`. When there is no base, no usable plan, or the
+  diff is refused, it says so. Changed lines are not compared yet, so an edited comment shows only as
+  a changed file. No command runs it yet.
 - `arch-core` stores each file's imports and call sites, and can join them to the definitions of a
   branch, commit or `WORKTREE` with `Index::call_edges`, each edge labelled `resolved` or
   `guessed` with the lines of each, through a hook each language pack can implement. The
