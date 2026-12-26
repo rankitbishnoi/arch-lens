@@ -1,8 +1,10 @@
 //! Checking the whole index: SQLite's integrity check and the text-search table's own, under
 //! the indexing lock held shared, so no indexing checkpoint ever runs beside the check's read.
 
-use rusqlite::TransactionBehavior;
+use rusqlite::{Connection, TransactionBehavior};
 
+use super::call_names::CallNames;
+use super::encode::Bad;
 use super::generations::{lock_indexing, lock_indexing_shared};
 use super::{CheckOutcome, Index, IndexError, MOVED, REMOVED, Refresh};
 
@@ -12,8 +14,54 @@ const FTS_ATTEMPTS: usize = 2;
 /// SQLite's primary code `SQLITE_BUSY`.
 const BUSY: i32 = 5;
 
+/// The number of some (name, file) pairs and a sum over them that does not depend on their
+/// order.
+#[derive(Default, PartialEq, Eq)]
+struct Digest(u64, u64);
+
+impl Digest {
+    fn add(&mut self, h: i64, blob_id: i64) {
+        let pair = [h.to_le_bytes(), blob_id.to_le_bytes()].concat();
+        self.0 += 1;
+        self.1 = self.1.wrapping_add(xxhash_rust::xxh3::xxh3_64(&pair));
+    }
+}
+
+/// The rows of the table of names.
+fn rows_digest(conn: &Connection) -> Result<Digest, IndexError> {
+    let mut out = Digest::default();
+    let mut stmt = conn.prepare("SELECT h, blob_id FROM call_names")?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        out.add(
+            row.get(0).map_err(super::typed)?,
+            row.get(1).map_err(super::typed)?,
+        );
+    }
+    Ok(out)
+}
+
+/// The rows that table should have, from the stored files' own lists.
+fn lists_digest(conn: &Connection) -> Result<Digest, IndexError> {
+    let mut out = Digest::default();
+    let mut stmt = conn.prepare("SELECT blob_id, call_names FROM blobs")?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let blob_id: i64 = row.get(0).map_err(super::typed)?;
+        let list: Vec<u8> = row.get(1).map_err(super::typed)?;
+        let names = CallNames::decode(&list).map_err(|Bad(what)| IndexError::Damaged {
+            message: format!("stored file {blob_id}: {what}"),
+        })?;
+        for &h in names.rows() {
+            out.add(h, blob_id);
+        }
+    }
+    Ok(out)
+}
+
 impl Index {
-    /// Checks the whole index: SQLite's `integrity_check`, then the text-search table's own
+    /// Checks the whole index: SQLite's `integrity_check`, then that the table of
+    /// names holds just what each stored file calls, then the text-search table's own
     /// integrity check. Blocks for as long as both take (seconds for a large index), so run it
     /// on a thread of its own, with its own `Index`, once the start-up indexing is done.
     ///
@@ -86,11 +134,19 @@ impl Index {
                 .query_map([], |r| r.get(0))?
                 .collect::<Result<_, _>>()
                 .map_err(super::typed)?;
+            // The rows of `call_names` have no checksum, and a missing one would hide a caller.
+            let (rows_sum, lists_sum) = (rows_digest(&tx)?, lists_digest(&tx)?);
             tx.commit()?;
             if rows != ["ok"] {
                 let found: Vec<String> = rows.into_iter().take(3).collect();
                 return Err(IndexError::Damaged {
                     message: format!("SQLite's integrity check: {}", found.join("; ")),
+                });
+            }
+            if rows_sum != lists_sum {
+                return Err(IndexError::Damaged {
+                    message: "the table of names does not hold what the stored files call"
+                        .to_owned(),
                 });
             }
         }

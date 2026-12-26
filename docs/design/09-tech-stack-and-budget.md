@@ -603,18 +603,18 @@ The store in `arch_core::index`, as the owner decided it on 2026-12-18 (decision
   of the canonical common git directory, so linked worktrees share one index. Folders are created
   with mode 0700, and a repository's folder that anyone else can read, write or enter is refused,
   since what is stored there is served as the repository's contents.
-- **Files:** `index-v3.current` holds the number of the live generation; `index-v3-g<N>.sqlite`
+- **Files:** `index-v4.current` holds the number of the live generation; `index-v4-g<N>.sqlite`
   (with its `-wal` and `-shm`) is generation N. Every call re-reads the pointer and moves to the
-  generation it names. A process holds a shared lock on `index-v3-g<N>.lock` while it has
-  generation N open, so a generation can be deleted only when no process has it. `v3` is the
+  generation it names. A process holds a shared lock on `index-v4-g<N>.lock` while it has
+  generation N open, so a generation can be deleted only when no process has it. `v4` is the
   version of the tables, so binaries with different versions never share a file. Version 2
   (2026-12-20) added the summary columns and list versions below; version 3 (2026-12-23) adds
   room for each call site's argument types, and whether other code, such as Lombok, may add members
-  to a type (extraction format 2). The first run after an upgrade indexes
-  every file again, and `cache clean` leaves the older versions' files (`index-v2-*`, including
-  `index-v2.indexing.lock`, and `index-v1-*`), which can be deleted by hand once no older binary
+  to a type (extraction format 2); version 4 (2026-12-25) adds the names each file calls. The first run after an upgrade indexes
+  every file again, and `cache clean` leaves the older versions' files (`index-v3-*`, including
+  `index-v3.indexing.lock`, `index-v2-*` and `index-v1-*`), which can be deleted by hand once no older binary
   runs.
-- **One indexer:** an indexing run holds an exclusive lock on `index-v3.indexing.lock` from before its
+- **One indexer:** an indexing run holds an exclusive lock on `index-v4.indexing.lock` from before its
   first lookup to its last write; a second run waits, with no time limit, then finds the first
   one's results. The pointer is written only under that lock, so it never moves during a run, and
   a generation's file is created, with its tables checkpointed into it, before the pointer names
@@ -629,7 +629,9 @@ The store in `arch_core::index`, as the owner decided it on 2026-12-18 (decision
   which cannot see edits to files no pack claims (from a counter that restarts in a new
   generation); one row per (list, path); and the
   FTS5 table (`prefix='2 3'`, contentless with delete) over each definition's id and label split
-  into words.
+  into words; and one row per (name, file) for the names a file calls, each an xxh3-64 of the label
+  its target has, sorted by name. The file's own row holds the same hashes, under its checksum. A
+  file that calls more than 4,096 names has one row that stands for every name.
 - **Checksum:** xxh3-64 over the blob row's fields (the blob id included) and every definition
   row in order, each field with its length, seeded from the first 8 bytes of the blob id.
   Checked the first time a connection reads the blob; a mismatch is reported as damage. It
@@ -936,6 +938,51 @@ were not fully read. The two share one search.
 
 **Not measured:** Linux; a quiet machine; real Java repositories. Changed lines are not compared yet, so
 their cost is not in these figures.
+
+### Callers (measured 2026-12-26)
+
+`Index::callers` for 1,500 methods and constructors spread over each corpus, every page of each
+answer, release build as shipped, on the machine above. "Read before" is the same 1,500 again on the
+same connection. Times in ms.
+
+- **Java, 1M:** spring-framework copied 11 times under other package names: 102,333 files, 1,243,088
+  definitions, about 1.7 million (name, file) rows. `crates/arch-lang-java/tests/callers.rs::callers_timed`. Load average
+  14 before and 8 after.
+- **Toy, 1M:** 50,000 files, 1,000,001 definitions, with names called as often as in
+  spring-framework. `crates/arch-core/tests/query_bench.rs::callers_at_scale`. Load average 14
+  before and 18 after.
+- **Java, one copy:** spring-framework, 9,303 files.
+
+| Corpus | Whole answer, first reads: p50 / p90 / p99 / max | Read before | One page, read before: p99 / max | Pages |
+|---|---|---|---|---|
+| Java, 1M | 3.8 / 159 / 1678 / 3556 | 4.2 / 178 / 1863 / 3951 | 209 / 264 | 2,270 |
+| Toy, 1M | 5.9 / 54.1 / 846 / 2737 | 5.7 / 56.2 / 782 / 2699 | 216 / 290 | 1,749 |
+| Java, one copy | 0.6 / 17 / 157 / 336 | 0.6 / 16 / 150 / 310 | 120 / 144 | 1,522 |
+
+The machine was busy with other builds; a quieter run the day before gave 3.6 / 150 for the Java corpus and
+151 for one page.
+
+Target until there is a budget for queries: the whole answer under 50 ms at p50 and 300 ms at p90,
+and any one page under 300 ms at p99, on a connection that has read the files before. Met. No page cut
+a file short.
+
+- **Slowest:** names that thousands of files call, such as `get` and `toString`: 2,000 to 28,000
+  files in the Java corpus, so 3 to 29 pages. Over half the time goes into loading the files.
+- **Size:** the table takes 31 MiB of 1,340 in the Java corpus and 18 of 581 in the toy one, and the
+  files' own lists 13 and 8.
+- **Indexing:** storing the names took 6.1 s of the writer's time for the Java corpus, whose whole
+  index took 94 s. spring-framework alone takes 4.4 s.
+- **Checking:** `Index::check` over the toy corpus, the table of names included, took 6.5 s.
+- **WAL:** at most 14.6 MiB while the toy corpus was indexed. One more file with 4,096 names, the most
+  one file stores, wrote 8.0 MiB into that index. Rows land at random: a row costs up to a page as the
+  table grows, and four where it splits a full page, so about 64 MiB at most for one file. A first cap of
+  16,384 names let a crafted table and file write 258 MiB, so it was lowered in review; the most names
+  measured in a real file is 356.
+- **Crafted repositories:** paths of megabytes make a page slow, because SQLite reads each whole as it
+  passes it. Eight paths of 1 MB in a list of 20,000 callers: 2.7 s a page; of 6 MB: 21 s.
+
+**Not measured:** Linux; other real projects of this size; many files that call more than 4,096
+names.
 
 ## Resource budget (revised)
 

@@ -3,20 +3,23 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use rusqlite::{Connection, OptionalExtension as _, params};
 
 use crate::extract::{
-    CallLabel, CallSite, Definition, FileExtraction, LanguagePack, PackRegistry, Stop, Symbol,
-    Symbols,
+    CallLabel, CallLinker, CallSite, Definition, FileExtraction, LanguagePack, PackRegistry, Stop,
+    Symbol, Symbols,
 };
 
+use super::call_names::CallNames;
 use super::query::{Blobs, check_key, keys_where};
 use super::schema::POSITION_BITS;
 use super::store::Checked;
-use super::{CallEdge, CallEdges, IndexError, StoredOutcome, lists};
+use super::{CallEdge, CallEdges, Caller, IndexError, StoredOutcome, lists};
 
-/// The limits on one file's join ([`Index::call_edges`](super::Index::call_edges)).
+/// The limits on one file's join ([`Index::call_edges`](super::Index::call_edges)), and on those
+/// of one page of callers together ([`Index::callers`](super::Index::callers)).
 ///
 /// Not bounded: SQLite's own work to find a key. Ids and labels of megabytes, which only a
 /// crafted index file holds, are read whole at each step of the search, so each lookup can take
@@ -88,9 +91,9 @@ const FIRST_LINE_BYTES: u64 = 64;
 const LINE_BYTES: u64 = 16;
 
 /// The list's definitions, looked up within one read transaction and within the limits.
-struct ListSymbols<'c> {
+pub(super) struct ListSymbols<'c> {
     conn: &'c Connection,
-    blobs: Blobs<'c>,
+    pub(super) blobs: Blobs<'c>,
     ref_id: i64,
     limits: JoinLimits,
     lookups: usize,
@@ -102,14 +105,17 @@ struct ListSymbols<'c> {
     scanned_bytes: u64,
     truncated: bool,
     stopped: bool,
-    error: Option<IndexError>,
+    /// Whether the stop is for one lookup that found too much, which the next file need not
+    /// make, rather than for a limit all lookups share.
+    one_lookup: bool,
+    pub(super) error: Option<IndexError>,
     by_id: HashMap<String, Answer>,
     children: HashMap<(String, String), Answer>,
     by_label: HashMap<(String, usize), Answer>,
 }
 
 impl<'c> ListSymbols<'c> {
-    fn new(
+    pub(super) fn new(
         conn: &'c Connection,
         checked: &'c mut Checked,
         ref_id: i64,
@@ -129,6 +135,7 @@ impl<'c> ListSymbols<'c> {
             scanned_bytes: 0,
             truncated: false,
             stopped: false,
+            one_lookup: false,
             error: None,
             by_id: HashMap::new(),
             children: HashMap::new(),
@@ -149,6 +156,23 @@ impl<'c> ListSymbols<'c> {
             None => self.truncated = true,
         }
         Stop
+    }
+
+    /// Ends the join of this file: one lookup found more definitions than a lookup may.
+    fn stop_wide(&mut self) -> Stop {
+        self.one_lookup = true;
+        self.stop(None)
+    }
+
+    /// Goes on to another file after [`stop_wide`](Self::stop_wide). Returns whether it can:
+    /// after any other stop, the limits are spent.
+    pub(super) fn resume(&mut self) -> bool {
+        if self.stopped && self.one_lookup && self.error.is_none() {
+            self.stopped = false;
+            self.truncated = false;
+            self.one_lookup = false;
+        }
+        !self.stopped
     }
 
     /// Counts one lookup that goes to the index.
@@ -174,7 +198,7 @@ impl<'c> ListSymbols<'c> {
 
     /// Counts `len` bytes of text about to be worked through. A lookup's key is counted before
     /// it is looked for, so even a lookup that finds nothing costs what its key does.
-    fn work(&mut self, len: usize) -> Result<(), Stop> {
+    pub(super) fn work(&mut self, len: usize) -> Result<(), Stop> {
         if self.stopped {
             return Err(Stop);
         }
@@ -199,12 +223,12 @@ impl<'c> ListSymbols<'c> {
     }
 
     /// Notes the joined file as loaded, without counting it: its pack's limits bound it.
-    fn joined(&mut self, blob_id: i64) {
+    pub(super) fn joined(&mut self, blob_id: i64) {
         self.loaded.insert(blob_id);
     }
 
     /// Loads stored file `blob_id`, counting it the first time.
-    fn load(&mut self, blob_id: i64) -> Result<(), Stop> {
+    pub(super) fn load(&mut self, blob_id: i64) -> Result<(), Stop> {
         if self.loaded.contains(&blob_id) {
             return Ok(());
         }
@@ -214,7 +238,8 @@ impl<'c> ListSymbols<'c> {
                     StoredOutcome::Extracted(x) => memory(x),
                     StoredOutcome::Failed(e) => e.message.len() as u64 + 64,
                 };
-                outcome + (loaded.hash.len() + loaded.pack.len()) as u64
+                let names = loaded.names.rows().len() * CallNames::ENTRY;
+                outcome + (loaded.hash.len() + loaded.pack.len() + names) as u64
             }
             Err(e) => return Err(self.stop(Some(e))),
         };
@@ -281,7 +306,7 @@ impl<'c> ListSymbols<'c> {
         };
         if keys.len() > limit {
             if !cut {
-                return Err(self.stop(None));
+                return Err(self.stop_wide());
             }
             keys.truncate(limit);
         }
@@ -382,7 +407,7 @@ fn definition_bytes(d: &Definition) -> u64 {
 }
 
 /// The text of one call site.
-fn call_text(c: &CallSite) -> usize {
+pub(super) fn call_text(c: &CallSite) -> usize {
     c.name.len()
         + c.receiver.as_ref().map_or(0, String::len)
         + c.receiver_type.as_ref().map_or(0, |t| t.name.len())
@@ -438,7 +463,7 @@ impl Symbols for ListSymbols<'_> {
                 keys.extend(found.iter().map(|&i| (blob_id << POSITION_BITS) | i as i64));
             }
             if keys.len() > self.limits.per_lookup {
-                return Err(self.stop(None));
+                return Err(self.stop_wide());
             }
         }
         let answer = self.answer(keys, parent.len() + label.len())?;
@@ -466,7 +491,7 @@ impl Symbols for ListSymbols<'_> {
 }
 
 /// The pack that stored a file, at the version that stored it.
-fn pack_of<'r>(
+pub(super) fn pack_of<'r>(
     registry: &'r PackRegistry,
     name: &str,
     version: u32,
@@ -484,6 +509,20 @@ struct Lines {
 }
 
 impl Lines {
+    /// The label of the edge, its resolved lines and its guessed ones.
+    fn sorted(self) -> (CallLabel, Vec<u32>, Vec<u32>) {
+        let label = if self.resolved.is_empty() {
+            CallLabel::Guessed
+        } else {
+            CallLabel::Resolved
+        };
+        (
+            label,
+            self.resolved.into_iter().collect(),
+            self.guessed.into_iter().collect(),
+        )
+    }
+
     /// Adds a call on `line`; returns the bytes it holds.
     fn add(&mut self, label: CallLabel, line: u32) -> u64 {
         let lines = match label {
@@ -535,75 +574,137 @@ pub(crate) fn call_edges(
         return Ok(Some(edges));
     };
     symbols.joined(blob_id);
-    let mut found: BTreeMap<(u32, String), Lines> = BTreeMap::new();
-    let mut edge_bytes = 0u64;
-    'calls: for call in &file.calls {
-        let Some(caller) = call.caller else {
-            continue;
-        };
-        let Some(from) = file.definitions.get(caller as usize) else {
-            return Err(IndexError::Damaged {
-                message: format!(
-                    "a call in stored file {blob_id} names definition {caller}, which it does not have"
-                ),
-            });
-        };
-        // The pack's limits bound a file it extracted, not one crafted in the index, so the
-        // calls themselves count too. An unknown argument counts, though it has no text.
-        let size = call_text(call) + call.arguments.len() + 64;
-        // A stop is an error, returned below, or a limit, which sets `truncated`; a stop the
-        // linker made itself is taken as a limit too.
-        let Ok(targets) = symbols
-            .work(size)
-            .and_then(|()| linker.link(call, &mut symbols))
-        else {
-            if symbols.error.is_none() {
-                symbols.truncated = true;
-            }
-            break;
-        };
-        for target in targets {
-            if symbols.work(target.id.len()).is_err() {
-                break 'calls;
-            }
-            let new = (target.id.len() + from.id.len()) as u64 + EDGE_BYTES;
-            let mut added = 0;
-            let lines = found.entry((caller, target.id)).or_insert_with(|| {
-                added = new;
-                Lines::default()
-            });
-            added += lines.add(target.label, call.line);
-            edge_bytes = edge_bytes.saturating_add(added);
-            if edge_bytes > limits.edge_bytes {
-                symbols.truncated = true;
-                break 'calls;
+    let mut found = Joined::default();
+    let whole = found.join(
+        file,
+        blob_id,
+        &file.calls.iter().collect::<Vec<_>>(),
+        None,
+        &mut *linker,
+        &mut symbols,
+    )?;
+    edges.truncated = !whole;
+    edges.edges = found.into_edges(file);
+    Ok(Some(edges))
+}
+
+/// The edges found for the calls of one file joined so far.
+#[derive(Default)]
+pub(super) struct Joined {
+    found: BTreeMap<(u32, Rc<str>), Lines>,
+    bytes: u64,
+}
+
+impl Joined {
+    /// Joins `calls`, which are calls of `file`, and adds their edges, or with `only` just those
+    /// to that id. Returns whether every call was joined: a limit, or a stop the linker made
+    /// itself, ends the join with the edges found so far.
+    pub(super) fn join(
+        &mut self,
+        file: &FileExtraction,
+        blob_id: i64,
+        calls: &[&CallSite],
+        only: Option<&Rc<str>>,
+        linker: &mut dyn CallLinker,
+        symbols: &mut ListSymbols<'_>,
+    ) -> Result<bool, IndexError> {
+        for call in calls {
+            let Some(caller) = call.caller else {
+                continue;
+            };
+            let Some(from) = file.definitions.get(caller as usize) else {
+                return Err(IndexError::Damaged {
+                    message: format!(
+                        "a call in stored file {blob_id} names definition {caller}, which it does not have"
+                    ),
+                });
+            };
+            // The pack's limits bound a file it extracted, not one crafted in the index, so the
+            // calls themselves count too. An unknown argument counts, though it has no text.
+            let size = call_text(call) + call.arguments.len() + 64;
+            let Ok(targets) = symbols.work(size).and_then(|()| linker.link(call, symbols)) else {
+                return symbols.error.take().map_or(Ok(false), Err);
+            };
+            for target in targets {
+                if symbols.work(target.id.len()).is_err() {
+                    return symbols.error.take().map_or(Ok(false), Err);
+                }
+                // With one target its id is held once.
+                let (to, held) = match only {
+                    Some(only) if **only != *target.id => continue,
+                    Some(only) => (only.clone(), 0),
+                    None => (Rc::from(target.id.as_str()), target.id.len()),
+                };
+                let new = (held + from.id.len()) as u64 + EDGE_BYTES;
+                let mut added = 0;
+                let lines = self.found.entry((caller, to)).or_insert_with(|| {
+                    added = new;
+                    Lines::default()
+                });
+                added += lines.add(target.label, call.line);
+                self.bytes = self.bytes.saturating_add(added);
+                if self.bytes > symbols.limits.edge_bytes {
+                    return symbols.error.take().map_or(Ok(false), Err);
+                }
             }
         }
+        // A linker that swallowed a stop still did not see the whole list.
+        symbols.error.take().map_or(Ok(!symbols.stopped), Err)
     }
-    if let Some(e) = symbols.error.take() {
-        return Err(e);
+
+    /// What the edges hold in memory, by the index's estimate.
+    pub(super) fn bytes(&self) -> u64 {
+        self.bytes
     }
-    edges.truncated = symbols.truncated;
-    let mut out: Vec<CallEdge> = found
-        .into_iter()
-        .filter_map(|((caller, to), lines)| {
-            let from = file.definitions.get(caller as usize)?.id.clone();
-            Some(CallEdge {
-                from,
-                to,
-                label: if lines.resolved.is_empty() {
-                    CallLabel::Guessed
-                } else {
-                    CallLabel::Resolved
-                },
-                resolved_lines: lines.resolved.into_iter().collect(),
-                guessed_lines: lines.guessed.into_iter().collect(),
+
+    /// The definitions with a call, each with its label and lines, for a join with `only`.
+    pub(super) fn into_callers(
+        self,
+        path: &Arc<str>,
+        more_paths: bool,
+        file: &FileExtraction,
+    ) -> Vec<Caller> {
+        self.found
+            .into_iter()
+            .filter_map(|((caller, _), lines)| {
+                let from = file.definitions.get(caller as usize)?.id.clone();
+                let (label, resolved_lines, guessed_lines) = lines.sorted();
+                Some(Caller {
+                    path: path.clone(),
+                    more_paths,
+                    from,
+                    label,
+                    resolved_lines,
+                    guessed_lines,
+                })
             })
-        })
-        .collect();
-    out.sort_by(|a, b| (a.from.as_str(), a.to.as_str()).cmp(&(b.from.as_str(), b.to.as_str())));
-    edges.edges = out;
-    Ok(Some(edges))
+            .collect()
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.found.is_empty()
+    }
+
+    /// The edges, sorted by from then to. `file` is the file joined.
+    pub(super) fn into_edges(self, file: &FileExtraction) -> Vec<CallEdge> {
+        let mut out: Vec<CallEdge> = self
+            .found
+            .into_iter()
+            .filter_map(|((caller, to), lines)| {
+                let from = file.definitions.get(caller as usize)?.id.clone();
+                let (label, resolved_lines, guessed_lines) = lines.sorted();
+                Some(CallEdge {
+                    from,
+                    to: to.to_string(),
+                    label,
+                    resolved_lines,
+                    guessed_lines,
+                })
+            })
+            .collect();
+        out.sort_by(|a, b| (a.from.as_str(), a.to.as_str()).cmp(&(b.from.as_str(), b.to.as_str())));
+        out
+    }
 }
 
 #[cfg(test)]
@@ -640,7 +741,7 @@ mod tests {
                     pack_version: 1,
                     format_version: FORMAT_VERSION,
                 };
-                let blob_id = store::insert(&conn, key, Ok(x)).unwrap();
+                let blob_id = store::insert(&conn, key, Ok(x), &CallNames::default()).unwrap();
                 conn.execute(
                     "INSERT INTO ref_files(ref_id, path, blob_id) VALUES(1, ?1, ?2)",
                     params![format!("f{i:03}.toy"), blob_id],

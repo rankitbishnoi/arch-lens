@@ -22,6 +22,7 @@ use crate::extract::{
 };
 use crate::git_reader::{BlobId, FileEntry, GitReader, ReaderHandle};
 
+use super::call_names::CallNames;
 use super::store::{self, BlobKey};
 use super::wal::Wal;
 use super::{IndexError, IndexOptions, IndexReport, Reporter};
@@ -130,6 +131,7 @@ enum Msg<'b> {
     Done {
         task: usize,
         result: Option<Box<FileResult>>,
+        names: CallNames,
         estimate: u64,
         /// Held until the writer has stored the file.
         _permit: Permit<'b>,
@@ -350,14 +352,22 @@ fn work<'b>(
             return;
         };
         let result = extract_entry(&handle, registry, entry).map(Box::new);
+        let names = match (registry.pack_for(entry.path()), &result) {
+            (Some(pack), Some(r)) => match &r.outcome {
+                FileOutcome::Extracted(x) => CallNames::of(pack, x),
+                _ => CallNames::default(),
+            },
+            _ => CallNames::default(),
+        };
         let estimate = match result.as_ref().map(|r| &r.outcome) {
-            Some(FileOutcome::Extracted(x)) => store::wal_estimate(Ok(x)),
-            Some(FileOutcome::Failed(e)) => store::wal_estimate(Err(e)),
+            Some(FileOutcome::Extracted(x)) => store::wal_estimate(Ok(x), &names),
+            Some(FileOutcome::Failed(e)) => store::wal_estimate(Err(e), &names),
             _ => 0,
         };
         let msg = Msg::Done {
             task,
             result,
+            names,
             estimate,
             _permit: permit,
         };
@@ -403,7 +413,10 @@ fn write_in_order<'b>(
             continue;
         };
         let Msg::Done {
-            result, estimate, ..
+            result,
+            names,
+            estimate,
+            ..
         } = msg
         else {
             unreachable!("only results are buffered");
@@ -432,7 +445,7 @@ fn write_in_order<'b>(
                     pack_version: result.pack.version,
                     format_version: FORMAT_VERSION,
                 };
-                stored[next] = Some(store::insert(&tx, key, outcome)?);
+                stored[next] = Some(store::insert(&tx, key, outcome, names)?);
                 pending += 1;
                 batch += estimate;
                 report.parsed += 1;

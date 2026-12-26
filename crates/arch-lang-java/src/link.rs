@@ -1,6 +1,7 @@
 //! Which definition a call probably reaches: the rules under "Calls" in the crate docs. Every
 //! answer is a guess, and a call has at most one.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
@@ -91,16 +92,18 @@ pub(crate) struct Linker<'a> {
     /// Their numbers, by name.
     numbers: HashMap<Rc<str>, usize>,
     listed: Vec<Listed>,
-    /// Their places there, by id: one type can be named from many packages.
-    listed_by_id: HashMap<String, usize>,
+    /// Their places there, by id: one type can be named from many packages. An id can be that of
+    /// two types with different labels (see [`Linker::find`]).
+    listed_by_id: HashMap<String, Vec<usize>>,
 }
 
 impl<'a> Linker<'a> {
     pub(crate) fn new(file: &'a FileExtraction) -> Self {
+        let (around, class) = scopes(file);
         let mut linker = Self {
             file,
-            around: Vec::with_capacity(file.definitions.len()),
-            class: Vec::with_capacity(file.definitions.len()),
+            around,
+            class,
             by_id: HashMap::new(),
             by_name: HashMap::new(),
             imported: HashSet::new(),
@@ -111,19 +114,9 @@ impl<'a> Linker<'a> {
             listed_by_id: HashMap::new(),
         };
         linker.package(file.namespace.as_deref().unwrap_or_default());
-        let mut places: HashMap<&str, usize> = HashMap::new();
         for (place, d) in file.definitions.iter().enumerate() {
-            let around = d.parent.as_deref().and_then(|p| places.get(p)).copied();
-            let is_type = d.kind == DefinitionKind::Type;
-            let class = if is_type {
-                Some(place)
-            } else {
-                around.and_then(|a| linker.class.get(a).copied().flatten())
-            };
-            linker.around.push(around);
-            linker.class.push(class);
-            places.insert(&d.id, place);
-            if is_type {
+            if d.kind == DefinitionKind::Type {
+                let around = linker.outside(place);
                 linker.by_id.insert(&d.id, place);
                 linker.by_name.insert((around, &d.label), place);
             }
@@ -149,6 +142,10 @@ impl<'a> Linker<'a> {
     /// The type that `name`, as rule D writes it, probably is when written at `place`: one
     /// declared around it in this file, else one in the package the name gives or, without one,
     /// in the file's own.
+    ///
+    /// The type found is always labelled with the last part of the name. `Foo.Bar` and a
+    /// top-level class named `Foo$Bar` have the same id, and only the label tells them apart;
+    /// [`call_labels`] relies on it.
     fn find(
         &mut self,
         name: &str,
@@ -182,9 +179,15 @@ impl<'a> Linker<'a> {
         let Some(id) = self.id_of(name, package, symbols)? else {
             return Ok(None);
         };
-        let found = match self.by_id.get(id.as_str()) {
-            Some(own) => Some(Type::Own(*own)),
-            None => self.listed(id, symbols)?,
+        let label = last(name);
+        let own = self.by_id.get(id.as_str()).copied();
+        let labelled = |at: &usize| {
+            let d = self.file.definitions.get(*at);
+            d.is_some_and(|d| d.label == label)
+        };
+        let found = match own.filter(labelled) {
+            Some(own) => Some(Type::Own(own)),
+            None => self.listed(id, label, symbols)?,
         };
         // Kept as long as the join lasts, so counted before it is copied.
         symbols.spend(name.len().saturating_add(STEP))?;
@@ -235,15 +238,24 @@ impl<'a> Linker<'a> {
         Ok(Some(format!("java:{package}{dot}{}", ty.replace('.', "$"))))
     }
 
-    /// The type with id `id` that other files declare, if any does.
-    fn listed(&mut self, id: String, symbols: &mut dyn Symbols) -> Result<Option<Type>, Stop> {
-        if let Some(known) = self.listed_by_id.get(&id) {
+    /// The type with id `id` and label `label` that other files declare, if any does.
+    fn listed(
+        &mut self,
+        id: String,
+        label: &str,
+        symbols: &mut dyn Symbols,
+    ) -> Result<Option<Type>, Stop> {
+        let known = self.listed_by_id.get(&id).and_then(|places| {
+            let same = |at: &&usize| self.listed.get(**at).is_some_and(|ty| ty.label == label);
+            places.iter().find(same)
+        });
+        if let Some(known) = known {
             return Ok(Some(Type::Listed(*known)));
         }
         let found = symbols.by_id(&id)?;
         let mut types = found
             .iter()
-            .filter(|s| s.definition.kind == DefinitionKind::Type);
+            .filter(|s| s.definition.kind == DefinitionKind::Type && s.definition.label == label);
         let Some(first) = types.next() else {
             return Ok(None);
         };
@@ -255,7 +267,8 @@ impl<'a> Linker<'a> {
         // What core counted when it handed the answer over covers these copies too.
         let package = self.package(first.namespace.as_deref().unwrap_or_default());
         let place = self.listed.len();
-        self.listed_by_id.insert(id.clone(), place);
+        let places = self.listed_by_id.entry(id.clone()).or_default();
+        places.push(place);
         self.listed.push(Listed {
             id,
             label: d.label.clone(),
@@ -497,6 +510,61 @@ impl CallLinker for Linker<'_> {
             Fit::Nothing | Fit::Several => Vec::new(),
         })
     }
+}
+
+/// The definition around each of `file`'s definitions, and the innermost type at or around
+/// each.
+fn scopes(file: &FileExtraction) -> (Vec<Option<usize>>, Vec<Option<usize>>) {
+    let mut arounds: Vec<Option<usize>> = Vec::with_capacity(file.definitions.len());
+    let mut classes: Vec<Option<usize>> = Vec::with_capacity(file.definitions.len());
+    let mut places: HashMap<&str, usize> = HashMap::new();
+    for (place, d) in file.definitions.iter().enumerate() {
+        let around = d.parent.as_deref().and_then(|p| places.get(p)).copied();
+        let class = if d.kind == DefinitionKind::Type {
+            Some(place)
+        } else {
+            around.and_then(|a| classes.get(a).copied().flatten())
+        };
+        arounds.push(around);
+        classes.push(class);
+        places.insert(&d.id, place);
+    }
+    (arounds, classes)
+}
+
+/// The label of whatever each call of `file` can reach: the name called, or for a constructor,
+/// which has the name of its class, the last part of the type's name as [`Linker::target`]
+/// takes it.
+pub(crate) fn call_labels(file: &FileExtraction) -> Vec<Option<Cow<'_, str>>> {
+    let mut classes = None;
+    // The last part of a supertype's name, by the class: many constructors can call `super(..)`.
+    let mut above: HashMap<usize, Option<&str>> = HashMap::new();
+    let mut class = |call: &CallSite| -> Option<usize> {
+        let caller = call.caller? as usize;
+        let classes = classes.get_or_insert_with(|| scopes(file).1);
+        classes.get(caller).copied().flatten()
+    };
+    file.calls
+        .iter()
+        .map(|call| {
+            if !is_constructor(call) {
+                return Some(Cow::Borrowed(call.name.as_str()));
+            }
+            let name = match call.receiver_type.as_ref()?.name.as_str() {
+                "this" => file.definitions.get(class(call)?)?.label.as_str(),
+                "super" => {
+                    let class = class(call)?;
+                    let name = || {
+                        let own = file.definitions.get(class)?;
+                        Some(last(&own.supertypes.first()?.name))
+                    };
+                    (*above.entry(class).or_insert_with(name))?
+                }
+                name => last(name),
+            };
+            Some(Cow::Borrowed(name))
+        })
+        .collect()
 }
 
 fn is_constructor(call: &CallSite) -> bool {

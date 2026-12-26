@@ -29,6 +29,12 @@
 //!   files. Versions restart in a new generation.
 //! - **Call edges** are not stored: [`Index::call_edges`] joins one file's call sites to the
 //!   list's definitions when asked, through the pack that extracted the file.
+//! - **The names each file calls**, as 64-bit hashes of the labels its calls can reach
+//!   ([`LanguagePack::call_labels`](crate::extract::LanguagePack::call_labels)): sorted in the
+//!   file's row, and one row each in a table sorted by hash. [`Index::callers`] and
+//!   [`Index::files_calling`] find the files that call a name there. They depend on the file
+//!   alone, so every list that holds it shares them. A file that calls more than 4,096 names is
+//!   stored under all of them instead, and one its pack failed on under none.
 //! - **Text search** over every definition's id and label, split into words
 //!   (`placeOrder` → `place`, `order`), with an FTS5 prefix index for 2 and 3 characters.
 //!   A search returns the first 50 matches in the index's own order within the list, shown
@@ -38,13 +44,13 @@
 //!
 //! `ui` and `mcp` may both have a repository's index open. The folder holds:
 //!
-//! - `index-v3.current`, the pointer: the number of the live generation;
-//! - `index-v3-g<N>.sqlite` (with SQLite's `-wal` and `-shm`), generation N, created before the
-//!   pointer names it. The `v3` is the version of the tables, so binaries with different
+//! - `index-v4.current`, the pointer: the number of the live generation;
+//! - `index-v4-g<N>.sqlite` (with SQLite's `-wal` and `-shm`), generation N, created before the
+//!   pointer names it. The `v4` is the version of the tables, so binaries with different
 //!   versions never share a file, and another version's files are left alone;
-//! - `index-v3-g<N>.lock`, held shared by every process that has generation N open, so a
+//! - `index-v4-g<N>.lock`, held shared by every process that has generation N open, so a
 //!   generation is never deleted under a process using it;
-//! - `index-v3.indexing.lock`, held for a whole indexing run, a rebuild or a clean, and shared
+//! - `index-v4.indexing.lock`, held for a whole indexing run, a rebuild or a clean, and shared
 //!   by a check. It and the folder are never deleted, so a process opening the index never loses
 //!   its way to them.
 //!
@@ -98,8 +104,10 @@
 //! seeded from the blob id, and a connection checks it the first time it reads that file. The
 //! summary columns have a checksum of their own, checked on every summary read, and a full read
 //! of a file also checks that its summary agrees with its rows.
-//! [`Index::check`] runs SQLite's `integrity_check` and the text-search table's own check over
-//! the whole index.
+//! The checksum covers the list of names a file calls, and a file found under a name that is not
+//! in its list is damage. [`Index::check`] runs SQLite's `integrity_check` and the text-search
+//! table's own check over the whole index, and compares the table of names with the files' lists:
+//! a row missing there would hide a caller, and until the check has run nothing would tell.
 //!
 //! These mean the index file is damaged, and lead to a rebuild:
 //!
@@ -110,7 +118,7 @@
 //!   index tables (its tables dropped under an open connection; a file emptied under one gives
 //!   `SQLITE_CORRUPT`);
 //! - a checksum that does not match, rows that do not fit together, a stored file's id out of
-//!   range, a list that points at a missing stored file, a value of the wrong type in a column
+//!   range, a list of called names that is not sorted, a list that points at a missing stored file, a value of the wrong type in a column
 //!   read from the index, or a definition found under an id or label it does not have;
 //! - a pointer that is not a generation number, names a missing generation, is a link, or is
 //!   over 1 MiB; a generation with no tables, one whose tables have another version, or one
@@ -169,6 +177,14 @@
 //!   names spread at random wrote 50 MiB when stored and 174 MiB when deleted, in an index of a
 //!   million definitions, and both grow with the index. So one crafted file can push the
 //!   write-ahead log past 256 MB for a moment, until a cap on definitions per file is built.
+//! - A name a file calls adds about a page to its commit, and up to four where pages are full, so
+//!   the names of one file add about 64 MiB at most when it is stored, and as much when it is deleted.
+//! - Files that call more than 4,096 names are searched for the callers of every definition.
+//!   Made on purpose, many of them fill page after page of [`Index::callers`]; each page stays
+//!   within its limits, and the pages reach the other files in the end.
+//! - A list that holds paths of megabytes makes a page of [`Index::callers`] slow: SQLite reads
+//!   such a path whole each time it passes it in the search for a file. Eight paths of 1 MB made a
+//!   page over 20,000 files take 2.7 s, and of 6 MB 21 s.
 //! - A file list is written in commits of at most 4 MiB of path text, but one path longer than
 //!   that is written in a commit of its own, bounded only by the 64 MiB listing ceiling, so a
 //!   crafted repository can push the write-ahead log past 256 MB for a moment that way too.
@@ -191,6 +207,8 @@
 //! A hung run holds the indexing lock, so every other process waits to index that repository
 //! until the hung one is stopped.
 
+mod call_names;
+mod callers;
 mod calls;
 pub(crate) mod changes;
 mod check;
@@ -211,6 +229,7 @@ use std::fmt;
 use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rusqlite::{Connection, TransactionBehavior};
@@ -420,6 +439,7 @@ pub struct IndexOptions {
     rebuild_interval: Duration,
     check_pause: Duration,
     join: calls::JoinLimits,
+    page: callers::PageLimits,
 }
 
 impl Default for IndexOptions {
@@ -436,6 +456,7 @@ impl Default for IndexOptions {
             rebuild_interval: REBUILD_INTERVAL,
             check_pause: Duration::ZERO,
             join: calls::JoinLimits::default(),
+            page: callers::PageLimits::default(),
         }
     }
 }
@@ -544,6 +565,39 @@ impl IndexOptions {
     #[doc(hidden)]
     pub fn with_join_edge_bytes(mut self, bytes: u64) -> Self {
         self.join.edge_bytes = bytes;
+        self
+    }
+
+    /// For tests and measurement only. The most lookups one call-edges join may send to the index
+    /// (default 20,000).
+    #[doc(hidden)]
+    pub fn with_join_lookups(mut self, lookups: usize) -> Self {
+        self.join.lookups = lookups;
+        self
+    }
+
+    /// For tests and measurement only. The most files one page of callers searches (default
+    /// 1,000).
+    #[doc(hidden)]
+    pub fn with_page_files(mut self, files: usize) -> Self {
+        self.page.files = files.max(1);
+        self
+    }
+
+    /// For tests and measurement only. The most rows of the table of names one page of callers
+    /// reads (default 20,000).
+    #[doc(hidden)]
+    pub fn with_page_rows(mut self, rows: usize) -> Self {
+        self.page.rows = rows.max(1);
+        self
+    }
+
+    /// For tests and measurement only. The callers and the bytes of them after which a page ends
+    /// (default 10,000 and 16 MiB).
+    #[doc(hidden)]
+    pub fn with_page_callers(mut self, callers: usize, bytes: u64) -> Self {
+        self.page.callers = callers.max(1);
+        self.page.bytes = bytes.max(1);
         self
     }
 
@@ -713,6 +767,96 @@ pub struct CallEdges {
     /// them: its pack failed on it or does not join calls, or it was stored by a pack, or a pack
     /// version, that the registry given does not have.
     pub unlinked: bool,
+}
+
+/// A definition that calls another, in one file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Caller {
+    /// The path of the file with the calls: the first in path order that holds this content.
+    pub path: Arc<str>,
+    /// Whether more paths of the list hold the same content.
+    pub more_paths: bool,
+    /// The calling definition's id.
+    pub from: String,
+    /// As [`CallEdge::label`].
+    pub label: CallLabel,
+    /// As [`CallEdge::resolved_lines`].
+    pub resolved_lines: Vec<u32>,
+    /// As [`CallEdge::guessed_lines`].
+    pub guessed_lines: Vec<u32>,
+}
+
+/// One page of the callers of a definition ([`Index::callers`]).
+///
+/// It never says that these are all the callers: a file can call the definition in a way its
+/// pack does not see. An empty list means that no caller was found in the files searched.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub struct Callers {
+    /// The callers found on this page, sorted by path then by the calling definition's id.
+    pub callers: Vec<Caller>,
+    /// Files of the list that call something with the definition's name, searched for this page.
+    pub files_searched: usize,
+    /// Such files not searched yet, on this page or one before it.
+    pub files_left: usize,
+    /// Whether there can be more of them than `files_left`, which is counted over at most 20,000
+    /// rows of the table of names.
+    pub files_left_or_more: bool,
+    /// How many of the files searched had calls that could not be joined, so callers in them can
+    /// be missing: a limit of [`Index::call_edges`] was reached, or the file was stored by a pack
+    /// that does not join calls or that the registry given does not have.
+    pub files_cut: usize,
+    /// The list has the id only as a type, which nothing calls: call its constructors' ids.
+    pub not_callable: bool,
+    /// More than 64 files declare the id, or so much text that they cannot be read here.
+    /// Nothing was searched.
+    pub too_many_declarations: bool,
+    /// The page asked for goes on from one of an older version of the list, or of another
+    /// question. Nothing was searched: start again without `after`.
+    pub list_changed: bool,
+    /// Where the next page starts, or `None` when there are no more files to search.
+    pub next: Option<CallersAfter>,
+}
+
+/// Where the next page of [`Index::callers`] or [`Index::files_calling`] starts. It is good for
+/// the same question while the list does not change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallersAfter {
+    generation: u64,
+    version: i64,
+    /// The hash of what was asked.
+    what: u64,
+    /// The last stored file the pages so far have dealt with.
+    row: i64,
+    /// The files left after it, when all of them were counted.
+    left: Option<usize>,
+}
+
+/// A file that calls something with one name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct CallingFile {
+    /// The file's path: the first in path order that holds this content.
+    pub path: String,
+    /// Whether more paths of the list hold the same content.
+    pub more_paths: bool,
+}
+
+/// One page of the files that call something with one name ([`Index::files_calling`]).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub struct FilesCalling {
+    /// The files found on this page, sorted by path.
+    pub files: Vec<CallingFile>,
+    /// As [`Callers::files_left`].
+    pub files_left: usize,
+    /// As [`Callers::files_left_or_more`].
+    pub files_left_or_more: bool,
+    /// As [`Callers::list_changed`].
+    pub list_changed: bool,
+    /// Where the next page starts, or `None` when there are no more files.
+    pub next: Option<CallersAfter>,
 }
 
 /// The generation a process has open.
@@ -1273,7 +1417,7 @@ impl Index {
     ///
     /// Edges are worked out on each call, from what the list holds now, so a file's edges
     /// and their labels can change when other files of the list change. Only edges out of this
-    /// file's definitions are found; edges into them are not.
+    /// file's definitions are found; [`Index::callers`] finds those into a definition.
     ///
     /// The file itself is held once; its pack's limits bound it (for Java, 200,000 calls and
     /// 32 MiB of call text). Besides that the join is bounded: at most 20,000 lookups sent to
@@ -1296,6 +1440,61 @@ impl Index {
     ) -> Result<Option<CallEdges>, IndexError> {
         let limits = self.options.join;
         self.read(|conn, checked| calls::call_edges(conn, checked, registry, limits, list, path))
+    }
+
+    /// One page of the callers of the definition with id `id` in list `list`, or `None` when the
+    /// list does not hold the id. Start with `after` `None`, and go on with [`Callers::next`]
+    /// until it is `None`.
+    ///
+    /// The index stores which names each file calls
+    /// ([`LanguagePack::call_labels`](crate::extract::LanguagePack::call_labels)). This takes the
+    /// list's files that call the definition's name and joins just those calls, as
+    /// [`Index::call_edges`] does, so nothing else is read and the edges are the same. Several
+    /// files can declare one id; edges name the id, so one search serves them all.
+    ///
+    /// Files the pack failed on have no calls stored: they are in no count here.
+    ///
+    /// A page searches at most 1,000 files and reads at most 20,000 rows of the table of names,
+    /// where the rows of files in other lists count too, so a page can be empty and still have a
+    /// `next`. The first page reads up to 20,000 rows more to count the files left. A page ends after
+    /// the file that brings it to 10,000 callers or 16 MiB of them; the callers in one file can
+    /// pass that, up to the 256 MiB of edges of an [`Index::call_edges`] join. Its files
+    /// share the limits of one [`Index::call_edges`] join, and count towards them themselves,
+    /// except for the first. A file that does not fit in what is left goes to the next page, where
+    /// it is the first. One that does not fit even there, or has a call whose lookup finds more
+    /// than 64 definitions, is counted in [`Callers::files_cut`] and keeps the callers found.
+    ///
+    /// When finding out about the definition's own type uses up the limits, which a type declared in
+    /// many large files can do, each page searches one file and cuts it. Whoever goes through every
+    /// page should stop after a few such pages in a row and say so.
+    pub fn callers(
+        &mut self,
+        registry: &PackRegistry,
+        list: &str,
+        id: &str,
+        after: Option<&CallersAfter>,
+    ) -> Result<Option<Callers>, IndexError> {
+        let (join, page, generation) = (self.options.join, self.options.page, self.live.generation);
+        self.read(|conn, checked| {
+            callers::callers(
+                conn, checked, registry, join, page, generation, list, id, after,
+            )
+        })
+    }
+
+    /// One page of the files of list `list` that call something labelled `label`, or `None` when
+    /// the list is not stored: the files [`Index::callers`] would search, paged in the same way.
+    /// None of them is read, so a file here need not have an edge to anything. When a definition
+    /// with this label is added, removed or changed, these are the files whose edges it can
+    /// change directly; the pack's docs say which labels one change concerns.
+    pub fn files_calling(
+        &mut self,
+        list: &str,
+        label: &str,
+        after: Option<&CallersAfter>,
+    ) -> Result<Option<FilesCalling>, IndexError> {
+        let (page, generation) = (self.options.page, self.live.generation);
+        self.read(|conn, _| callers::files_calling(conn, page, generation, list, label, after))
     }
 }
 

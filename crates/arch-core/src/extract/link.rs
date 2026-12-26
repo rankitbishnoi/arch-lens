@@ -98,7 +98,8 @@ impl Stop {
 pub trait CallLinker {
     /// The definitions `call`, one of the file's calls, may reach. Core calls it for each call
     /// site whose caller was kept, in the file's order. Return [`Stop`] from `symbols` as it is.
-    /// Core counts the targets only once it has them all, so a linker that names more than a
+    /// Every target has the label [`LanguagePack::call_labels`](super::LanguagePack::call_labels)
+    /// gives for the call. Core counts the targets only once it has them all, so a linker that names more than a
     /// lookup gave it spends their ids first.
     fn link(&mut self, call: &CallSite, symbols: &mut dyn Symbols)
     -> Result<Vec<CallTarget>, Stop>;

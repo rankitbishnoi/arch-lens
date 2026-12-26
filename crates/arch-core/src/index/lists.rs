@@ -6,9 +6,11 @@ use rusqlite::{Connection, OptionalExtension as _, params};
 
 use crate::git_reader::{ReaderHandle, Source};
 
+use super::call_names::CallNames;
+use super::encode::Bad;
 use super::parallel::FILES_PER_COMMIT;
 use super::schema::POSITION_BITS;
-use super::store::{BLOB_BYTES, OVERFLOW_AT, OVERFLOW_BYTES, ROW_BYTES, TEXT_FACTOR};
+use super::store::{BLOB_BYTES, NAME_BYTES, OVERFLOW_AT, OVERFLOW_BYTES, ROW_BYTES, TEXT_FACTOR};
 use super::wal::Wal;
 use super::{IndexError, Reporter};
 
@@ -465,7 +467,7 @@ fn fill_unused(conn: &Connection) -> Result<(), IndexError> {
     )?;
     conn.execute(
         "INSERT INTO temp.unused
-         SELECT b.blob_id, ?1 + length(b.extras) + coalesce(length(CAST(b.namespace AS BLOB)), 0) + coalesce((
+         SELECT b.blob_id, ?1 + length(b.extras) + length(b.call_names) / ?7 * (?8 + ?7) + coalesce(length(CAST(b.namespace AS BLOB)), 0) + coalesce((
              SELECT sum((length(CAST(d.id AS BLOB)) + length(CAST(d.label AS BLOB)) + length(CAST(d.signature AS BLOB))
                          + length(CAST(d.pack_kind AS BLOB)) + length(CAST(d.visibility_text AS BLOB))
                          + length(d.supertypes)) * ?2 / ?3 + ?4
@@ -480,14 +482,16 @@ fn fill_unused(conn: &Connection) -> Result<(), IndexError> {
             den as i64,
             ROW_BYTES as i64,
             OVERFLOW_AT as i64,
-            OVERFLOW_BYTES as i64
+            OVERFLOW_BYTES as i64,
+            CallNames::ENTRY as i64,
+            NAME_BYTES as i64
         ],
     )?;
     Ok(())
 }
 
-/// Deletes every stored file that no list uses, with its definitions and their text-search
-/// rows, in commits of at most `commit_bytes` of estimated WAL or 256 files, in blob-id order;
+/// Deletes every stored file that no list uses, with its definitions, their text-search rows
+/// and the names it calls, in commits of at most `commit_bytes` of estimated WAL or 256 files, in blob-id order;
 /// a file heavier than the cap goes alone. Returns how many were deleted.
 pub(crate) fn delete_unused(
     conn: &mut Connection,
@@ -527,11 +531,22 @@ pub(crate) fn delete_unused(
                 "DELETE FROM fts WHERE rowid IN (SELECT k FROM defs WHERE k >= ?1 AND k < ?2)",
             )?;
             let mut defs = tx.prepare_cached("DELETE FROM defs WHERE k >= ?1 AND k < ?2")?;
+            let mut list = tx.prepare_cached("SELECT call_names FROM blobs WHERE blob_id = ?1")?;
+            let mut name =
+                tx.prepare_cached("DELETE FROM call_names WHERE h = ?1 AND blob_id = ?2")?;
             let mut blob = tx.prepare_cached("DELETE FROM blobs WHERE blob_id = ?1")?;
             for &id in &ids {
                 let (low, high) = (id << POSITION_BITS, (id + 1) << POSITION_BITS);
                 fts.execute(params![low, high])?;
                 defs.execute(params![low, high])?;
+                // The list says which rows are the file's; the table is not sorted by file.
+                let names: Vec<u8> = list.query_row([id], |r| r.get(0)).map_err(super::typed)?;
+                let names = CallNames::decode(&names).map_err(|Bad(what)| IndexError::Damaged {
+                    message: format!("stored file {id}: {what}"),
+                })?;
+                for h in names.rows() {
+                    name.execute(params![h, id])?;
+                }
                 blob.execute([id])?;
             }
             Ok(())
@@ -581,12 +596,17 @@ mod tests {
             pack_version: 1,
             format_version: FORMAT_VERSION,
         };
-        store::insert(&conn, key, Ok(&x)).unwrap();
+        let names: Vec<u8> = (1..=300i64).flat_map(i64::to_le_bytes).collect();
+        let names = CallNames::decode(&names).unwrap();
+        store::insert(&conn, key, Ok(&x), &names).unwrap();
         fill_unused(&conn).unwrap();
         let weight: i64 = conn
             .query_row("SELECT weight FROM temp.unused", [], |r| r.get(0))
             .unwrap();
-        let estimate = store::wal_estimate(Ok(&x)) as i64;
+        let estimate = store::wal_estimate(Ok(&x), &names) as i64;
+        // Each name counts as a page and its hash.
+        let without = store::wal_estimate(Ok(&x), &CallNames::default()) as i64;
+        assert_eq!(estimate - without, 300 * (4096 + 8));
         // The stored extras are a few bytes the estimate does not count.
         assert!(
             (weight - estimate).abs() <= 64,

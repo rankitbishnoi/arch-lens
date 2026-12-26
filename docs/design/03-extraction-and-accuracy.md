@@ -21,7 +21,8 @@
 - The Java pack limits what one file may cost (decision log 28). See "Limits of the Java pack".
 - Each parsed file's result is stored in the **on-disk index** keyed by blob content hash, so an
   unchanged file is never parsed twice, across refs and runs. The index also holds the symbol
-  table that call edges are joined with, and a full-text table for search.
+  table that call edges are joined with, the names each file calls, which finds the callers of a
+  definition, and a full-text table for search.
 - A pack's output depends only on the file's bytes, the pack and its version: a pack never sees
   the path, so a result is stored once per (blob, pack, pack version, extraction format version)
   and reused for every path and ref that holds the blob (decision log 24). Core puts each file's

@@ -785,3 +785,68 @@ fn full_scale() {
     );
     assert!(outside < 256_000_000);
 }
+
+/// A file that calls `n` names of its own.
+fn talkative(dir: &Path, name: &str, n: usize) {
+    let mut text = format!("fn t:{name} {name} pub 1 {name}()\n");
+    for i in 0..n {
+        text.push_str(&format!("call 0 {name}x{i} 0\n"));
+    }
+    write(dir, &format!("{name}.toy"), text);
+}
+
+#[test]
+fn call_names_are_counted_in_a_commit() {
+    // 500 names are about 2 MiB of write-ahead log by the estimate, so each file is a commit of
+    // its own; without them all ten would be one. A trigger of one byte counts the commits.
+    let name = "wal-call-names";
+    let dir = init(name);
+    for f in 0..10 {
+        talkative(&dir, &format!("f{f}"), 500);
+    }
+    commit_all(&dir, "base");
+    let mut idx = Index::open_with(folder(name), scaled().with_wal_trigger_bytes(1)).unwrap();
+    let report = idx
+        .index_source(
+            &open(&dir),
+            &branch("main"),
+            &PathFilter::all(),
+            &registry(),
+        )
+        .unwrap();
+    assert!(report.trigger_checkpoints >= 10, "{report:?}");
+}
+
+#[test]
+fn one_file_at_the_name_cap_stays_under_its_share() {
+    let name = "wal-name-cap";
+    let dir = init(name);
+    talkative(&dir, "most", 4_096);
+    commit_all(&dir, "base");
+    let at = folder(name);
+    drop(Index::open(&at).unwrap());
+    // A table with more pages than the file has names, all of them full, so that a row can split
+    // the page it lands on.
+    let conn = raw(&at);
+    conn.execute_batch(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1200000)
+         INSERT INTO call_names
+         SELECT -9223372036854775807 + i * 15372286728091, 1000000 + i FROM n;
+         VACUUM;
+         PRAGMA wal_checkpoint(TRUNCATE);",
+    )
+    .unwrap();
+    drop(conn);
+    let mut idx = Index::open(&at).unwrap();
+    let report = idx
+        .index_source(
+            &open(&dir),
+            &branch("main"),
+            &PathFilter::all(),
+            &registry(),
+        )
+        .unwrap();
+    let peak = report.wal_peak_bytes;
+    // More than a page a name, and within the four that the cap allows for.
+    assert!(peak > 16 * MIB && peak < 72 * MIB, "{peak}");
+}

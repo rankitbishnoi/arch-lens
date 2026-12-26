@@ -8,6 +8,7 @@ use rusqlite::{Connection, OptionalExtension as _, params};
 
 use crate::extract::{BodyHash, Definition, DefinitionKind, FileExtraction, PackError, Visibility};
 
+use super::call_names::CallNames;
 use super::encode::{
     Bad, Extras, MAX_ARGUMENTS, Writer, checksum, decode_supertypes, encode_supertypes,
 };
@@ -55,6 +56,11 @@ pub(crate) const ROW_BYTES: u64 = 4096;
 /// WAL bytes per blob row on top of its `extras`: one page, for the row and its unique key.
 pub(crate) const BLOB_BYTES: u64 = 4096;
 
+/// WAL bytes for each name a file calls: one page. The rows are sorted by the name's hash, so
+/// each lands on a page of its own (measured 1.8 KiB a row at a million rows). A row that splits a
+/// full page writes four; pages are seldom full, so commits are not sized by that.
+pub(crate) const NAME_BYTES: u64 = 4096;
+
 /// An id or label at least this long no longer fits in its index's page with its key, and
 /// SQLite moves the rest to an overflow page of its own: about 4 KiB of WAL more per entry.
 pub(crate) const OVERFLOW_AT: u64 = 900;
@@ -81,10 +87,10 @@ fn overflow(len: u64) -> u64 {
 /// One file's rows are never split across commits (decision log O9n), so a file estimated over
 /// the commit size is still written, and later deleted, in one commit of its own. A crafted
 /// file with very many definitions can then push the write-ahead log past its 256 MB bound for
-/// a moment: 60,000 definitions with spread names wrote 50 MiB when stored and 174 MiB when
+/// a moment (the names it calls add about 64 MiB at most, see [`MAX_NAMES`](super::call_names::MAX_NAMES)): 60,000 definitions with spread names wrote 50 MiB when stored and 174 MiB when
 /// deleted, in an index of a million definitions, and both grow with the index. A cap on
 /// definitions per file, not built yet, closes this.
-pub(crate) fn wal_estimate(outcome: Result<&FileExtraction, &PackError>) -> u64 {
+pub(crate) fn wal_estimate(outcome: Result<&FileExtraction, &PackError>, names: &CallNames) -> u64 {
     let x = match outcome {
         Ok(x) => x,
         Err(e) => return BLOB_BYTES + e.message.len() as u64,
@@ -126,6 +132,7 @@ pub(crate) fn wal_estimate(outcome: Result<&FileExtraction, &PackError>) -> u64 
         + text * TEXT_FACTOR.0 / TEXT_FACTOR.1
         + overflows
         + x.definitions.len() as u64 * ROW_BYTES
+        + names.rows().len() as u64 * (NAME_BYTES + CallNames::ENTRY as u64)
 }
 
 /// One definition row, as stored.
@@ -151,6 +158,7 @@ fn checksum_bytes<'a>(
     key: BlobKey<'_>,
     def_count: i64,
     extras: &[u8],
+    names: &[u8],
     rows: impl Iterator<Item = Row<'a>>,
 ) -> Vec<u8> {
     let mut w = Writer::default();
@@ -160,6 +168,7 @@ fn checksum_bytes<'a>(
     w.u32(key.format_version);
     w.0.extend_from_slice(&def_count.to_le_bytes());
     w.bytes(extras);
+    w.bytes(names);
     for row in rows {
         w.bytes(row.id);
         w.0.extend_from_slice(&row.kind.to_le_bytes());
@@ -277,29 +286,33 @@ fn few_arguments(x: &FileExtraction) -> Result<(), PackError> {
     Ok(())
 }
 
-/// Stores one file's result under `key` and returns the blob row's id. When another run stored
+/// Stores one file's result under `key`, with the names it calls, and returns the blob row's id. When another run stored
 /// the same key first, its row is kept and its id returned.
 pub(crate) fn insert(
     conn: &Connection,
     key: BlobKey<'_>,
     outcome: Result<&FileExtraction, &PackError>,
+    names: &CallNames,
 ) -> Result<i64, IndexError> {
     let empty: &[Definition] = &[];
-    let (definitions, parents, extras, namespace) = match outcome {
+    let none = CallNames::default();
+    let (definitions, parents, extras, namespace, names) = match outcome {
         Ok(x) => match few_arguments(x).and_then(|()| positions(&x.definitions)) {
             Ok(parents) => (
                 &x.definitions[..],
                 parents,
                 Extras::of(x),
                 x.namespace.as_deref(),
+                names,
             ),
-            Err(e) => (empty, Vec::new(), Extras::Failed(e), None),
+            Err(e) => (empty, Vec::new(), Extras::Failed(e), None, &none),
         },
-        Err(e) => (empty, Vec::new(), Extras::Failed(e.clone()), None),
+        Err(e) => (empty, Vec::new(), Extras::Failed(e.clone()), None, &none),
     };
     let counts = Counts::of(definitions, namespace);
     let sck = summary_checksum(key.hash, counts);
     let extras = extras.encode();
+    let name_list = names.encode();
     let supertypes: Vec<Vec<u8>> = definitions
         .iter()
         .map(|d| encode_supertypes(&d.supertypes))
@@ -324,13 +337,16 @@ pub(crate) fn insert(
         supertypes: &supertypes[i],
         generated_members: i64::from(d.generated_members),
     });
-    let ck = checksum(key.hash, &checksum_bytes(key, def_count, &extras, rows)) as i64;
+    let ck = checksum(
+        key.hash,
+        &checksum_bytes(key, def_count, &extras, &name_list, rows),
+    ) as i64;
 
     let inserted = conn
         .prepare_cached(
             "INSERT INTO blobs(hash, pack, pack_version, format_version, def_count, extras, ck,
-                               types, callables, namespace, sck)
-             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) ON CONFLICT DO NOTHING",
+                               types, callables, namespace, sck, call_names)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12) ON CONFLICT DO NOTHING",
         )?
         .execute(params![
             key.hash,
@@ -343,7 +359,8 @@ pub(crate) fn insert(
             counts.types,
             counts.callables,
             counts.namespace,
-            sck
+            sck,
+            name_list
         ])?;
     if inserted == 0 {
         return lookup(conn, key)?
@@ -352,6 +369,19 @@ pub(crate) fn insert(
     let blob_id = conn.last_insert_rowid();
     if !(0..MAX_BLOB_ID).contains(&blob_id) {
         return Err(damaged(blob_id, "the id is out of range"));
+    }
+    let mut insert_name =
+        conn.prepare_cached("INSERT INTO call_names(h, blob_id) VALUES(?1, ?2)")?;
+    for h in names.rows() {
+        // The id is new, so a row that has it already is not one this code wrote.
+        insert_name
+            .execute(params![h, blob_id])
+            .map_err(|e| match e.sqlite_error_code() {
+                Some(rusqlite::ErrorCode::ConstraintViolation) => {
+                    damaged(blob_id, "the table of names has a row for it already")
+                }
+                _ => e.into(),
+            })?;
     }
     let mut insert_def = conn.prepare_cached(
         "INSERT INTO defs(k, id, kind, pack_kind, label, parent_ord, start, end, signature,
@@ -393,6 +423,8 @@ pub(crate) struct Loaded {
     pub(crate) pack_version: u32,
     pub(crate) format_version: u32,
     pub(crate) outcome: StoredOutcome,
+    /// The names it calls. Its rows in `call_names` are checked against them.
+    pub(crate) names: CallNames,
     /// Roughly the bytes read for it: its extras, and each definition row's text and a fixed
     /// cost.
     pub(crate) bytes: usize,
@@ -529,7 +561,7 @@ pub(crate) fn load(
     }
     let mut blob_stmt = conn.prepare_cached(
         "SELECT hash, pack, pack_version, format_version, def_count, extras, ck,
-                types, callables, namespace, sck
+                types, callables, namespace, sck, call_names
          FROM blobs WHERE blob_id = ?1",
     )?;
     let mut blob_rows = blob_stmt.query([blob_id])?;
@@ -549,6 +581,7 @@ pub(crate) fn load(
         .map(|b| text(b, blob_id))
         .transpose()?;
     let sck = int(row.get_ref(10)?, blob_id)?;
+    let name_list = bytes(row.get_ref(11)?, blob_id)?.to_vec();
     drop(blob_rows);
 
     if !(0..MAX_DEFINITIONS as i64).contains(&def_count) {
@@ -591,7 +624,7 @@ pub(crate) fn load(
         return Err(damaged(blob_id, "definition keys are not consecutive"));
     }
 
-    let bytes = extras.len() + rows.iter().map(OwnedRow::bytes).sum::<usize>();
+    let bytes = extras.len() + name_list.len() + rows.iter().map(OwnedRow::bytes).sum::<usize>();
     let pack_version = u32_of(pack_version, blob_id)?;
     let format_version = u32_of(format_version, blob_id)?;
     let pack = text(&pack_bytes, blob_id)?;
@@ -604,7 +637,13 @@ pub(crate) fn load(
         };
         let computed = checksum(
             &hash,
-            &checksum_bytes(key, def_count, &extras, rows.iter().map(OwnedRow::row)),
+            &checksum_bytes(
+                key,
+                def_count,
+                &extras,
+                &name_list,
+                rows.iter().map(OwnedRow::row),
+            ),
         );
         if computed as i64 != ck {
             return Err(damaged(blob_id, "the checksum does not match"));
@@ -620,10 +659,14 @@ pub(crate) fn load(
         checked.insert(blob_id);
     }
 
+    let names = CallNames::decode(&name_list).map_err(bad(blob_id))?;
     let outcome = match Extras::decode(&extras).map_err(bad(blob_id))? {
         Extras::Failed(error) => {
             if def_count != 0 {
                 return Err(damaged(blob_id, "a failed file has definitions"));
+            }
+            if !names.rows().is_empty() {
+                return Err(damaged(blob_id, "a failed file calls names"));
             }
             StoredOutcome::Failed(error)
         }
@@ -710,6 +753,7 @@ pub(crate) fn load(
         pack_version,
         format_version,
         outcome,
+        names,
         bytes,
     }))
 }
@@ -769,7 +813,8 @@ mod tests {
             .with_visibility_text("private")
             .with_body_hash(BodyHash::of(b"{}")),
         );
-        let id = insert(&conn, key, Ok(&x)).unwrap();
+        let names = CallNames::decode(&[5i64.to_le_bytes(), 9i64.to_le_bytes()].concat()).unwrap();
+        let id = insert(&conn, key, Ok(&x), &names).unwrap();
         let ck: i64 = conn
             .query_row("SELECT ck FROM blobs WHERE blob_id = ?1", [id], |r| {
                 r.get(0)
@@ -777,9 +822,10 @@ mod tests {
             .unwrap();
         // A regression pin over the whole layout `checksum_bytes` builds: any change to it
         // makes every stored index read as damaged, so it needs a new schema version.
-        assert_eq!(format!("{:016x}", ck as u64), "a0198d6e9f45ae43");
+        assert_eq!(format!("{:016x}", ck as u64), "fcef8300f1eb1c52");
         let loaded = load(&conn, id, &mut Checked::default()).unwrap().unwrap();
         assert_eq!(loaded.outcome, StoredOutcome::Extracted(x));
+        assert_eq!(loaded.names, names);
         drop(conn);
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -803,7 +849,7 @@ mod tests {
             };
             // The same rows, written past the check, cannot be read back either.
             let decoded = Extras::decode(&Extras::of(&x).encode());
-            let id = insert(&conn, key, Ok(&x)).unwrap();
+            let id = insert(&conn, key, Ok(&x), &CallNames::default()).unwrap();
             let loaded = load(&conn, id, &mut Checked::default()).unwrap().unwrap();
             (loaded.outcome, decoded.is_ok())
         };
@@ -815,6 +861,33 @@ mod tests {
             panic!("kept too many arguments")
         };
         assert!(e.message.contains("at most 4194304"), "{}", e.message);
+        drop(conn);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_stored_as_failed_calls_nothing() {
+        let (dir, conn) = scratch("failed-names");
+        let key = BlobKey {
+            hash: &[8u8; 20],
+            pack: "toy",
+            pack_version: 1,
+            format_version: FORMAT_VERSION,
+        };
+        // Refused while it is stored, so its names are not either.
+        let mut x = FileExtraction::new();
+        let arguments = vec![None; MAX_ARGUMENTS + 1];
+        x.calls
+            .push(crate::extract::CallSite::new("f", 0, 0).with_arguments(arguments));
+        let names = CallNames::decode(&5i64.to_le_bytes()).unwrap();
+        let id = insert(&conn, key, Ok(&x), &names).unwrap();
+        let loaded = load(&conn, id, &mut Checked::default()).unwrap().unwrap();
+        assert!(matches!(loaded.outcome, StoredOutcome::Failed(_)));
+        assert_eq!(loaded.names, CallNames::default());
+        let rows: i64 = conn
+            .query_row("SELECT count(*) FROM call_names", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 0);
         drop(conn);
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -839,7 +912,7 @@ mod tests {
             "class A",
             Visibility::Public,
         ));
-        let id = insert(&conn, key, Ok(&x)).unwrap();
+        let id = insert(&conn, key, Ok(&x), &CallNames::default()).unwrap();
         // Counts changed with a matching summary checksum: only the comparison with the rows
         // can tell.
         for counts in [
@@ -886,7 +959,13 @@ mod tests {
             pack_version: 1,
             format_version: 1,
         };
-        let id = insert(&conn, key, Ok(&FileExtraction::new())).unwrap();
+        let id = insert(
+            &conn,
+            key,
+            Ok(&FileExtraction::new()),
+            &CallNames::default(),
+        )
+        .unwrap();
         // Literal bounds, not the constant, so a wrong constant fails here: the largest key
         // range, `(id << 24) + 2^24`, must fit in an i64.
         for far in [(1_i64 << 39) - 1, 1 << 39, i64::MAX, -1] {
@@ -925,17 +1004,38 @@ mod tests {
             pack_version: 1,
             format_version: FORMAT_VERSION,
         };
-        let id = insert(&conn, key, Ok(&FileExtraction::new())).unwrap();
+        let id = insert(
+            &conn,
+            key,
+            Ok(&FileExtraction::new()),
+            &CallNames::default(),
+        )
+        .unwrap();
         assert_eq!(lookup(&conn, key).unwrap(), Some(id));
         let next = BlobKey {
             format_version: FORMAT_VERSION + 1,
             ..key
         };
         assert_eq!(lookup(&conn, next).unwrap(), None);
-        let other = insert(&conn, next, Ok(&FileExtraction::new())).unwrap();
+        let other = insert(
+            &conn,
+            next,
+            Ok(&FileExtraction::new()),
+            &CallNames::default(),
+        )
+        .unwrap();
         assert_ne!(other, id);
         // The same key again keeps the first row.
-        assert_eq!(insert(&conn, key, Ok(&FileExtraction::new())).unwrap(), id);
+        assert_eq!(
+            insert(
+                &conn,
+                key,
+                Ok(&FileExtraction::new()),
+                &CallNames::default()
+            )
+            .unwrap(),
+            id
+        );
         drop(conn);
         std::fs::remove_dir_all(&dir).unwrap();
     }

@@ -2,11 +2,12 @@
 //! index connection and query cache for every sample) and warm (one cache, many calls), and
 //! once more beside an indexing writer; and diffs of 10, 500 and 5,000 changed files over the same
 //! corpus, with the most memory each held; and validation with nothing, a thousand and half a million
-//! ids missing. Slow; run by hand in release, and the figures go into
+//! ids missing; and the callers of 1,500 definitions of a corpus with calls. Slow; run by hand in release, and the figures go into
 //! 09 · Tech Stack and Resource Budget. One test at a time:
 //! `cargo test -p arch-core --locked --release --test query_bench full_scale -- --ignored --nocapture`
 //! `cargo test -p arch-core --locked --release --test query_bench diffs_at_scale -- --ignored --nocapture`
-//! `cargo test -p arch-core --locked --release --test query_bench validation_at_scale -- --ignored --nocapture`.
+//! `cargo test -p arch-core --locked --release --test query_bench validation_at_scale -- --ignored --nocapture`
+//! `cargo test -p arch-core --locked --release --test query_bench callers_at_scale -- --ignored --nocapture`.
 
 #![allow(
     clippy::disallowed_methods,
@@ -957,4 +958,186 @@ fn check_at_scale() {
         );
     }
     println!("load average after: {}", load_average());
+}
+
+/// How many files of 50,000 call the name of rank `rank`, about as in spring-framework: 30% of
+/// them the most common one, 4% the hundredth, and few files each of the 24,000 there are.
+fn files_calling_rank(rank: usize) -> f64 {
+    let r = rank as f64;
+    let share = if rank <= 100 {
+        0.30 * r.powf(-0.45)
+    } else {
+        2.5 / r
+    };
+    share * FILES as f64
+}
+
+/// Names called in the corpus of [`callers_at_scale`].
+const CALLED_NAMES: usize = 24_000;
+
+/// SplitMix64, so that every run has the same corpus.
+struct Random(u64);
+
+impl Random {
+    fn next(&mut self) -> f64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        (z ^ (z >> 31)) as f64 / u64::MAX as f64
+    }
+
+    fn below(&mut self, n: usize) -> usize {
+        ((self.next() * n as f64) as usize).min(n - 1)
+    }
+}
+
+/// [`FILES`] classes of 20 definitions. A method's name is called in as many files as in
+/// spring-framework: 0.5% of the files or more for a tenth of the methods, 7% or more for a
+/// hundredth, and by next to none for half. Each name a file calls is called three times, half
+/// of them on a class that is named.
+fn calling_corpus() -> (Vec<(String, String)>, Vec<String>) {
+    let mut random = Random(172);
+    let mut calls: Vec<Vec<usize>> = vec![Vec::new(); FILES];
+    for rank in 1..=CALLED_NAMES {
+        for _ in 0..files_calling_rank(rank).ceil() as usize {
+            calls[random.below(FILES)].push(rank);
+        }
+    }
+    let mut files = Vec::with_capacity(FILES);
+    let mut ids = Vec::new();
+    for (f, called) in calls.iter().enumerate() {
+        let dir = spread_dir(f % SPREAD_DIRS).0;
+        let class = format!("t:{}.C{f}", dir.replace('/', "."));
+        let mut text = format!("type {class} C{f} pub 9999\n");
+        for m in 0..19 {
+            let rank = 350.0 * (random.next() / 0.1).powf(1.0 / 0.648);
+            let name = if rank < CALLED_NAMES as f64 {
+                format!("n{}", (rank as usize).max(1))
+            } else {
+                format!("quiet{f}x{m}")
+            };
+            text.push_str(&format!(
+                "fn {class}#{m}{name} {name} pub 9999 {name}(String,int) parent={class}\n"
+            ));
+            ids.push(format!("{class}#{m}{name}"));
+        }
+        for (i, rank) in called.iter().enumerate() {
+            for again in 0..3 {
+                let from = 1 + (i + again) % 19;
+                let on = if random.next() < 0.5 {
+                    let c = random.below(FILES);
+                    let dir = spread_dir(c % SPREAD_DIRS).0.replace('/', ".");
+                    format!(" recv=x type=t:{dir}.C{c}")
+                } else {
+                    String::new()
+                };
+                text.push_str(&format!("call {from} n{rank} 2{on}\n"));
+            }
+        }
+        files.push((format!("{dir}/C{f}.lnk"), text));
+    }
+    (files, ids)
+}
+
+#[test]
+#[ignore = "slow: callers in a corpus of a million definitions"]
+fn callers_at_scale() {
+    let name = "query-bench-callers";
+    let dir = init(name);
+    let (files, ids) = calling_corpus();
+    // One more file, with as many names as one file may store.
+    let mut most = String::from("fn t:most most pub 99999 most()\n");
+    for i in 0..4_096 {
+        most.push_str(&format!("call 0 most{i} 0\n"));
+    }
+    let mut stream = Stream::new();
+    stream.commit("main", None, &files);
+    stream.commit(
+        "most",
+        Some("refs/heads/main"),
+        &[("most.lnk".to_owned(), most)],
+    );
+    stream.run(&dir);
+    drop(files);
+    let (at, handle, registry) = (folder(name), open(&dir), support::link::registry(1));
+    println!("load average {}", load_average());
+    let mut idx = Index::open(&at).unwrap();
+    for name in ["main", "most"] {
+        let started = Instant::now();
+        let report = idx
+            .index_source(&handle, &branch(name), &PathFilter::all(), &registry)
+            .unwrap();
+        println!(
+            "indexed {name}: {} parsed in {:?}, write-ahead log at most {:.1} MiB",
+            report.parsed,
+            started.elapsed(),
+            report.wal_peak_bytes as f64 / f64::from(1 << 20)
+        );
+    }
+    drop(idx);
+    let conn = support::index::raw(&at);
+    let size = |sql: &str| -> i64 { conn.query_row(sql, [], |r| r.get(0)).unwrap() };
+    println!(
+        "{} definitions, {} names in {:.1} MiB of {:.1}, and {:.1} MiB of lists in the files' rows",
+        size("SELECT count(*) FROM defs"),
+        size("SELECT count(*) FROM call_names"),
+        size("SELECT sum(pgsize) FROM dbstat WHERE name = 'call_names'") as f64
+            / f64::from(1 << 20),
+        size("SELECT sum(pgsize) FROM dbstat") as f64 / f64::from(1 << 20),
+        size("SELECT sum(length(call_names)) FROM blobs") as f64 / f64::from(1 << 20),
+    );
+    drop(conn);
+
+    let mut idx = Index::open(&at).unwrap();
+    let started = Instant::now();
+    idx.check().unwrap();
+    println!("checked the whole index in {:?}", started.elapsed());
+    for pass in ["first reads", "read before"] {
+        let (mut whole, mut pages) = (Vec::new(), Vec::new());
+        let (mut searched, mut callers, mut cut) = (0, 0, 0);
+        PEAK.store(NOW.load(Relaxed), Relaxed);
+        let held = NOW.load(Relaxed);
+        for i in 0..1_500 {
+            let id = &ids[(i * 7_919) % ids.len()];
+            let started = Instant::now();
+            let mut after = None;
+            loop {
+                let page_started = Instant::now();
+                let page = idx
+                    .callers(&registry, "refs/heads/main", id, after.as_ref())
+                    .unwrap()
+                    .unwrap();
+                pages.push(page_started.elapsed());
+                searched += page.files_searched;
+                callers += page.callers.len();
+                cut += page.files_cut;
+                after = page.next;
+                if after.is_none() {
+                    break;
+                }
+            }
+            whole.push(started.elapsed());
+        }
+        let p90 = {
+            let mut sorted = whole.clone();
+            sorted.sort_unstable();
+            sorted[sorted.len() * 9 / 10]
+        };
+        let count = pages.len();
+        let (p50, p99, worst) = stats(whole);
+        let (_, page_p99, page_worst) = stats(pages);
+        println!(
+            "{pass}: whole answer p50 {} p90 {} p99 {} worst {} ms; {count} pages, p99 {} worst {} ms; \
+             {searched} files searched, {cut} cut, {callers} callers; {:.0} MiB held at most",
+            ms(p50),
+            ms(p90),
+            ms(p99),
+            ms(worst),
+            ms(page_p99),
+            ms(page_worst),
+            (PEAK.load(Relaxed) - held) as f64 / f64::from(1 << 20)
+        );
+    }
+    println!("load average {}", load_average());
 }
