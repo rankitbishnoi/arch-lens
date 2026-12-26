@@ -17,6 +17,7 @@
 
 pub mod gauge;
 pub mod index;
+pub mod link;
 pub mod meaning;
 pub mod toy;
 

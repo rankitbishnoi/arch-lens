@@ -134,6 +134,39 @@
 //! a name that 64 or more definitions have is not matched by rule 4; and of the static imports
 //! of one name the first 8 count. Core limits the whole join of a file and says when it stopped.
 //!
+//! ## A class with `$` in its name
+//!
+//! `class Foo$Bar` at the top level and `class Bar` inside `Foo` have the same ID. A type name
+//! reaches only the class declared with its last part as its name, with that class's constructors
+//! and supertypes: `Foo.Bar` the inner one and `Foo$Bar` the outer one. Methods are looked up by the
+//! ID, so where a list has both classes a call can reach a method of the other one.
+//!
+//! ## What a change affects
+//!
+//! A file that did not change can get other edges when other files of its list do. Going from one
+//! list to another, the files to join again are those that call one of these labels
+//! ([`Index::files_calling`](arch_core::index::Index::files_calling)). Files with the same content are
+//! stored once and named by one path: a path that comes with `more_paths` stands for them all, and
+//! it can be the path of a file that changed.
+//!
+//! 1. **The label of every definition that differs.** Take the file contents that only one of the
+//!    two lists holds, at whatever path, and the definitions in them, types and methods, each with
+//!    its file's package. Leave out those that are the same on both sides but for their lines and
+//!    body. A method that only has another body changes no edge.
+//! 2. **For every type among those, the labels of the methods it has or inherits.** Take all
+//!    declarations of its ID in both lists, then every type of both lists that has the last part
+//!    of one of their supertypes' names as its label, then the supertypes of those, to the end.
+//!    Add the labels of all their methods.
+//!
+//! An edge ends at a definition with the label called, and the way there goes through the
+//! receiver's type and its supertypes, which is why this is enough. The last part of the name is
+//! used because one name can mean two types: in the file that declares the type, one declared
+//! around it, and elsewhere the one in its package. It names more files than have other edges. A
+//! new or moved class can name thousands, so whoever asks needs a limit.
+//!
+//! Two cases are not covered. In a call that looks at 64 types, a longer way through one of them
+//! can leave out a type past it. And a join that core cuts short can stop at another call.
+//!
 //! # Generated members
 //!
 //! Lombok adds fields, methods, constructors and types that the source does not show. A type is
@@ -246,6 +279,8 @@ mod tokens;
 mod variables;
 mod walk;
 
+use std::borrow::Cow;
+
 use arch_core::extract::{CallLinker, FileExtraction, LanguagePack, PackError};
 
 /// The Java language pack: `.java` files, by tree-sitter-java.
@@ -283,5 +318,9 @@ impl LanguagePack for JavaPack {
 
     fn call_linker<'a>(&'a self, file: &'a FileExtraction) -> Option<Box<dyn CallLinker + 'a>> {
         Some(Box::new(link::Linker::new(file)))
+    }
+
+    fn call_labels<'a>(&self, file: &'a FileExtraction) -> Vec<Option<Cow<'a, str>>> {
+        link::call_labels(file)
     }
 }

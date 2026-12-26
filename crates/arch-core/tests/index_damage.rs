@@ -331,3 +331,46 @@ fn a_box_in_both_lists_is_checked_in_the_base_list_too() {
     assert!(is_rebuilt(&first), "{first:?}");
     assert_eq!(generation(&at), before + 1);
 }
+
+#[test]
+fn a_file_without_call_names_is_damage() {
+    // The list of names a file calls is under its checksum, however it was changed.
+    for (name, change) in [
+        (
+            "index-damage-names-lost",
+            "UPDATE blobs SET call_names = x''",
+        ),
+        (
+            "index-damage-names-odd",
+            "UPDATE blobs SET call_names = x'00'",
+        ),
+        (
+            "index-damage-names-number",
+            "UPDATE blobs SET call_names = 5",
+        ),
+    ] {
+        let dir = init(name);
+        write(&dir, "a.toy", "fn t:a a pub 2 a()\ncall 0 b 0\n");
+        commit_all(&dir, "base");
+        let at = folder(name);
+        index(&mut Index::open(&at).unwrap(), &open(&dir), &branch("main"));
+        raw(&at).execute(change, []).unwrap();
+        let mut idx = Index::open(&at).unwrap();
+        let first = settled(|| idx.file(MAIN, "a.toy"));
+        assert!(is_rebuilt(&first), "{name}: {first:?}");
+    }
+    // A file of this version with no table of names, or no column for them, is not opened.
+    for (name, change) in [
+        ("index-damage-names-table", "DROP TABLE call_names"),
+        (
+            "index-damage-names-column",
+            "ALTER TABLE blobs DROP COLUMN call_names",
+        ),
+    ] {
+        let at = indexed(name);
+        let before = generation(&at);
+        raw(&at).execute_batch(change).unwrap();
+        let mut idx = settled(|| Index::open(&at)).unwrap();
+        rebuilt_once(&at, &mut idx, before);
+    }
+}

@@ -237,7 +237,7 @@ pub(super) const NEXT_HOLDER: &str = "SELECT d.k FROM defs d WHERE d.id = ?1 AND
 
 /// The first `?3` paths of list `?2` that hold stored file `?1`, in path order, read from the
 /// `ref_blob` index (which ends in the path) without sorting.
-const FIRST_PATHS: &str =
+pub(super) const FIRST_PATHS: &str =
     "SELECT path FROM ref_files WHERE blob_id = ?1 AND ref_id = ?2 ORDER BY path LIMIT ?3";
 
 /// Up to `limit` paths of list `ref_id` that hold a definition with id `id`, in path order, each
@@ -753,6 +753,7 @@ pub(crate) mod counters {
 mod tests {
     use super::counters::LOADS;
     use super::*;
+    use crate::index::call_names::CallNames;
 
     /// The plan's steps for `sql`, one `detail` line each.
     fn plan(conn: &Connection, sql: &str) -> Vec<String> {
@@ -829,7 +830,7 @@ mod tests {
             pack_version: 1,
             format_version: FORMAT_VERSION,
         };
-        let blob_id = store::insert(&conn, key, Ok(&x)).unwrap();
+        let blob_id = store::insert(&conn, key, Ok(&x), &CallNames::default()).unwrap();
         (dir, conn, blob_id)
     }
 
@@ -922,7 +923,7 @@ mod tests {
                     pack_version: 1,
                     format_version: FORMAT_VERSION,
                 };
-                store::insert(&conn, key, Ok(&x)).unwrap()
+                store::insert(&conn, key, Ok(&x), &CallNames::default()).unwrap()
             })
             .collect();
         let mut checked = Checked::default();
@@ -985,7 +986,7 @@ mod tests {
                 pack_version: 1,
                 format_version: FORMAT_VERSION,
             };
-            let blob_id = store::insert(&conn, key, Ok(&x)).unwrap();
+            let blob_id = store::insert(&conn, key, Ok(&x), &CallNames::default()).unwrap();
             conn.execute(
                 "INSERT INTO ref_files(ref_id, path, blob_id) VALUES(1, ?1, ?2)",
                 params![format!("f{file:02}.toy"), blob_id],

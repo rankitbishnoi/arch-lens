@@ -97,6 +97,7 @@ pub(crate) fn list_files(
 mod tests {
     use super::*;
     use crate::extract::{Definition, DefinitionKind, FileExtraction, PackError, Visibility};
+    use crate::index::call_names::CallNames;
     use crate::index::store::{self, BlobKey};
 
     fn scratch(name: &str) -> (std::path::PathBuf, Connection) {
@@ -132,9 +133,15 @@ mod tests {
         a.definitions.push(def("t:A#n", DefinitionKind::Callable));
         let mut b = FileExtraction::new();
         b.definitions.push(def("t:B", DefinitionKind::Type));
-        let a = store::insert(conn, blob(&ka), Ok(&a)).unwrap();
-        let b = store::insert(conn, blob(&kb), Ok(&b)).unwrap();
-        let c = store::insert(conn, blob(&kc), Err(&PackError::new("boom"))).unwrap();
+        let a = store::insert(conn, blob(&ka), Ok(&a), &CallNames::default()).unwrap();
+        let b = store::insert(conn, blob(&kb), Ok(&b), &CallNames::default()).unwrap();
+        let c = store::insert(
+            conn,
+            blob(&kc),
+            Err(&PackError::new("boom")),
+            &CallNames::default(),
+        )
+        .unwrap();
         conn.execute(
             "INSERT INTO refs(ref_id, name, indexed_at, version) VALUES(1, 'refs/heads/main', 0, 5)",
             [],

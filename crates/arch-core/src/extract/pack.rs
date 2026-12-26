@@ -1,5 +1,7 @@
 //! The trait a language pack implements.
 
+use std::borrow::Cow;
+
 use super::{CallLinker, FileExtraction, PackError};
 
 /// A language pack: turns the bytes of one source file into what the file declares.
@@ -40,5 +42,22 @@ pub trait LanguagePack: Send + Sync {
     fn call_linker<'a>(&'a self, file: &'a FileExtraction) -> Option<Box<dyn CallLinker + 'a>> {
         let _ = file;
         None
+    }
+
+    /// For each call of `file`, in order, the label of the definitions it can reach, or `None`
+    /// when it can reach none. `file` is what [`extract`](LanguagePack::extract) returned, after
+    /// core's checks. The default is the name of each call.
+    ///
+    /// The index stores these labels, and looks up the callers of a definition by its label. So
+    /// every [`CallTarget`](super::CallTarget) that [`CallLinker::link`] gives for a call, in any
+    /// list, must be a definition with the label given here, or that caller is never found. A
+    /// label for a call that turns out to reach nothing only costs time.
+    ///
+    /// Core asks once per file while indexing, and again for each file it searches: go through
+    /// the file once, not once per call. Raise the version when the labels for the same file can
+    /// change.
+    fn call_labels<'a>(&self, file: &'a FileExtraction) -> Vec<Option<Cow<'a, str>>> {
+        let name = |c: &'a super::CallSite| Some(Cow::Borrowed(c.name.as_str()));
+        file.calls.iter().map(name).collect()
     }
 }

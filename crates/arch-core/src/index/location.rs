@@ -12,12 +12,13 @@ use super::IndexError;
 /// versions sharing a cache never open each other's files. Version 2 added each stored file's
 /// type and callable counts and namespace, and each list's version. Version 3 stores each call
 /// site's argument types and whether a type may have generated members (extraction format 2).
-pub(crate) const SCHEMA_VERSION: u32 = 3;
+/// Version 4 stores which names each stored file calls.
+pub(crate) const SCHEMA_VERSION: u32 = 4;
 
 /// Held exclusively for a whole indexing run, and while the pointer is first written.
-pub(crate) const INDEXING_LOCK: &str = "index-v3.indexing.lock";
+pub(crate) const INDEXING_LOCK: &str = "index-v4.indexing.lock";
 const _: () = assert!(
-    SCHEMA_VERSION == 3,
+    SCHEMA_VERSION == 4,
     "rename INDEXING_LOCK with the schema version"
 );
 
@@ -63,7 +64,7 @@ pub(crate) const GENERATION_SUFFIXES: [&str; 4] =
     [".sqlite", ".sqlite-wal", ".sqlite-shm", ".lock"];
 
 /// The generation a file of this schema version belongs to, when `name` is exactly
-/// `index-v3-g<N>` and one of [`GENERATION_SUFFIXES`], with `N` written as a pointer holds it.
+/// `index-v4-g<N>` and one of [`GENERATION_SUFFIXES`], with `N` written as a pointer holds it.
 pub(crate) fn generation_of(name: &str) -> Option<u64> {
     let rest = name.strip_prefix(&format!("index-v{SCHEMA_VERSION}-g"))?;
     GENERATION_SUFFIXES
@@ -74,7 +75,7 @@ pub(crate) fn generation_of(name: &str) -> Option<u64> {
 }
 
 /// Whether `name` is a temporary file left by a pointer replacement that did not finish:
-/// `.index-v3.current.tmp-<pid>-<n>`.
+/// `.index-v4.current.tmp-<pid>-<n>`.
 pub(crate) fn is_pointer_temporary(name: &str) -> bool {
     let Some(rest) = name
         .strip_prefix('.')
@@ -197,7 +198,7 @@ mod tests {
             b"1\n\n",
             b" 1\n",
             b"../x\n",
-            b"index-v3-g1.sqlite",
+            b"index-v4-g1.sqlite",
             b"99999999999999999999",
         ] {
             assert_eq!(
@@ -211,35 +212,35 @@ mod tests {
 
     #[test]
     fn generation_file_names_are_read_strictly() {
-        assert_eq!(generation_of("index-v3-g3.sqlite"), Some(3));
-        assert_eq!(generation_of("index-v3-g12.sqlite-wal"), Some(12));
-        assert_eq!(generation_of("index-v3-g12.sqlite-shm"), Some(12));
-        assert_eq!(generation_of("index-v3-g7.lock"), Some(7));
+        assert_eq!(generation_of("index-v4-g3.sqlite"), Some(3));
+        assert_eq!(generation_of("index-v4-g12.sqlite-wal"), Some(12));
+        assert_eq!(generation_of("index-v4-g12.sqlite-shm"), Some(12));
+        assert_eq!(generation_of("index-v4-g7.lock"), Some(7));
         for other in [
-            "index-v3-g0.sqlite",
-            "index-v3-g01.sqlite",
-            "index-v3-g.sqlite",
-            "index-v3-g3.sqlite-journal",
-            "index-v3-g3.db",
+            "index-v4-g0.sqlite",
+            "index-v4-g01.sqlite",
+            "index-v4-g.sqlite",
+            "index-v4-g3.sqlite-journal",
+            "index-v4-g3.db",
             "index-v1-g3.sqlite",
-            "index-v3-g99999999999999999999.lock",
-            "index-v3-g3\n.lock",
-            "index-v3.current",
-            "index-v3.indexing.lock",
+            "index-v4-g99999999999999999999.lock",
+            "index-v4-g3\n.lock",
+            "index-v4.current",
+            "index-v4.indexing.lock",
         ] {
             assert_eq!(generation_of(other), None, "{other:?}");
         }
-        assert!(is_pointer_temporary(".index-v3.current.tmp-123-0"));
-        assert!(!is_pointer_temporary(".index-v3.current.tmp-123"));
-        assert!(!is_pointer_temporary(".index-v3.current.tmp-1-2-3"));
-        assert!(!is_pointer_temporary(".index-v3.current.tmp-a-2"));
+        assert!(is_pointer_temporary(".index-v4.current.tmp-123-0"));
+        assert!(!is_pointer_temporary(".index-v4.current.tmp-123"));
+        assert!(!is_pointer_temporary(".index-v4.current.tmp-1-2-3"));
+        assert!(!is_pointer_temporary(".index-v4.current.tmp-a-2"));
         assert!(!is_pointer_temporary(".other.tmp-1-2"));
     }
 
     #[test]
     fn names_carry_the_schema_version() {
-        assert_eq!(pointer_name(), "index-v3.current");
-        assert_eq!(database_name(3), "index-v3-g3.sqlite");
-        assert_eq!(generation_lock_name(3), "index-v3-g3.lock");
+        assert_eq!(pointer_name(), "index-v4.current");
+        assert_eq!(database_name(3), "index-v4-g3.sqlite");
+        assert_eq!(generation_lock_name(3), "index-v4-g3.lock");
     }
 }

@@ -38,6 +38,7 @@ CREATE TABLE blobs(
     callables INTEGER NOT NULL,
     namespace TEXT,
     sck INTEGER NOT NULL,
+    call_names BLOB NOT NULL,
     UNIQUE(hash, pack, pack_version, format_version)
 );
 CREATE TABLE defs(
@@ -56,6 +57,11 @@ CREATE TABLE defs(
     supertypes BLOB NOT NULL,
     generated_members INTEGER NOT NULL
 );
+CREATE TABLE call_names(
+    h INTEGER NOT NULL,
+    blob_id INTEGER NOT NULL,
+    PRIMARY KEY(h, blob_id)
+) WITHOUT ROWID;
 CREATE INDEX defs_id ON defs(id);
 CREATE INDEX defs_label ON defs(label);
 CREATE TABLE refs(
@@ -186,6 +192,8 @@ fn check_columns(conn: &Connection, path: &Path) -> Result<(), IndexError> {
         "SELECT types, callables, namespace, sck FROM blobs LIMIT 0",
         "SELECT version FROM refs LIMIT 0",
         "SELECT generated_members FROM defs LIMIT 0",
+        "SELECT call_names FROM blobs LIMIT 0",
+        "SELECT h, blob_id FROM call_names LIMIT 0",
     ] {
         match conn.prepare(probe) {
             Ok(_) => {}
