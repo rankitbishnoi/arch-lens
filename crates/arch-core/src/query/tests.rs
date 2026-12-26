@@ -268,7 +268,12 @@ fn meaning_holds_each_path_and_ticket_id_once() {
     // Flow and module files keep their path; ticket records do not.
     let kept = [(".arch/flows/f.arch.json", FLOW), ("m/.arch.json", module)];
     let bytes: usize = kept.iter().map(|(p, t)| p.len() + t.len()).sum();
-    assert_eq!(m.bytes, bytes + TICKET.len() + ticket.len() + again.len());
+    // But a record whose id is not its file name is kept apart, with both.
+    let apart = ".arch/tickets/T-3.json".len() + "T-2".len();
+    assert_eq!(
+        m.bytes,
+        bytes + TICKET.len() + ticket.len() + again.len() + apart
+    );
 
     let a = &m.planned["a"];
     let names: Vec<&str> = a.iter().map(|t| &**t).collect();
@@ -2843,8 +2848,10 @@ fn a_validation_over_a_replaced_list_starts_again() {
     index_mini(q.index, &handle, &main_branch());
     assert!(validate::validate(&mut q, &pair).unwrap().is_none());
     // Also when it moves after the ids were looked up.
-    let got = validate::report(&mut q, &pair, &missing, Renames::NoBase, None);
+    let got = validate::doubt::Doubts::find(&mut q, &pair, &missing.ids);
     assert!(got.unwrap().is_none());
+    let inputs = check_inputs(&handle, &main_branch(), None, None).unwrap();
+    assert!(check::check(&mut q, &pair, &inputs).unwrap().is_none());
 }
 
 /// Each missing id is looked up once however many steps name it, and each stored file is loaded
@@ -2903,7 +2910,7 @@ fn a_validation_notices_a_list_that_moves_while_it_looks_for_doubts() {
         };
         let missing = validate::Missing::find(&mut q, &pair).unwrap().unwrap();
         let mut report = || {
-            validate::report(&mut q, &pair, &missing, Renames::NoBase, None)
+            validate::doubt::Doubts::find(&mut q, &pair, &missing.ids)
                 .unwrap()
                 .is_some()
         };
@@ -2956,4 +2963,96 @@ fn validate_is_incomplete_when_any_one_list_is_cut() {
         (unread.total, v.complete),
         (MAX_UNREAD_SOURCES as u64 + 1, false)
     );
+}
+
+/// Checks `main` of a repository with ten new types in ten files, none of which its plan names, and
+/// ten planned ones that are not there.
+fn checking(name: &str) -> impl FnMut() -> Check + use<> {
+    let ids: Vec<String> = (0..10).map(|i| format!("\"t:Lost{i}\"")).collect();
+    let record = format!(
+        r#"{{ "id": "T-1", "kind": "ticket", "title": "t", "result": null,
+            "plan": {{ "nodes": {{ "add": [{}] }} }} }}"#,
+        ids.join(", ")
+    );
+    let files = [("a.mini".to_owned(), "type t:A\n".to_owned())];
+    let (dir, at) = mini_repo(name, &files, "{}");
+    git(&dir, &["branch", "base"]);
+    std::fs::create_dir_all(dir.join(".arch/tickets")).unwrap();
+    std::fs::write(dir.join(".arch/tickets/T-1.json"), record).unwrap();
+    for i in 0..10 {
+        std::fs::write(dir.join(format!("n{i}.mini")), format!("type t:N{i}\n")).unwrap();
+    }
+    git(&dir, &["add", "-A"]);
+    git(&dir, &["commit", "-q", "-m", "ten"]);
+    let handle = GitReader::open_isolated(&dir).unwrap().handle();
+    let inputs = check_inputs(&handle, &main_branch(), Some("base"), Some("T-1")).unwrap();
+    let BaseCommit::Found { commit } = &inputs.base else {
+        panic!("{inputs:?}")
+    };
+    let mut index = Index::open(&at).unwrap();
+    index_mini(
+        &mut index,
+        &handle,
+        &Source::Commit(commit.parse().unwrap()),
+    );
+    index_mini(&mut index, &handle, &main_branch());
+    let mut cache = QueryCache::new();
+    move || {
+        Query::new(&mut index, &handle, &mut cache)
+            .check(&main_branch(), &inputs)
+            .unwrap()
+    }
+}
+
+#[test]
+fn check_lists_stop_with_exact_totals() {
+    let mut run = checking("check-cut");
+    let whole = run();
+    assert!(whole.complete, "{whole:?}");
+    assert_eq!((whole.summary.not_built, whole.summary.unplanned), (10, 10));
+    let cut = limited(&FINDINGS, 4, &mut run);
+    assert_eq!((cut.plan.items.len(), cut.unplanned.items.len()), (4, 4));
+    assert_eq!(cut.summary, whole.summary);
+    assert_eq!((cut.plan.total, cut.unplanned.total), (10, 10));
+    assert!(!cut.complete);
+    assert_eq!(cut.plan.items[..], whole.plan.items[..4]);
+    // The plan comes first when there is no room for everything.
+    let entry = std::mem::size_of::<PlanEntry>() + "t:Lost0".len();
+    let tight = limited(&VALIDATION_BYTES, 10 * entry, &mut run);
+    assert_eq!(tight.plan.items.len(), 10);
+    assert!(tight.unplanned.items.is_empty() && !tight.complete);
+    assert_eq!(tight.summary, whole.summary);
+}
+
+/// Nothing is known of what changed, so no entry is built or not built, and nothing reads as clean.
+#[test]
+fn check_with_a_refused_diff_is_not_clean() {
+    let mut run = checking("check-refused");
+    let refused = limited(&diff::tests::BUDGET, 1, &mut run);
+    assert!(
+        matches!(&refused.comparison, Comparison::NotCompared { message } if message.contains("diff")),
+        "{:?}",
+        refused.comparison
+    );
+    assert_eq!((refused.summary.unsure, refused.plan.total), (10, 10));
+    assert_eq!((refused.unplanned.total, refused.unassigned), (0, None));
+    assert!(!refused.complete);
+}
+
+/// A record past what one snapshot reads is not said to be missing.
+#[test]
+fn check_with_a_record_that_was_not_read_says_so() {
+    let c = limited(&MEANING_FILES, 0, || checking("check-not-read")());
+    assert_eq!((c.ticket, c.complete), (TicketState::NotRead, false));
+    // `system.json` too.
+    assert_eq!(c.validation.left_out, 2);
+}
+
+/// A planned id that nothing has is not known to be nowhere when a file was not looked at.
+#[test]
+fn check_that_did_not_look_at_every_file_is_not_complete() {
+    let mut run = checking("check-unchecked");
+    let c = limited(&VALIDATION_READ, 0, &mut run);
+    assert_eq!((c.unchecked_sources, c.complete), (11, false));
+    assert_eq!(c.summary, run().summary);
 }

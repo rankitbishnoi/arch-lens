@@ -24,7 +24,9 @@ use std::time::{Duration, Instant};
 
 use arch_core::git_reader::{PathFilter, Source};
 use arch_core::index::Index;
-use arch_core::query::{Query, QueryCache, QueryError, ScreenRef, Snapshots};
+use arch_core::query::{
+    BaseCommit, Query, QueryCache, QueryError, ScreenRef, Snapshots, check_inputs,
+};
 use support::index::{branch, folder, open, registry};
 use support::{git, git_command, init};
 
@@ -860,6 +862,98 @@ fn validation_at_scale() {
             format!("{}/{}/{}", ms(w.0), ms(w.1), ms(w.2)),
             peak as f64 / 1e6,
             sqlite as f64 / 1e6,
+        );
+    }
+    println!("load average after: {}", load_average());
+}
+
+/// A check of a branch that changed 1,000 files, over the main corpus with each file declaring its
+/// package. The plan names 1,000 of its changes; `lost` also names an id that is nowhere, so every
+/// stored file is looked at.
+#[test]
+#[ignore = "slow: a check at a million definitions"]
+fn check_at_scale() {
+    const SAMPLES: usize = 15;
+    const CHANGED: usize = 1_000;
+    let dir = init("query-bench-check");
+    let total = std::env::var("ARCH_LENS_BENCH_FILES")
+        .map_or(FILES, |n| n.parse().expect("a number of files"));
+    let (code, ids) = corpus(total);
+    println!("{total} files");
+    let with_package = |(path, text): &(String, String)| {
+        let package = path.rsplit_once('/').unwrap().0.replace('/', ".");
+        (path.clone(), format!("ns {package}\n{text}"))
+    };
+    let mut files: Vec<(String, String)> = code.iter().map(with_package).collect();
+    let chosen: Vec<usize> = (0..CHANGED).map(|i| i * (total / CHANGED)).collect();
+    let edited: Vec<(String, String)> = chosen
+        .iter()
+        .map(|&f| {
+            let (path, text) = &files[f];
+            let id = &ids[f];
+            let more = format!("fn {id}#extra extra pub 29 extra() parent={id}\n");
+            (path.clone(), format!("{text}{more}"))
+        })
+        .collect();
+    files.extend(meaning(&ids));
+    files.push((".arch/system.json".to_owned(), system(false)));
+    let plan = |more: &str| {
+        let adds: Vec<String> = chosen
+            .iter()
+            .map(|&f| format!("\"{}#extra\"", ids[f]))
+            .collect();
+        let text = format!(
+            r#"{{ "id": "ABC-1", "kind": "ticket", "title": "T", "result": null,
+                "plan": {{ "nodes": {{ "add": [{}{more}] }} }} }}"#,
+            adds.join(", ")
+        );
+        (".arch/tickets/ABC-1.json".to_owned(), text)
+    };
+    let mut stream = Stream::new();
+    stream.commit("main", None, &files);
+    for (name, more) in [("planned", ""), ("lost", ", \"t:nowhere\"")] {
+        let mut changes = edited.clone();
+        changes.push(plan(more));
+        stream.commit(name, Some("refs/heads/main"), &changes);
+    }
+    stream.run(&dir);
+    let at = folder("query-bench-check");
+    let handle = open(&dir);
+    println!("load average before: {}", load_average());
+    for name in ["planned", "lost"] {
+        let source = branch(name);
+        let inputs = check_inputs(&handle, &source, Some("main"), Some("ABC-1")).unwrap();
+        let BaseCommit::Found { commit } = &inputs.base else {
+            panic!("{inputs:?}")
+        };
+        for source in [&Source::Commit(commit.parse().unwrap()), &source] {
+            Index::open(&at)
+                .unwrap()
+                .index_source(&handle, source, &PathFilter::all(), &registry())
+                .unwrap();
+        }
+        let mut idx = Index::open(&at).unwrap();
+        let mut cache = QueryCache::new();
+        let mut times = Vec::new();
+        let before = NOW.load(Relaxed);
+        PEAK.store(before, Relaxed);
+        for _ in 0..SAMPLES {
+            let t = Instant::now();
+            let c = Query::new(&mut idx, &handle, &mut cache)
+                .check(&source, &inputs)
+                .unwrap();
+            times.push(t.elapsed());
+            assert_eq!(c.summary.built, CHANGED as u64);
+            assert_eq!(c.summary.not_built, u64::from(name == "lost"));
+        }
+        let peak = PEAK.load(Relaxed) - before;
+        let (p50, p99, max) = stats(times);
+        println!(
+            "check, {name:<8} {}/{}/{} ms, peak {:.1} MB",
+            ms(p50),
+            ms(p99),
+            ms(max),
+            peak as f64 / 1e6
         );
     }
     println!("load average after: {}", load_average());

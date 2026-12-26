@@ -2,7 +2,7 @@
 //! missing, their new ids from a base list, and the lists within their bounds. Which missing ids
 //! may be in a file that could not be read is in [`doubt`].
 
-mod doubt;
+pub(super) mod doubt;
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -33,7 +33,7 @@ pub const MAX_VALIDATION_READ_BYTES: usize = 1 << 30;
 pub const MAX_UNREAD_SOURCES: usize = 100;
 
 /// The most new ids given for one missing id.
-const MAX_RENAMED_TO: usize = 16;
+pub(super) const MAX_RENAMED_TO: usize = 16;
 
 /// An `.arch` file that cannot be used: it does not match its schema, or cannot be read. Only its
 /// first error is here, so mending that one can show the next.
@@ -260,7 +260,7 @@ pub struct Validation {
 }
 
 /// The most findings listed of each kind: [`MAX_FINDINGS`], or less in tests.
-fn max_findings() -> usize {
+pub(super) fn max_findings() -> usize {
     #[cfg(test)]
     if let Some(n) = super::tests::FINDINGS.with(std::cell::Cell::get) {
         return n;
@@ -269,7 +269,7 @@ fn max_findings() -> usize {
 }
 
 /// The most bytes listed: [`MAX_VALIDATION_BYTES`], or less in tests.
-fn max_bytes() -> usize {
+pub(super) fn max_bytes() -> usize {
     #[cfg(test)]
     if let Some(n) = super::tests::VALIDATION_BYTES.with(std::cell::Cell::get) {
         return n;
@@ -280,7 +280,7 @@ fn max_bytes() -> usize {
 /// The ids that steps and annotations name and nothing has.
 pub(super) struct Missing<'m> {
     /// Each once, sorted.
-    ids: Vec<&'m str>,
+    pub(super) ids: Vec<&'m str>,
     at: HashMap<&'m str, usize>,
 }
 
@@ -344,41 +344,87 @@ pub(super) fn validate(q: &mut Query<'_>, pair: &Pair) -> Result<Option<Validati
     let Some(missing) = Missing::find(q, pair)? else {
         return Ok(None);
     };
-    let (renames, diff) = if missing.ids.is_empty() {
-        (Renames::NotNeeded, None)
-    } else if pair.base.is_none() {
-        (Renames::NoBase, None)
-    } else {
-        match diff::diff(q, pair) {
-            Ok(Some(diff)) => (Renames::Compared, Some(diff)),
-            Ok(None) => return Ok(None),
-            Err(e @ (QueryError::DiffTooLarge { .. } | QueryError::Git(_))) => {
-                let message = e.to_string();
-                (Renames::NotCompared { message }, None)
-            }
-            Err(e) => return Err(e),
-        }
+    if missing.ids.is_empty() {
+        let doubts = Doubts::default();
+        return report(q, pair, &missing, Compared::NotNeeded, &doubts).map(Some);
+    }
+    let Some(compared) = Compared::of(q, pair)? else {
+        return Ok(None);
     };
-    report(q, pair, &missing, renames, diff.as_ref())
+    let Some(doubts) = Doubts::find(q, pair, &missing.ids)? else {
+        return Ok(None);
+    };
+    report(q, pair, &missing, compared.as_ref(), &doubts).map(Some)
 }
 
-/// The report, given what is missing and, when the two lists were compared, their diff: a caller
-/// that has it already does not work it out again.
+/// Whether the two lists were compared, with their diff.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Compared<D> {
+    /// Nothing needs it.
+    NotNeeded,
+    /// There is no base list.
+    NoBase,
+    /// They were.
+    Diff(D),
+}
+
+/// A diff, or why it was refused or could not be read.
+type Outcome = Result<Diff, String>;
+
+impl Compared<Outcome> {
+    /// Compares `pair`'s two lists. `None` when one moved.
+    pub(super) fn of(q: &mut Query<'_>, pair: &Pair) -> Result<Option<Self>, QueryError> {
+        if pair.base.is_none() {
+            return Ok(Some(Compared::NoBase));
+        }
+        Ok(match diff::diff(q, pair) {
+            Ok(Some(diff)) => Some(Compared::Diff(Ok(diff))),
+            Ok(None) => None,
+            Err(e @ (QueryError::DiffTooLarge { .. } | QueryError::Git(_))) => {
+                Some(Compared::Diff(Err(e.to_string())))
+            }
+            Err(e) => return Err(e),
+        })
+    }
+
+    pub(super) fn as_ref(&self) -> Compared<&Outcome> {
+        match self {
+            Compared::NotNeeded => Compared::NotNeeded,
+            Compared::NoBase => Compared::NoBase,
+            Compared::Diff(diff) => Compared::Diff(diff),
+        }
+    }
+}
+
+/// The report, given what is missing, what comparing the two lists gave, and what the files that
+/// were not fully read leave open: a caller that needs them too works them out once. The first of
+/// `doubts` are those of the missing ids; any others are the caller's own.
 pub(super) fn report(
-    q: &mut Query<'_>,
+    q: &Query<'_>,
     pair: &Pair,
     missing: &Missing<'_>,
-    renames: Renames,
-    diff: Option<&Diff>,
-) -> Result<Option<Validation>, QueryError> {
+    compared: Compared<&Outcome>,
+    doubts: &Doubts,
+) -> Result<Validation, QueryError> {
     let meaning = &*pair.compare.meaning;
+    let (renames, diff) = match compared {
+        _ if missing.ids.is_empty() => (Renames::NotNeeded, None),
+        Compared::NotNeeded => (Renames::NotNeeded, None),
+        Compared::NoBase => (Renames::NoBase, None),
+        Compared::Diff(Ok(diff)) => (Renames::Compared, Some(diff)),
+        Compared::Diff(Err(message)) => (
+            Renames::NotCompared {
+                message: message.clone(),
+            },
+            None,
+        ),
+    };
     let mut sparse = None;
-    let mut doubts = Doubts::default();
-    if !missing.ids.is_empty() {
-        let Some(found) = Doubts::find(q, pair, &missing.ids)? else {
-            return Ok(None);
-        };
-        doubts = found;
+    // Files that were not fully read matter only when something is missing.
+    let none = Doubts::default();
+    let doubts = if missing.ids.is_empty() {
+        &none
+    } else {
         // A sparse checkout leaves files out on purpose, so what they define reads as gone.
         if pair.compare.state.commit.is_none() && q.handle.worktree_is_sparse()? {
             sparse = Some(Problem::WorktreeNotAsCommitted {
@@ -386,7 +432,8 @@ pub(super) fn report(
                 sparse: true,
             });
         }
-    }
+        doubts
+    };
     let told = diff.map(|d| told(missing, d)).unwrap_or_default();
     let system_broken = meaning.unusable(SYSTEM_FILE).is_some();
     let system_file: Arc<str> = SYSTEM_FILE.into();
@@ -439,7 +486,7 @@ pub(super) fn report(
     }
     let (left_out, unchecked_flows) = (meaning.files_left_out, meaning.flows_left_out);
     let skipped_paths = meaning.skipped_paths;
-    Ok(Some(Validation {
+    Ok(Validation {
         snapshots: Snapshots {
             compare: pair.compare.snapshot(),
             base: pair.base.as_ref().map(|b| b.snapshot()),
@@ -464,7 +511,7 @@ pub(super) fn report(
         left_out,
         unchecked_flows,
         problems,
-    }))
+    })
 }
 
 /// Makes the lists within their bounds. Each counts everything, and stops listing at the first

@@ -871,7 +871,7 @@ impl<'p> Places<'p> {
 }
 
 /// Why the working tree's files may differ from a commit's without anyone having edited them.
-fn worktree_problem(handle: &ReaderHandle) -> Result<Option<Problem>, QueryError> {
+pub(super) fn worktree_problem(handle: &ReaderHandle) -> Result<Option<Problem>, QueryError> {
     // An attributes file too large to read may well set one.
     let filters = match handle.worktree_filters_active() {
         Ok(active) => active,

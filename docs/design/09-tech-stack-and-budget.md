@@ -920,6 +920,23 @@ method renamed 2.4 / 0.8 ms, and 3.9 / 1.6 with a base.
 
 **Not measured:** Linux; real Java repositories; a repository past the 1 GiB limit at this size.
 
+### Plan-vs-PR check (measured 2026-12-25)
+
+`Query::check` over the same corpus, on a branch that changed 1,000 files, with a plan of 1,000 nodes.
+`crates/arch-core/tests/query_bench.rs::check_at_scale`, release build, toy pack, 15 samples on one open
+index. Load average 8.0 before and 6.0 after, so the machine was busy.
+
+| Plan | p50 / p99 / max, ms | Most memory, MB |
+|---|---|---|
+| Every planned node was built | 211.2 / 362.7 / 362.7 | 21.3 |
+| One more names a node that is nowhere | 1376.0 / 1725.2 / 1725.2 | 24.0 |
+
+The second row costs what one missing ID costs validation: every stored file is read to find those that
+were not fully read. The two share one search.
+
+**Not measured:** Linux; a quiet machine; real Java repositories. Changed lines are not compared yet, so
+their cost is not in these figures.
+
 ## Resource budget (revised)
 
 | Item | Target |
