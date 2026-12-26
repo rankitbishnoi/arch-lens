@@ -25,7 +25,8 @@ All notable changes to ArchLens are recorded here. The format follows
   64 MiB (4 MiB for one directory), with an error that names the path and the size, so one huge
   file or a tree built to repeat itself cannot use up memory. `ReadLimits` changes the file and
   listing ceilings when a repository is opened. Listing `WORKTREE` still includes a larger file,
-  and refuses a tracked `.gitignore` over 1 MiB.
+  and refuses a tracked `.gitignore` over 1 MiB; looking up one file refuses only for those in the
+  folders above it.
 - `arch-core` also stops comparing past a set amount of work, so comparing two commits, or two
   versions of one file, cannot run for minutes on crafted input. Two commits whose changed
   directories come to more than the listing ceiling are refused with an error, never with part of

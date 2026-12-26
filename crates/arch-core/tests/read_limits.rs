@@ -606,10 +606,16 @@ fn oversized_tracked_gitignore_is_refused_before_the_walk() {
     write(&dir, "sub/.gitignore", comment(MAX + 1));
     let expected = |path: &str| (Oversized::File, path.to_owned(), MAX + 1, MAX);
     assert_eq!(refused(&dir), expected("sub/.gitignore"));
-    // Every call that walks the working tree is covered.
+    // Every call that walks the whole working tree is covered; a lookup, only below it.
     let handle = open(&dir, ReadLimits::default());
-    too_large(handle.worktree_entry("a.txt"));
     too_large(handle.worktree_filters_active());
+    write(&dir, "sub/b.txt", "b");
+    assert!(handle.worktree_entry("a.txt").unwrap().is_some());
+    assert_eq!(
+        too_large(handle.worktree_entry("sub/b.txt")),
+        expected("sub/.gitignore")
+    );
+    std::fs::remove_file(dir.join("sub/b.txt")).unwrap();
     // A ref listing does not read it.
     assert!(handle.files(&main_ref(), &PathFilter::all()).is_ok());
 
@@ -630,6 +636,197 @@ fn oversized_tracked_gitignore_is_refused_before_the_walk() {
     git(&dir, &["update-index", "--skip-worktree", ".gitignore"]);
     std::fs::remove_file(dir.join(".gitignore")).unwrap();
     assert_eq!(refused(&dir), expected(".gitignore"));
+}
+
+/// A `.gitignore` one byte over the ceiling, whose one rule is `*.tmp`.
+fn oversized_ignoring_tmp() -> Vec<u8> {
+    let mut content = b"*.tmp\n#".to_vec();
+    content.resize((1 << 20) + 1, b'x');
+    content
+}
+
+/// The path a lookup of `path` refuses, for its size.
+fn refused_lookup(dir: &Path, path: &str) -> String {
+    let looked_up = open(dir, ReadLimits::default()).worktree_entry(path);
+    let (what, refused, size, limit) = too_large(looked_up);
+    assert_eq!(
+        (what, size, limit),
+        (Oversized::File, (1 << 20) + 1, 1 << 20)
+    );
+    refused
+}
+
+#[test]
+fn a_lookup_is_refused_below_an_oversized_gitignore() {
+    // In the root, and two folders up. A tracked path is refused as an untracked one is.
+    let dir = init("limits-lookup-above");
+    write(&dir, "a/b/c/tracked.txt", "t");
+    write(&dir, "beside/tracked.txt", "t");
+    for at in [".gitignore", "a/.gitignore"] {
+        write(&dir, at, oversized_ignoring_tmp());
+        commit_all(&dir, at);
+        write(&dir, "a/b/c/new.txt", "n");
+        for path in ["a/b/c/tracked.txt", "a/b/c/new.txt"] {
+            assert_eq!(refused_lookup(&dir, path), at);
+        }
+        for path in ["a/b/c/new.txt", at] {
+            std::fs::remove_file(dir.join(path)).unwrap();
+        }
+        commit_all(&dir, "without it");
+    }
+
+    // One that is not tracked is the user's own, and its rules apply.
+    write(&dir, "a/.gitignore", oversized_ignoring_tmp());
+    write(&dir, "a/b/c/new.txt", "n");
+    write(&dir, "a/b/c/new.tmp", "n");
+    let handle = open(&dir, ReadLimits::default());
+    let looked_up = |path: &str| handle.worktree_entry(path).unwrap();
+    assert!(looked_up("a/b/c/new.txt").is_some());
+    assert_eq!(looked_up("a/b/c/new.tmp"), None);
+
+    // It stays so beside a tracked one of the same size, which refuses only what is below it.
+    write(&dir, "beside/.gitignore", oversized_ignoring_tmp());
+    git(&dir, &["add", "beside/.gitignore"]);
+    let handle = open(&dir, ReadLimits::default());
+    assert!(handle.worktree_entry("a/b/c/new.txt").unwrap().is_some());
+    assert_eq!(
+        refused_lookup(&dir, "beside/tracked.txt"),
+        "beside/.gitignore"
+    );
+
+    // Deleted, it has no rules left to read.
+    std::fs::remove_file(dir.join("beside/.gitignore")).unwrap();
+    let handle = open(&dir, ReadLimits::default());
+    assert!(
+        handle
+            .worktree_entry("beside/tracked.txt")
+            .unwrap()
+            .is_some()
+    );
+
+    // Left out by a sparse checkout, it is read from the repository instead.
+    git(
+        &dir,
+        &["update-index", "--skip-worktree", "beside/.gitignore"],
+    );
+    assert_eq!(
+        refused_lookup(&dir, "beside/tracked.txt"),
+        "beside/.gitignore"
+    );
+    let handle = open(&dir, ReadLimits::default());
+    assert!(handle.worktree_entry("a/b/c/new.txt").unwrap().is_some());
+}
+
+/// git and editors save a file by renaming a new one over it. A lookup at that moment must not
+/// take a tracked `.gitignore` for the user's own.
+#[test]
+fn a_gitignore_replaced_during_a_lookup_is_still_refused() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    // On macOS `Z` is the folder `z` too.
+    let folders: &[&str] = if cfg!(target_os = "macos") {
+        &["z", "Z"]
+    } else {
+        &["z"]
+    };
+    let dir = init("limits-lookup-replaced");
+    // Looked at before the one in `z`, which gives the replacement time to happen.
+    for i in 0..50 {
+        write(&dir, &format!("a{i}/.gitignore"), "*.tmp\n");
+    }
+    write(&dir, "z/.gitignore", oversized_ignoring_tmp());
+    commit_all(&dir, "one");
+    write(&dir, "z/new.txt", "n");
+
+    let handle = open(&dir, ReadLimits::default());
+    let done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !done.load(Ordering::Relaxed) {
+                write(&dir, ".git/new", oversized_ignoring_tmp());
+                std::fs::rename(dir.join(".git/new"), dir.join("z/.gitignore")).unwrap();
+            }
+        });
+        let passed = (0..200)
+            .flat_map(|_| folders)
+            .filter(|folder| {
+                let looked_up = handle.worktree_entry(&format!("{folder}/new.txt"));
+                !matches!(looked_up, Err(Error::TooLarge { .. }))
+            })
+            .count();
+        done.store(true, Ordering::Relaxed);
+        assert_eq!(passed, 0);
+    });
+}
+
+/// Records `dir`'s file at `on_disk` in the index under the name `tracked_as`, as a commit made
+/// on another machine can.
+#[cfg(target_os = "macos")]
+fn track_as(dir: &Path, on_disk: &str, tracked_as: &str) {
+    let id = git(dir, &["hash-object", "-w", on_disk]);
+    let entry = format!("100644,{id},{tracked_as}");
+    let as_written = "core.precomposeUnicode=false";
+    git(
+        dir,
+        &[
+            "-c",
+            as_written,
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &entry,
+        ],
+    );
+    let listed = git(dir, &["-c", as_written, "ls-files", "-z"]);
+    assert!(listed.contains(tracked_as), "{listed:?}");
+}
+
+/// On a disk where two spellings name one folder, the index can hold either.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_folder_spelled_another_way_is_still_checked() {
+    for (name, tracked, on_disk) in [
+        ("decomposed", "e\u{301}/.gitignore", "\u{e9}/.gitignore"),
+        ("capital", "\u{c9}/.gitignore", "\u{e9}/.gitignore"),
+        ("ascii", "Sub/.GitIgnore", "sub/.gitignore"),
+    ] {
+        let dir = init(&format!("limits-lookup-{name}"));
+        write(&dir, on_disk, oversized_ignoring_tmp());
+        track_as(&dir, on_disk, tracked);
+        let beside = on_disk.replace(".gitignore", "a.tmp");
+        write(&dir, &beside, "a");
+        assert_eq!(refused_lookup(&dir, &beside), tracked);
+    }
+
+    // The same for one that a sparse checkout leaves out.
+    let dir = init("limits-lookup-left-out");
+    write(&dir, "Sub/.gitignore", oversized_ignoring_tmp());
+    commit_all(&dir, "capital");
+    git(&dir, &["update-index", "--skip-worktree", "Sub/.gitignore"]);
+    std::fs::remove_file(dir.join("Sub/.gitignore")).unwrap();
+    write(&dir, "Sub/new.txt", "n");
+    assert_eq!(refused_lookup(&dir, "sub/new.txt"), "Sub/.gitignore");
+}
+
+/// An unreadable `.gitignore` does not fail the lookup of a tracked file beside it.
+#[cfg(unix)]
+#[test]
+fn a_lookup_passes_over_an_unreadable_gitignore() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = init("limits-lookup-unreadable");
+    write(&dir, "sub/.gitignore", "*.tmp\n");
+    write(&dir, "sub/a.txt", "a");
+    commit_all(&dir, "one");
+    let locked = dir.join("sub/.gitignore");
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    // Root reads it anyway; there is nothing to prove there.
+    let unreadable = std::fs::read(&locked).is_err();
+    let looked_up = open(&dir, ReadLimits::default()).worktree_entry("sub/a.txt");
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o644)).unwrap();
+    if unreadable {
+        assert!(looked_up.unwrap().is_some());
+    }
 }
 
 /// A `.gitignore` that cannot be opened, or is in a directory that cannot be, changes nothing
