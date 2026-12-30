@@ -9,7 +9,7 @@
 | Parsing | `tree-sitter` + `tree-sitter-java` (v0.1), later `-rust`, `-typescript` |
 | MCP | `rmcp` (server, macros, stdio transport) |
 | HTTP, SSE, embedded UI | `axum` + `rust-embed` |
-| Watching | `notify` + debouncer (150 ms). Where OS watch limits are too low for a large tree (Linux inotify), fall back to watching git's index file and `.arch/`. **Changed:** watches `.arch/`, `**/.arch.json` **and** source files of enabled languages, ignoring `.gitignore`d and build directories, because the skeleton regenerates for `WORKTREE` |
+| Watching | `notify`, with our own debounce (150 ms of quiet). Where OS watch limits are too low for a large tree (Linux inotify), it falls back to watching git's index file, refs and `.arch/`. See "Watching the working tree" below. **Changed:** watches `.arch/`, `**/.arch.json` **and** source files of enabled languages, ignoring `.gitignore`d and build directories, because the skeleton regenerates for `WORKTREE` |
 | Schema | `serde` + `schemars` → `.arch/schema.json` → TS types for the UI |
 | Strings | `Arc<str>` interning across graphs |
 | Index | **New:** on-disk SQLite index (bundled, `rusqlite`) in the user cache directory: definitions per blob, ref → file lists, symbol table, full-text search (FTS5). Replaces the in-memory merged graph. Store measured against `redb` and confirmed: see "Index store" below |
@@ -73,7 +73,8 @@ Each version was exercised in throwaway probes outside the repo, not just looked
 
 Platform: the probes ran on macOS arm64, with rustc 1.100.1 and Node 24.14.1. CI builds and tests on
 ubuntu-24.04 and macos-26. Not yet verified on Linux: the watcher (Linux uses a different
-`notify` backend, inotify) and the index benchmarks. Windows: not supported in v0.1.
+`notify` backend, inotify) and the index benchmarks. The watcher has since been built and is tested
+on both. Windows: not supported in v0.1.
 
 ### Rust
 
@@ -85,8 +86,7 @@ ubuntu-24.04 and macos-26. Not yet verified on Linux: the watcher (Linux uses a 
 | `rmcp` | 3.13.0 | 2026-12-09 | `default-features = false`, `server`, `macros`, `transport-io` | crates.io, modelcontextprotocol/rust-sdk |
 | `axum` | 0.8.9 | 2026-04-14 | `default-features = false`, `http1`, `tokio` (see findings) | crates.io, tokio-rs/axum |
 | `tokio` | 1.54.2 | 2026-12-11 | `default-features = false`, `rt`, `macros`, `net` | crates.io, tokio-rs/tokio |
-| `notify` | 9.0.0 | 2026-11-21 | default | crates.io, notify-rs/notify |
-| `notify-debouncer-full` | 0.8.0 | 2026-11-21 | default (**proposed** over `-mini`, see below) | crates.io, notify-rs/notify |
+| `notify` | 9.0.1 | 2026-12-19 | default; licence CC0-1.0, accepted (decision log 40) | crates.io, notify-rs/notify |
 | `rust-embed` | 8.14.0 | 2026-11-11 | `mime-guess` (content types; see findings) | crates.io, pyrossh.dev/repos/rust-embed |
 | `serde` | 1.0.230 | 2026-12-08 | `derive` | crates.io, serde-rs/serde |
 | `schemars` | 1.2.3 | 2026-10-12 | default; the same copy `rmcp` uses | crates.io, GREsau/schemars |
@@ -154,9 +154,11 @@ themselves.
   `serde_urlencoded`, `tracing`, `tracing-core`). The `make` release binary, UI embedded, went
   from 2,321,424 bytes with default features to 2,276,048 bytes (−45,376, about 2%) on macOS
   arm64 with rustc 1.100.1 (measured 2026-12-21).
-- **Proposed: `notify-debouncer-full` instead of `-mini`.** Both build against `notify` 9; only
-  `-full` was checked for a delivered event. Now that source files are watched too (Watching row
-  above), rename tracking and file IDs matter, and only `-full` provides them.
+- **Changed: `notify` alone, without a debouncer.** `notify-debouncer-full` was proposed for its
+  rename tracking and file ids. The index goes by path and content, so it needs neither, and the
+  debouncer keeps a queue for each path without a limit. Quiet alone is not enough either: git
+  pauses for longer than 150 ms in the middle of a switch, so the watcher goes by git's lock. It is
+  9.0.1, because 9.0.0 wakes twice a second on macOS while nothing happens.
 - **Workaround: `elkjs` 0.12.2 type declarations fail a full library check** (TS2536 in
   `elk-api.d.ts`) under TypeScript 7.0.2 and 6.0.3 alike. Set `skipLibCheck: true`, which the
   Vite React template also sets.
@@ -767,6 +769,49 @@ on macOS arm64 with 11 cores, on generated Java files of about 1.7 kB, ten to a 
   `.gitignore` files alone took 3.9 s before. 200 files, each 200 folders down a path of its own,
   took two runs of about 4.3 s.
 - Not measured on Linux.
+
+### Watching the working tree (measured 2026-12-30)
+
+`arch_cli::watcher` notices changes through `notify` 9.0.1 and gives them to
+`Index::update_worktree` (decision log 40). No command starts it yet.
+
+- **What is watched.** macOS: one FSEvents stream on the root. What happens in ignored folders and
+  nested repositories is dropped before any file is looked at. Linux: one inotify watch for each
+  folder that is not ignored, so `target` and `node_modules` take none. Both: git's index and its
+  lock, `HEAD`, the refs and `info/exclude`, which are outside the tree in a linked worktree.
+- **A new folder on Linux** is watched first and then looked into, again and again until nothing new
+  is in it. The other way round, a file made between the two would never be seen.
+- **When.** After 150 ms of quiet, or 2 s. Never while git's `index.lock` exists.
+- **After a run it rests** for four times as long as the run took. Runs over some changes, runs that
+  read every file, and reading the refs each have a rest of their own, so none holds up the others.
+- **Past the limit** on inotify watches, or 100,000 folders, it gives all its watches back and watches
+  only the root, git's files and up to 1,000 folders of `.arch/`, following no link. A change is then seen when it is staged, committed or
+  checked out, and each of these reads every file. A CI step on Linux tests it with a limit of 128.
+
+**Idle:** under 1 ms of processor time in 600 s, less than 0.0002%, for the whole process, with
+nothing reported meanwhile. Measured on macOS arm64 with the settings of the shipped binary, on a
+shallow clone of JDK 25 with 51,350 Java files in the list. Reading them all for the first time took
+386 s there, 125 s of it processor time, on a busy machine with a security scanner.
+
+**git's lock:** in a repository of 1,000 files, git held it during every change to the working tree
+that a rebase, `reset --hard`, a merge, `stash`, `stash pop`, `checkout -- .` and `restore` made. A
+switch had shown the same before. `git apply`, `git clean` and editors change files without it.
+
+**Paths that differ only in case.** Where git ignores case, gix compares each such path in the index
+with all the others. With 50,000 spellings of one path, one lookup took 15.5 s. A walk is now given
+a copy of the index with one spelling for each path as soon as a file or folder has more than 64.
+The first lookup after the index changed then took 46 ms, and the next ones 2 ms. The table gix uses
+has a hash without a key, so names can also be chosen to collide: 50,000 such folders took 14.2 s.
+So the table is filled once with the hashes alone, and when that takes far more steps than it
+should, gix is told not to ignore case for that repository, and an ignore rule then also applies to
+a file that git tracks in another case. Names chosen with that check in mind still pass it: 150,000
+folders with 300,000 files took 12.5 s. That needs a hash with a key in gix.
+
+**Binary:** the `make` release binary went from 2,276,048 to 2,276,256 bytes, because no command
+starts the watcher yet. In a small program with the same settings, `notify` adds 121 kB.
+
+Not measured: network drives, sleep, and how long a full run takes on Linux after each `git add` in
+the fallback.
 
 ### Text search (measured 2026-12-13)
 

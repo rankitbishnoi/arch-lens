@@ -91,8 +91,15 @@ All notable changes to ArchLens are recorded here. The format follows
   listing of the names. The work of one call is bounded, and it returns what it left for the next.
   It asks its caller, at least every 200 files, whether git is writing them, and waits while it
   is. One file that cannot be read does not stop an update of the others.
-  `ReaderHandle::watch_plan` says which folders a file watcher should watch. No command uses
-  either yet.
+  `ReaderHandle::watch_plan` says which folders a file watcher should watch.
+- `arch-cli` has a file watcher, `arch_cli::watcher::Watcher`, that keeps the index of the working
+  tree up to date while files change. It takes no processor time while nothing does. A burst of
+  changes, such as a switch to another branch, leads to one update and one event, and it waits
+  while git is writing. It also tells when a branch, a tag or the current commit changes. Ignored
+  folders are left out. Where Linux allows too few watched folders, it says so and goes by what is
+  staged, committed or checked out. No command starts it yet.
+- `arch-core` no longer takes seconds to list or look up files on macOS in a repository made to
+  have thousands of paths that differ only in upper and lower case.
 - `arch-core` can confine what a caller such as an agent or a browser page sends to the one
   repository a server was started for. It refuses a repository owned by another user unless
   `safe.directory` allows it, and accepts only plain paths inside the working tree. It checks a

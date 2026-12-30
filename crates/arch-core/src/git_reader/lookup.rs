@@ -7,6 +7,8 @@ use gix::bstr::{BString, ByteSlice};
 use gix::dir::EntryRef;
 use gix::dir::entry::{Kind, Status};
 use gix::dir::walk::{Action, Delegate, EmissionMode, ForDeletionMode};
+use gix::index::entry::Flags;
+use xxhash_rust::xxh3::Xxh3Default;
 
 use super::limits::ENTRY_BYTES;
 use super::paths::Subtrees;
@@ -40,9 +42,24 @@ pub struct WatchPlan {
     /// The ignored folders, sorted, each without those under it: at most 10,000. Looking up a
     /// path under one that was left out finds that it is not listed.
     pub ignored: Vec<String>,
+    /// The nested repositories among `folders`, sorted. Nothing in them is listed.
+    pub repositories: Vec<String>,
     /// Whether `folders` holds them all. The plan stops at 100,000 folders, or when the paths
     /// come to more than a listing may ([`ReadLimits::listing_bytes`](super::ReadLimits)).
     pub complete: bool,
+}
+
+/// What git tracked at one time ([`ReaderHandle::tracked_files`]), as hashes: two that are equal
+/// mean that nothing changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct TrackedFiles {
+    /// Of which files git tracks. When these change, a file can come into a listing of the working
+    /// tree, or leave it, with no change of its own.
+    pub paths: u128,
+    /// Of those and the content git has staged for each. `git add`, a commit and a switch change it,
+    /// and `git status` does not.
+    pub contents: u128,
 }
 
 /// What [`ReaderHandle::look_up`] found.
@@ -73,13 +90,7 @@ impl ReaderHandle {
             files: Vec::new(),
             refused: None,
         };
-        // `top`: relative to the working tree, not to the process's current directory.
-        let mut patterns = Vec::new();
-        if paths.len() <= MAX_PATTERNS && !paths.iter().any(String::is_empty) {
-            let literal = |path| BString::from(format!(":(top,literal){path}"));
-            patterns.extend(paths.iter().map(literal));
-        }
-        self.walk_folders(&index, patterns, None, &mut look)?;
+        self.walk_folders(&index, patterns(&paths), None, &mut look)?;
         if let Some(error) = look.refused {
             return Err(error);
         }
@@ -98,15 +109,23 @@ impl ReaderHandle {
     /// Fails with [`Error::TooLarge`] when a tracked `.gitignore` in one of the folders is over 1
     /// MiB, and with [`Error::Io`] when one is not a file, such as a FIFO. The caller makes sure that git is not writing the working tree meanwhile.
     pub fn watch_plan(&self) -> Result<WatchPlan, Error> {
-        self.watch_plan_of(MAX_WATCHED)
+        self.watch_plan_of(vec![String::new()], MAX_WATCHED)
     }
 
-    fn watch_plan_of(&self, most: usize) -> Result<WatchPlan, Error> {
+    /// The part of [`watch_plan`](Self::watch_plan) at and under `paths`, from a walk that goes only
+    /// into the folders above and under them. An ignored folder that a path is in is in
+    /// [`WatchPlan::ignored`]. A path that is a file, or gone, adds nothing.
+    pub fn watch_plan_under(&self, paths: &[String]) -> Result<WatchPlan, Error> {
+        self.watch_plan_of(self.as_listed(paths)?, MAX_WATCHED)
+    }
+
+    fn watch_plan_of(&self, mut paths: Vec<String>, most: usize) -> Result<WatchPlan, Error> {
         let workdir = self.workdir()?;
         let index = self.repo.index_or_empty().map_err(Error::object)?;
-        let all = Subtrees::of(&mut vec![String::new()], false);
+        let within = Subtrees::of(&mut paths, self.folds_case()?);
         let mut plan = Plan {
-            gitignores: Gitignores::new(self, workdir, &index, &all)?,
+            gitignores: Gitignores::new(self, workdir, &index, &within)?,
+            within: &within,
             refused: None,
             found: WatchPlan {
                 complete: true,
@@ -117,14 +136,38 @@ impl ReaderHandle {
             limit: self.limits.listing_bytes,
         };
         let ignored = Some(EmissionMode::Matching);
-        self.walk_folders(&index, Vec::new(), ignored, &mut plan)?;
+        self.walk_folders(&index, patterns(&paths), ignored, &mut plan)?;
         if let Some(error) = plan.refused {
             return Err(error);
         }
         let mut found = plan.found;
         found.folders.sort_unstable();
         found.ignored.sort_unstable();
+        found.repositories.sort_unstable();
         Ok(found)
+    }
+
+    /// What git tracks now, to compare with an earlier answer. Reads git's index, and no file of the
+    /// working tree.
+    pub fn tracked_files(&self) -> Result<TrackedFiles, Error> {
+        let index = self.repo.index_or_empty().map_err(Error::object)?;
+        let (mut paths, mut contents) = (Xxh3Default::new(), Xxh3Default::new());
+        for entry in index.entries() {
+            let path = entry.path(&index);
+            // Whether a sparse checkout leaves the file out changes what is listed, too.
+            let left_out = entry.flags.contains(Flags::SKIP_WORKTREE);
+            paths.update(&(path.len() as u64).to_le_bytes());
+            paths.update(path);
+            paths.update(&entry.mode.bits().to_le_bytes());
+            paths.update(&[u8::from(left_out)]);
+            contents.update(entry.id.as_bytes());
+        }
+        let paths = paths.digest128();
+        contents.update(&paths.to_le_bytes());
+        Ok(TrackedFiles {
+            paths,
+            contents: contents.digest128(),
+        })
     }
 
     /// Whether paths that differ only in case are one path here (`core.ignoreCase`).
@@ -135,7 +178,7 @@ impl ReaderHandle {
 
     /// `paths` as a listing spells them: on macOS, git and gix turn decomposed characters into
     /// composed ones (`core.precomposeUnicode`), whatever the name on disk is.
-    pub(crate) fn as_listed(&self, paths: &[String]) -> Result<Vec<String>, Error> {
+    pub fn as_listed(&self, paths: &[String]) -> Result<Vec<String>, Error> {
         let options = self.repo.filesystem_options().map_err(Error::object)?;
         if !options.precompose_unicode {
             return Ok(paths.to_vec());
@@ -161,7 +204,7 @@ impl ReaderHandle {
     /// deepest folders.
     fn walk_folders(
         &self,
-        index: &gix::index::State,
+        index: &gix::worktree::Index,
         patterns: Vec<BString>,
         ignored: Option<EmissionMode>,
         delegate: &mut (dyn Delegate + Send),
@@ -174,7 +217,10 @@ impl ReaderHandle {
             .emit_untracked(EmissionMode::Matching)
             .emit_ignored(ignored)
             .recurse_repositories(false);
-        let repo = self.repo.clone().into_sync();
+        let index = self.walk_index(index)?;
+        // The delegate ignores case itself, which patterns then do not.
+        let patterns = if index.exact { Vec::new() } else { patterns };
+        let repo = self.walk_repo(&index)?.into_sync();
         std::thread::scope(|scope| {
             let walk = std::thread::Builder::new()
                 .name("arch-lens-walk".to_owned())
@@ -182,7 +228,7 @@ impl ReaderHandle {
                 .spawn_scoped(scope, move || {
                     let never = AtomicBool::new(false);
                     repo.to_thread_local()
-                        .dirwalk(index, patterns, &never, options, delegate)
+                        .dirwalk(index.state(), patterns, &never, options, delegate)
                         .map(drop)
                         .map_err(Error::object)
                 });
@@ -197,6 +243,16 @@ impl ReaderHandle {
             }
         })
     }
+}
+
+/// `paths` as patterns for gix's walk; none, for everything, when that is less work.
+fn patterns(paths: &[String]) -> Vec<BString> {
+    if paths.len() > MAX_PATTERNS || paths.iter().any(String::is_empty) {
+        return Vec::new();
+    }
+    // `top`: relative to the working tree, not to the process's current directory.
+    let literal = |path| BString::from(format!(":(top,literal){path}"));
+    paths.iter().map(literal).collect()
 }
 
 /// Files of the working tree being hashed, best in [`folder_order`](super::paths::folder_order):
@@ -297,6 +353,7 @@ impl Delegate for Look<'_> {
 
 /// The walk of [`ReaderHandle::watch_plan`].
 struct Plan<'a> {
+    within: &'a Subtrees,
     gitignores: Gitignores<'a>,
     /// Why the walk was stopped.
     refused: Option<Error>,
@@ -331,11 +388,17 @@ impl Delegate for Plan<'_> {
             && let Ok(path) = entry.rela_path.to_str()
         {
             if matches!(entry.status, Status::Ignored(_)) {
-                if self.found.ignored.len() < MAX_IGNORED && self.fits(path) {
+                if self.within.touch(path)
+                    && self.found.ignored.len() < MAX_IGNORED
+                    && self.fits(path)
+                {
                     self.found.ignored.push(path.to_owned());
                 }
-            } else if entry.disk_kind == Some(Kind::Repository) {
-                self.watch(path);
+            } else if entry.disk_kind == Some(Kind::Repository)
+                && self.within.hold(path)
+                && self.watch(path)
+            {
+                self.found.repositories.push(path.to_owned());
             }
         }
         if self.found.complete && self.refused.is_none() {
@@ -356,7 +419,8 @@ impl Delegate for Plan<'_> {
         };
         if self.refused.is_some()
             || !is_listed_folder(&entry, root_is_repository)
-            || !self.watch(folder)
+            || !self.within.touch(folder)
+            || (self.within.hold(folder) && !self.watch(folder))
         {
             return false;
         }
@@ -408,12 +472,42 @@ mod tests {
             ]
         );
         assert_eq!(plan.ignored, ["out/gone", "target"]);
+        assert_eq!(plan.repositories, ["nested"]);
         assert!(plan.complete);
 
         // All of them fit in a plan of that size, and one fewer says it is not whole.
-        assert_eq!(handle.watch_plan_of(9).unwrap(), plan);
-        let cut = handle.watch_plan_of(8).unwrap();
+        let all = || vec![String::new()];
+        assert_eq!(handle.watch_plan_of(all(), 9).unwrap(), plan);
+        let cut = handle.watch_plan_of(all(), 8).unwrap();
         assert!(!cut.complete && cut.folders.len() == 8, "{cut:?}");
+
+        // Under some paths: what the whole plan has there.
+        let under = |paths: &[&str]| {
+            let paths: Vec<_> = paths.iter().map(|p| (*p).to_owned()).collect();
+            let plan = handle.watch_plan_under(&paths).unwrap();
+            assert!(plan.complete);
+            (plan.folders, plan.ignored)
+        };
+        assert_eq!(
+            under(&["src", "nested", "empty/inside", "gone", "src/a/x"]),
+            (
+                ["empty/inside", "nested", "src", "src/a"]
+                    .map(String::from)
+                    .to_vec(),
+                vec![]
+            )
+        );
+        let ignored = |path: &str| (Vec::new(), vec![path.to_owned()]);
+        assert_eq!(under(&["target"]), ignored("target"));
+        assert_eq!(under(&["target/debug"]), ignored("target"));
+        assert_eq!(
+            under(&["out"]),
+            (
+                vec!["out".into(), "out/kept".into()],
+                vec!["out/gone".into()]
+            )
+        );
+        assert_eq!(under(&[]), (vec![], vec![]));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

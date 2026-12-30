@@ -164,8 +164,9 @@ impl ReaderHandle {
             .emit_untracked(EmissionMode::Matching)
             .emit_ignored(None)
             .recurse_repositories(false);
+        let index = self.walk_index(&index)?;
         let walk = self
-            .repo
+            .walk_repo(&index)?
             .dirwalk_iter(index, patterns, Default::default(), options)
             .map_err(Error::object)?;
         let (what, limit) = match only_in {
