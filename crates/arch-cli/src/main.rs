@@ -5,12 +5,19 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use arch_cli::web_server;
+use arch_core::git_reader;
+use arch_core::scope::{self, RepoScope};
 use clap::{Parser, Subcommand};
 
-mod web_server;
+mod browser;
 
 /// Where `arch-lens schema` writes unless told otherwise.
 const DEFAULT_SCHEMA_PATH: &str = ".arch/schema.json";
+
+/// Where `arch-lens ui` listens unless told otherwise. It stays the same, because links and what the
+/// browser stores belong to one port.
+const DEFAULT_PORT: u16 = 7317;
 
 #[derive(Parser)]
 #[command(name = env!("CARGO_BIN_NAME"), version)]
@@ -30,10 +37,18 @@ enum Command {
         #[arg(long)]
         out: Option<PathBuf>,
     },
-    /// Serve the web UI on 127.0.0.1, on a free port, until stopped.
+    /// Serve the web UI for the current folder's repository, and open it in the browser.
     ///
-    /// Prints the URL as its first line of output.
-    Ui,
+    /// Listens on 127.0.0.1 only, until stopped with Ctrl-C. Prints the URL as its first line of
+    /// output.
+    Ui {
+        /// The port to listen on; 0 takes a free one.
+        #[arg(long, default_value_t = DEFAULT_PORT)]
+        port: u16,
+        /// Do not open the browser.
+        #[arg(long)]
+        no_open: bool,
+    },
     /// Manage the index ArchLens keeps in the user's cache folder.
     Cache {
         #[command(subcommand)]
@@ -82,13 +97,40 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        Some(Command::Ui) => match web_server::serve() {
+        Some(Command::Ui { port, no_open }) => match ui(port, !no_open) {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
-                eprintln!("error: cannot start the UI server: {error}");
+                eprintln!("error: {error}");
                 ExitCode::FAILURE
             }
         },
+    }
+}
+
+/// Serves the current folder's repository until told to stop.
+fn ui(port: u16, open: bool) -> Result<(), String> {
+    let scope = RepoScope::open(".").map_err(not_served)?;
+    scope.worktree().map_err(not_served)?;
+    let started = |url: &str| {
+        let mut stdout = io::stdout().lock();
+        writeln!(stdout, "{url}")?;
+        stdout.flush()?;
+        if open {
+            browser::open(url);
+        }
+        Ok(())
+    };
+    web_server::serve(&scope, port, started).map_err(|e| e.to_string())
+}
+
+/// Why a repository is not served, for the person who started the server in it.
+fn not_served(error: scope::Error) -> String {
+    match error {
+        scope::Error::Reader(git_reader::Error::NotARepository { .. }) => {
+            "not in a git repository; start arch-lens ui inside one".to_owned()
+        }
+        // It can name a folder that came out of an archive.
+        other => arch_cli::plain(&other.to_string()),
     }
 }
 
@@ -107,8 +149,8 @@ fn cache_clean(all: bool) -> Result<(), String> {
         }
         results
     } else {
-        let reader = arch_core::git_reader::GitReader::discover(".").map_err(|e| match e {
-            arch_core::git_reader::Error::NotARepository { .. } => {
+        let reader = git_reader::GitReader::discover(".").map_err(|e| match e {
+            git_reader::Error::NotARepository { .. } => {
                 "not in a git repository; use --all".to_owned()
             }
             other => other.to_string(),
@@ -241,6 +283,25 @@ mod tests {
             "the planted link is left alone"
         );
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_default_port() {
+        let Some(Command::Ui { port, no_open }) = Cli::parse_from(["arch-lens", "ui"]).command
+        else {
+            panic!("not the ui command");
+        };
+        assert_eq!((port, no_open), (7317, false));
+    }
+
+    #[test]
+    fn a_repository_of_another_owner_is_not_served() {
+        let path = PathBuf::from("/srv/their\u{1b}[31ms");
+        let said = not_served(scope::Error::Untrusted { path });
+        assert!(
+            said.contains("/srv/their\u{fffd}[31ms is owned by another user"),
+            "{said}"
+        );
     }
 
     #[test]

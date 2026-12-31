@@ -251,7 +251,7 @@ impl<'a> RequestHeaders<'a> {
 ///
 /// | Header | Accepted |
 /// |---|---|
-/// | `Host` | `127.0.0.1:<port>` or `localhost:<port>`, any letter case; required |
+/// | `Host` | `127.0.0.1:<port>` or `localhost:<port>`, any letter case; required. On port 80, which browsers leave out, also without it |
 /// | `Origin` | absent, or `http://127.0.0.1:<port>` or `http://localhost:<port>`, any letter case; required unless the method is `GET` or `HEAD` |
 /// | `Sec-Fetch-Site` | absent, `same-origin` or `none`; `same-site` (such as another port on localhost) and `cross-site` are refused |
 ///
@@ -303,10 +303,14 @@ impl LocalOrigin {
         Ok(())
     }
 
-    /// Whether `value` is `127.0.0.1:<port>` or `localhost:<port>`.
+    /// Whether `value` is `127.0.0.1:<port>` or `localhost:<port>`; the port may be left out when it
+    /// is 80.
     fn is_own_host(&self, value: &[u8]) -> bool {
         let port = self.port.to_string();
         ["127.0.0.1", "localhost"].iter().any(|name| {
+            if self.port == 80 && value.eq_ignore_ascii_case(name.as_bytes()) {
+                return true;
+            }
             value.len() == name.len() + 1 + port.len()
                 && value[..name.len()].eq_ignore_ascii_case(name.as_bytes())
                 && value[name.len()] == b':'
@@ -545,6 +549,12 @@ mod tests {
             };
             assert!(expected, "{r:?}: {err:?}");
         }
+        // Browsers leave out port 80, and only that one.
+        let r = request("POST", Some("localhost"), Some("http://localhost"), None);
+        assert!(LocalOrigin::new(80).check(&r).is_ok());
+        assert!(LocalOrigin::new(8080).check(&r).is_err());
+        let r = request("GET", Some("evil.example"), None, None);
+        assert!(LocalOrigin::new(80).check(&r).is_err());
         // Header values need not be UTF-8.
         let r = RequestHeaders {
             method: b"GET",

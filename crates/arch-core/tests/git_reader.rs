@@ -126,6 +126,57 @@ fn refs_skips_refs_that_are_not_commits() {
     assert_eq!(refs.skipped, 2);
 }
 
+/// Annotated tags can point at tags. One of over 1 MiB is not read, nor is what it leads to.
+#[test]
+fn refs_follows_tags_to_their_commit() {
+    let dir = init("refs_nested_tags");
+    write(&dir, "a.txt", "a\n");
+    let commit = commit_all(&dir, "first");
+    git(&dir, &["tag", "-a", "-m", "1", "one", "HEAD"]);
+    git(&dir, &["tag", "-a", "-m", "2", "two", "one"]);
+    git(&dir, &["tag", "-a", "-m", "3", "three", "two"]);
+    write(&dir, "message", "m".repeat((1 << 20) + 1));
+    git(&dir, &["tag", "-a", "-F", "message", "large", "HEAD"]);
+    git(&dir, &["tag", "-a", "-m", "4", "past-large", "large"]);
+
+    let refs = open(&dir).refs().unwrap();
+
+    let found: Vec<_> = refs.tags.iter().map(|t| t.short_name.as_str()).collect();
+    assert_eq!(found, ["one", "three", "two"]);
+    for tag in &refs.tags {
+        assert_eq!(tag.target.to_string(), commit, "{}", tag.name);
+    }
+    assert_eq!(refs.skipped, 2);
+}
+
+/// `git replace` can make two tags lead to each other, and so can a forged object.
+#[test]
+fn refs_ends_where_tags_lead_in_a_circle() {
+    let dir = init("refs_circle");
+    write(&dir, "a.txt", "a\n");
+    let commit = commit_all(&dir, "first");
+    git(&dir, &["tag", "-a", "-m", "1", "one", "HEAD"]);
+    git(&dir, &["tag", "-a", "-m", "2", "two", "one"]);
+    let one = git(&dir, &["rev-parse", "one"]);
+    let two = git(&dir, &["rev-parse", "two"]);
+    git(&dir, &["replace", &one, &two]);
+    // On a thread, so that a listing that never ends fails the test.
+    let list = |dir: &Path| {
+        let (send, listed) = std::sync::mpsc::channel();
+        let dir = dir.to_owned();
+        std::thread::spawn(move || send.send(open(&dir).refs()).is_ok());
+        let refs = listed.recv_timeout(std::time::Duration::from_secs(60));
+        refs.expect("the listing ends")
+    };
+
+    let refs = list(&dir).unwrap();
+    assert_eq!((refs.tags.len(), refs.skipped), (0, 2));
+    assert_eq!(refs.local[0].target.to_string(), commit);
+
+    std::fs::write(dir.join(".git/HEAD"), format!("{two}\n")).unwrap();
+    assert!(matches!(list(&dir), Err(Error::NotACommit { .. })));
+}
+
 #[test]
 fn reader_is_send_and_sync() {
     fn assert_send_sync<T: Send + Sync>() {}

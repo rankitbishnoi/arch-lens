@@ -1,25 +1,43 @@
 //! Refs, `HEAD`, and resolving revisions to commits.
 
+use std::collections::HashMap;
+
 use gix::bstr::ByteSlice;
+use gix::objs::Kind;
 
 use super::{CommitId, Error, Head, ReaderHandle, RefInfo, Refs, Source};
 
 impl ReaderHandle {
     /// Lists local branches, remote-tracking branches and tags, and what `HEAD` is. A ref that
-    /// does not lead to a commit (a tag on a tree, a dangling symbolic ref) is counted in
-    /// [`Refs::skipped`] rather than failing the listing.
+    /// does not lead to a commit (a tag on a tree, a dangling symbolic ref), or only through an
+    /// annotated tag of over 1 MiB, is counted in [`Refs::skipped`] rather than failing the listing.
+    /// A `HEAD` like that does fail it.
+    ///
+    /// Each tag object is read once, however many refs lead to it, and what is no tag is not read at
+    /// all. Not bounded is what git's own storage can cost: many small tags stored as deltas on a huge
+    /// object, or in a long chain, still take long.
     pub fn refs(&self) -> Result<Refs, Error> {
+        self.refs_with(&mut Peeled::new())
+    }
+
+    fn refs_with(&self, peeled: &mut Peeled) -> Result<Refs, Error> {
         let platform = self.repo.references().map_err(Error::object)?;
         let mut skipped = 0;
         let local = self.collect(
             platform.local_branches().map_err(Error::object)?,
+            peeled,
             &mut skipped,
         );
         let remote = self.collect(
             platform.remote_branches().map_err(Error::object)?,
+            peeled,
             &mut skipped,
         );
-        let tags = self.collect(platform.tags().map_err(Error::object)?, &mut skipped);
+        let tags = self.collect(
+            platform.tags().map_err(Error::object)?,
+            peeled,
+            &mut skipped,
+        );
         Ok(Refs {
             head: self.head()?,
             local,
@@ -32,17 +50,62 @@ impl ReaderHandle {
     fn collect<'r, E>(
         &self,
         iter: impl Iterator<Item = Result<gix::Reference<'r>, E>>,
+        peeled: &mut Peeled,
         skipped: &mut usize,
     ) -> Vec<RefInfo> {
         let mut out = Vec::new();
         for reference in iter {
-            match reference.ok().and_then(|r| ref_info(r)) {
+            match reference.ok().and_then(|r| self.ref_info(r, peeled)) {
                 Some(info) => out.push(info),
                 None => *skipped += 1,
             }
         }
         out.sort_by(|a, b| a.name.cmp(&b.name));
         out
+    }
+
+    fn ref_info(&self, mut reference: gix::Reference<'_>, peeled: &mut Peeled) -> Option<RefInfo> {
+        let name = reference.name().as_bstr().to_str().ok()?.to_owned();
+        let short_name = reference.name().shorten().to_str().ok()?.to_owned();
+        let object = reference.follow_to_object().ok()?.detach();
+        Some(RefInfo {
+            name,
+            short_name,
+            target: CommitId::from_gix(self.peeled(object, peeled)?),
+        })
+    }
+
+    /// The commit `id` is or leads to through tags. `known` has what earlier calls found.
+    fn peeled(&self, id: gix::ObjectId, known: &mut Peeled) -> Option<gix::ObjectId> {
+        let mut passed = Vec::new();
+        let mut at = id;
+        let commit = loop {
+            if let Some(found) = known.get(&at) {
+                break *found;
+            }
+            passed.push(at);
+            // Tags in a forged repository can lead back to themselves, which then finds this.
+            known.insert(at, None);
+            let Ok(header) = self.repo.find_header(at) else {
+                break None;
+            };
+            match header.kind() {
+                Kind::Commit => break Some(at),
+                Kind::Tag if header.size() <= MAX_TAG_BYTES => {}
+                _ => break None,
+            }
+            let tag = self
+                .repo
+                .find_object(at)
+                .ok()
+                .and_then(|o| o.try_into_tag().ok());
+            match tag.and_then(|t| t.target_id().ok().map(|id| id.detach())) {
+                Some(next) => at = next,
+                None => break None,
+            }
+        };
+        known.extend(passed.into_iter().map(|id| (id, commit)));
+        commit
     }
 
     /// What `HEAD` is.
@@ -57,11 +120,11 @@ impl ReaderHandle {
             });
         }
         let detached = head.is_detached();
-        let mut head = head;
-        let target = head.peel_to_commit().map_err(|_| Error::NotACommit {
+        let object = head.id().map(|id| id.detach());
+        let target = object.and_then(|id| self.peeled(id, &mut Peeled::new()));
+        let target = CommitId::from_gix(target.ok_or_else(|| Error::NotACommit {
             name: name.clone().unwrap_or_else(|| "HEAD".to_owned()),
-        })?;
-        let target = CommitId::from_gix(target.id);
+        })?);
         Ok(match (detached, name) {
             (false, Some(name)) => Head::Branch { name, target },
             _ => Head::Detached(target),
@@ -275,19 +338,14 @@ impl ReaderHandle {
     }
 }
 
-fn ref_info(mut reference: gix::Reference<'_>) -> Option<RefInfo> {
-    let name = reference.name().as_bstr().to_str().ok()?.to_owned();
-    let short_name = reference.name().shorten().to_str().ok()?.to_owned();
-    let commit = reference.peel_to_kind(gix::object::Kind::Commit).ok()?;
-    Some(RefInfo {
-        name,
-        short_name,
-        target: CommitId::from_gix(commit.id),
-    })
-}
+/// What the objects that refs lead to come to: a commit, or none.
+type Peeled = HashMap<gix::ObjectId, Option<gix::ObjectId>>;
+
+/// The largest annotated tag that is read when refs are listed.
+const MAX_TAG_BYTES: u64 = 1 << 20;
 
 /// The longest revision accepted, in bytes.
-const MAX_REVISION_BYTES: usize = 1024;
+pub const MAX_REVISION_BYTES: usize = 1024;
 
 /// The most symbolic refs followed from one name.
 const MAX_SYMBOLIC_HOPS: usize = 5;
@@ -378,5 +436,62 @@ fn allowed_ref(full_name: &str) -> bool {
 fn not_allowed(spec: &str) -> Error {
     Error::RevisionNotAllowed {
         revision: spec.to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(
+        clippy::disallowed_methods,
+        reason = "the fixture is built with the git command line; the reader under test is not"
+    )]
+
+    use std::process::Command;
+
+    use super::*;
+    use crate::git_reader::GitReader;
+
+    /// Were each tag read again for every ref, a chain of 10,000 with 10,000 refs on it would take
+    /// minutes.
+    #[test]
+    fn a_tag_is_read_once_in_a_listing() {
+        let dir = std::env::temp_dir().join(format!("arch-core-refs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(["-c", "user.name=T", "-c", "user.email=t@example.com"])
+                .args(args)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+        git(&["init", "-q", "--object-format=sha1"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "first"]);
+        git(&["tag", "-a", "-m", "1", "one", "HEAD"]);
+        git(&["tag", "-a", "-m", "2", "two", "one"]);
+        let id = |name| gix::ObjectId::from_hex(git(&["rev-parse", name]).as_bytes()).unwrap();
+        let (commit, one, two) = (id("HEAD"), id("one"), id("two"));
+        let reader = GitReader::open_isolated(&dir).unwrap().handle();
+
+        let mut known = Peeled::new();
+        assert_eq!(reader.peeled(two, &mut known), Some(commit));
+        assert_eq!(known.len(), 3, "the two tags and the commit");
+        assert!(known.values().all(|found| *found == Some(commit)));
+
+        // What is known is not looked up again.
+        let mut known = Peeled::from([(one, None)]);
+        assert_eq!(reader.peeled(two, &mut known), None);
+        // And one listing shares it between its refs.
+        let mut known = Peeled::from([(one, None)]);
+        let refs = reader.refs_with(&mut known).unwrap();
+        assert_eq!((refs.tags.len(), refs.skipped), (0, 2));
+        assert!(known.contains_key(&two));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

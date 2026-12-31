@@ -609,6 +609,8 @@ pub enum Presence {
 /// A list cut at a bound: the first items, and how many there were.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
+// Without a name of its own each use would be numbered (`Capped2`), by the order it is met in.
+#[schemars(rename = "Capped-{T}")]
 #[non_exhaustive]
 pub struct Capped<T> {
     /// The first items, at most the bound.
@@ -631,7 +633,8 @@ impl<T> Capped<T> {
         Self::default()
     }
 
-    fn of(all: impl IntoIterator<Item = T>, bound: usize) -> Self {
+    /// The first `bound` of `all`, and how many there were.
+    pub fn of(all: impl IntoIterator<Item = T>, bound: usize) -> Self {
         let mut out = Capped::new();
         for item in all {
             out.push(item, bound);

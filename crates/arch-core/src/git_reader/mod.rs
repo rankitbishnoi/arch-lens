@@ -120,6 +120,7 @@ pub use ids::{BlobId, CommitId};
 pub use limits::ReadLimits;
 pub use lookup::{TrackedFiles, WatchPlan};
 pub(crate) use paths::{Subtrees, folder_order};
+pub use refs::MAX_REVISION_BYTES;
 pub(crate) use refs::check_revision;
 pub(crate) use worktree::{MAX_PATH_BYTES, There, is_normal_relative_path};
 

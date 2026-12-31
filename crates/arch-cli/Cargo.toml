@@ -18,11 +18,14 @@ clap.workspace = true
 # Changes to files, from FSEvents and inotify.
 notify.workspace = true
 rust-embed.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
 arch-lang-java = { path = "../arch-lang-java" }
 
-# The processor time of the idle watcher.
+# The processor time of the idle watcher, and signals to the server.
 [target.'cfg(unix)'.dev-dependencies]
-rustix = { workspace = true, features = ["time"] }
+rustix = { workspace = true, features = ["process", "time"] }

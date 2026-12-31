@@ -112,7 +112,7 @@ All notable changes to ArchLens are recorded here. The format follows
   request's `Host`, `Origin` and `Sec-Fetch-Site` headers so pages on other sites can't use the
   local server. Revisions are limited to `HEAD`, branch, tag and remote-branch names and commit
   ids. Expressions such as `HEAD~1`, `:/text` or `@{1}` are refused everywhere the reader takes a
-  revision. No command uses the scope yet.
+  revision. `arch-lens ui` checks its repository and its requests this way.
 - `arch-core` rebuilds a damaged index instead of failing: SQLite's CORRUPT or NOTADB, a
   checksum that does not match, or a failed check replaces it with an empty one, at most once an
   hour per repository in a process, and callers are told to index their sources again.
@@ -214,8 +214,17 @@ All notable changes to ArchLens are recorded here. The format follows
   in the project, there is none. A call through an interface links to the interface's method. The
   pack also marks the types Lombok may add members to. Its version is 5, so Java files are parsed
   again once. `Foo.Bar` never means a top-level class named `Foo$Bar`, nor the other way round.
-- `arch-lens ui` serves the web UI built into the binary on 127.0.0.1, on a free port, and prints
-  its URL. The UI is a placeholder page for now.
+- `arch-lens ui` serves the web UI for the repository it is started in, on 127.0.0.1 at port 7317,
+  prints the URL and opens it in the browser. `--port` chooses another port (0 takes a free one)
+  and `--no-open` leaves the browser alone. A port that is in use is an error that names it. The
+  first Ctrl-C lets answers finish for up to 3 seconds, and a second one stops at once. Outside a
+  git repository, without a working tree, or in a repository of another user that `safe.directory`
+  does not allow, it does not start. The UI is a placeholder page for now.
+- `arch-lens ui` answers `GET /api/refs` with the repository's branches, remote branches and tags,
+  up to 10,000 of each with the total, and what `HEAD` is. What leads to no commit, or only through
+  an annotated tag of over 1 MiB, is left out and counted. Pages of other websites are refused, and
+  no other site can show the UI in a frame. The TypeScript types of this and of the coming answers
+  are generated into `ui/src/types/api.ts`.
 - The web UI follows the system's light or dark setting. Its colours, type scale and spacing come
   from one token sheet, `ui/src/styles/tokens.css`, which the canvas will build on.
 - For contributors: CI checks every pull request on Linux and macOS (format, lint, build, tests,
