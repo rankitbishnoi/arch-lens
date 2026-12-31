@@ -318,11 +318,13 @@ impl crate::extract::LanguagePack for Mini {
                 Some(&"fn") => DefinitionKind::Callable,
                 _ => continue,
             };
-            // `<kind> <id> [<parent>] [label=<l>] [body=<b>] [sig=<s>]`
+            // `<kind> <id> [<parent>] [label=<l>] [body=<b>] [sig=<s>] [end=<e>]`
             let opt = |key: &str| words.iter().find_map(|w| w.strip_prefix(key));
             let label = opt("label=").unwrap_or(words[1]);
             let sig = opt("sig=").unwrap_or("");
-            let mut d = Definition::new(words[1], kind, "k", label, 0..1, sig, Visibility::Public);
+            let end = opt("end=").map_or(1, |e| e.parse().unwrap());
+            let mut d =
+                Definition::new(words[1], kind, "k", label, 0..end, sig, Visibility::Public);
             if let Some(parent) = words.get(2).filter(|w| !w.contains('=')) {
                 d = d.with_parent(*parent);
             }
@@ -2530,6 +2532,12 @@ thread_local! {
     pub(super) static VALIDATION_READ: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
+thread_local! {
+    /// Less work for the line diffs of one check, and fewer bytes of stored files loaded after them.
+    pub(super) static LINE_WORK: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    pub(super) static LINE_READ: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
 /// Runs `f` with `limit` set to `to`.
 fn limited<T>(
     limit: &'static std::thread::LocalKey<std::cell::Cell<Option<usize>>>,
@@ -3055,4 +3063,240 @@ fn check_that_did_not_look_at_every_file_is_not_complete() {
     let c = limited(&VALIDATION_READ, 0, &mut run);
     assert_eq!((c.unchecked_sources, c.complete), (11, false));
     assert_eq!(c.summary, run().summary);
+}
+
+/// Checks a branch that made each of `files` (path, text) into the text after it.
+fn line_check(name: &str, files: &[(String, String, String)]) -> impl FnMut() -> Check + use<> {
+    let side = |new: bool| -> Vec<(String, String)> {
+        let text = |(path, a, b): &(String, String, String)| {
+            (path.clone(), if new { b } else { a }.clone())
+        };
+        files.iter().map(text).collect()
+    };
+    let (_dir, _at, mut index, handle) = two_branches(name, &side(false), &side(true));
+    let inputs = check_inputs(&handle, &main_branch(), Some("base"), None).unwrap();
+    let BaseCommit::Found { commit } = &inputs.base else {
+        panic!("{inputs:?}")
+    };
+    let base = Source::Commit(commit.parse().unwrap());
+    index_mini(&mut index, &handle, &base);
+    let mut cache = QueryCache::new();
+    move || {
+        Query::new(&mut index, &handle, &mut cache)
+            .check(&main_branch(), &inputs)
+            .unwrap()
+    }
+}
+
+/// A file with one type whose line is edited, and one whose code changes.
+fn edited(path: &str) -> (String, String, String) {
+    let text = |edit: &str, body: &str| {
+        format!("type t:{path}.Same edit={edit}\n\n\nfn t:{path}.code body={body}\n")
+    };
+    (format!("{path}.mini"), text("1", "1"), text("2", "2"))
+}
+
+/// The files whose lines were not compared, with why.
+fn left_out(c: &Check) -> Vec<(&str, LineGap)> {
+    let files = c.not_by_line.items.iter();
+    files.map(|f| (f.path.as_str(), f.reason)).collect()
+}
+
+/// Work for `n` files such as [`edited`] makes: each takes a little over 75,000.
+fn work_for(n: usize) -> usize {
+    n * 75_000 + 10_000
+}
+
+/// What the lists say of code that changed, and not of lines.
+fn code_changes(c: &Check) -> Vec<&NodeDiff> {
+    let each = c.unplanned.items.iter().filter_map(|u| match &u.changed {
+        Changed::Node { node, .. } => Some(&**node),
+        _ => None,
+    });
+    each.collect()
+}
+
+#[test]
+fn check_work_limit_lists_the_files_left_out() {
+    let files: Vec<_> = ["a", "b", "c", "d"].map(edited).into();
+    let mut run = line_check("lines-limit", &files);
+    let whole = run();
+    assert_eq!((whole.lines, whole.complete), (LineCheck::Compared, true));
+    assert_eq!(whole.summary.unplanned_touched, 4);
+    let c = limited(&LINE_WORK, work_for(2), &mut run);
+    let reason = LineGap::WorkLimit;
+    assert_eq!(left_out(&c), [("c.mini", reason), ("d.mini", reason)]);
+    assert_eq!((c.lines, c.complete), (LineCheck::Partly, false));
+    assert_eq!((c.summary.not_by_line, c.not_by_line.total), (2, 2));
+    assert_eq!(c.summary.unplanned_touched, 2);
+    // No change to the code is lost.
+    assert_eq!(code_changes(&whole).len(), 4);
+    assert_eq!(code_changes(&c), code_changes(&whole));
+    let none = limited(&LINE_WORK, 0, &mut run);
+    assert_eq!(
+        (none.summary.not_by_line, none.lines),
+        (4, LineCheck::Partly)
+    );
+    assert_eq!(code_changes(&none), code_changes(&whole));
+}
+
+/// One file that does not fit does not keep the next from being compared.
+#[test]
+fn check_work_limit_costly_file_does_not_stop_the_next() {
+    let mut files = vec![edited("a"), edited("b"), edited("c")];
+    let padding = "# padding\n".repeat(5_000);
+    files[1].1 += &padding;
+    files[1].2 += &padding;
+    // Reading `b` alone takes 200,000.
+    let mut run = line_check("lines-limit-costly", &files);
+    let c = limited(&LINE_WORK, work_for(3), &mut run);
+    assert_eq!(left_out(&c), [("b.mini", LineGap::WorkLimit)]);
+    assert_eq!(c.summary.unplanned_touched, 2);
+}
+
+/// Each stage is paid for: what fits for reading does not have to for the search, nor what fits for
+/// that for moving the hunks.
+#[test]
+fn check_work_limit_counts_each_stage() {
+    // 300 lines on each side, every third one edited: 600 bytes a side to read, 600 lines from the first
+    // edit to the last to search, and 100 hunks to move.
+    let text = |edit: &str| format!("{edit}\n\n\n").repeat(100);
+    let files = [("a.mini".to_owned(), text("a"), text("b"))];
+    let mut run = line_check("lines-limit-stages", &files);
+    let reading = 75_000 + 2 * 2 * text("a").len();
+    let numbering = 25 * 600 + 20 * 400;
+    let search = 256 * (298 + 298);
+    let tidy = 100 * 600 / 16;
+    let enough = reading + numbering + search + tidy;
+    assert!(limited(&LINE_WORK, enough, &mut run).complete);
+    for less in [
+        enough - 1,
+        enough - tidy - 1,
+        reading + numbering - 1,
+        reading - 1,
+    ] {
+        let c = limited(&LINE_WORK, less, &mut run);
+        assert_eq!(left_out(&c), [("a.mini", LineGap::WorkLimit)], "{less}");
+    }
+}
+
+/// Files the limit for one file refuses do not use up what the others need.
+#[test]
+fn check_work_limit_is_not_used_up_by_a_refused_file() {
+    // A million lines between the first edit and the last: more than one line diff may search.
+    let long = |edit: &str| format!("{edit}{}{edit}", "\n".repeat(500_000));
+    let costly = |path: &str| (format!("{path}.mini"), long("a"), long("b"));
+    let mut files: Vec<_> = ["a", "b", "c"].map(costly).into();
+    files.push(edited("d"));
+    let mut run = line_check("lines-limit-refused", &files);
+    let c = limited(&LINE_WORK, 3 * 47_100_000 + work_for(1), &mut run);
+    let reason = LineGap::TooCostly;
+    let want = [("a.mini", reason), ("b.mini", reason), ("c.mini", reason)];
+    assert_eq!(left_out(&c), want);
+    assert_eq!((c.summary.unplanned_touched, c.complete), (1, false));
+}
+
+/// One large file at many paths is read for each, and paid for each time.
+#[test]
+fn check_work_limit_many_names_of_one_file() {
+    let big = "# padding\n".repeat(2_000);
+    let name = |i: usize| (format!("f{i:02}.mini"), big.clone(), format!("{big}#\n"));
+    let files: Vec<_> = (0..20).map(name).collect();
+    let mut run = line_check("lines-limit-names", &files);
+    // Each takes 75,000, twice its 40,002 bytes and 25 times its 4,001 lines, and nothing to search.
+    let c = limited(&LINE_WORK, 5 * 256_000, &mut run);
+    assert_eq!(c.summary.not_by_line, 15);
+}
+
+/// The stored files loaded to find whose lines they are have a limit too.
+#[test]
+fn check_stops_loading_stored_files_for_lines() {
+    let files: Vec<_> = ["a", "b", "c"].map(edited).into();
+    let mut run = line_check("lines-read", &files);
+    let whole = run();
+    let c = limited(&LINE_READ, 1, &mut run);
+    let reason = LineGap::WorkLimit;
+    assert_eq!(left_out(&c), [("b.mini", reason), ("c.mini", reason)]);
+    assert_eq!((c.lines, c.complete), (LineCheck::Partly, false));
+    assert_eq!(code_changes(&c), code_changes(&whole));
+}
+
+/// However many comments were edited, they never take the place of a change to the code.
+#[test]
+fn check_lists_touched_definitions_last() {
+    let files: Vec<_> = ["a", "b", "c", "d"].map(edited).into();
+    let mut run = line_check("lines-last", &files);
+    let whole = run();
+    assert_eq!((whole.unplanned.total, whole.summary.unplanned), (8, 8));
+    let cut = limited(&FINDINGS, 5, &mut run);
+    assert_eq!(cut.unplanned.items[..], whole.unplanned.items[..5]);
+    assert_eq!(code_changes(&cut).len(), 4);
+    assert_eq!((cut.summary, cut.complete), (whole.summary, false));
+    let few = limited(&FINDINGS, 3, &mut run);
+    assert_eq!(few.unplanned.items[..], whole.unplanned.items[..3]);
+    assert_eq!((few.unplanned.total, few.summary), (8, whole.summary));
+    // Nor where one would still fit and the next change to the code does not.
+    for bytes in (0..4_000).step_by(100) {
+        let cut = limited(&VALIDATION_BYTES, bytes, &mut run);
+        let listed = &cut.unplanned.items[..];
+        assert_eq!(listed, &whole.unplanned.items[..listed.len()], "{bytes}");
+    }
+}
+
+/// Files are taken 64 at a time: none past the first is forgotten, and what is left to load is one
+/// amount for all of them.
+#[test]
+fn check_compares_more_files_than_one_batch() {
+    let files: Vec<_> = (0..130).map(|i| edited(&format!("f{i:03}"))).collect();
+    let mut run = line_check("lines-batches", &files);
+    let whole = run();
+    assert_eq!((whole.lines, whole.complete), (LineCheck::Compared, true));
+    assert_eq!(whole.summary.unplanned_touched, 130);
+    let c = limited(&LINE_READ, 1, &mut run);
+    assert_eq!(
+        (c.summary.unplanned_touched, c.summary.not_by_line),
+        (1, 129)
+    );
+}
+
+/// Blank lines cost more than their size says, as the library reads them many times.
+#[test]
+fn check_work_limit_counts_blank_bytes() {
+    let text = |line: &str| format!("{}\n", line.repeat(1_000)).repeat(3);
+    let file = |line: &str| [("a.mini".to_owned(), text(line), text(line) + "x\n")];
+    let limit = 75_000 + 2 * 6_008 + 25 * 7;
+    for (name, line, blank) in [
+        ("lines-limit-plain", "#", 0),
+        ("lines-limit-feeds", "\u{c}", 6_006),
+        ("lines-limit-returns", "\r", 6_006),
+        ("lines-limit-spaces", " ", 6_006),
+        ("lines-limit-tabs", "\t", 6_006),
+    ] {
+        let mut run = line_check(name, &file(line));
+        let enough = limit + 20 * blank;
+        assert!(limited(&LINE_WORK, enough, &mut run).complete, "{name}");
+        assert!(
+            !limited(&LINE_WORK, enough - 1, &mut run).complete,
+            "{name}"
+        );
+    }
+}
+
+/// Many edits deep inside many definitions: each step out from one is counted.
+#[test]
+fn check_counts_the_steps_out_of_nested_definitions() {
+    let nested = |path: &str| {
+        let mut text = String::from("type t:0 end=900\n");
+        for i in 1..100 {
+            text += &format!("type t:{i} t:{} end=900\n", i - 1);
+        }
+        let edits = |edit: &str| text.clone() + &format!("# {edit}\n#\n").repeat(100);
+        (format!("{path}.mini"), edits("a"), edits("b"))
+    };
+    let mut run = line_check("lines-steps", &[nested("a"), edited("b")]);
+    assert!(run().complete);
+    // 100 edits, two sides, 99 steps each: 158,400 bytes, far more than the files.
+    let c = limited(&LINE_READ, 150_000, &mut run);
+    assert_eq!(left_out(&c), [("b.mini", LineGap::WorkLimit)]);
+    assert!(limited(&LINE_READ, 400_000, &mut run).complete);
 }

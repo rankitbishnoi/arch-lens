@@ -180,8 +180,10 @@ All notable changes to ArchLens are recorded here. The format follows
   built or unsure, and each change the plan does not name is listed. It also lists new code that no
   container claims and ticket records whose key is not their file name, and carries the validation
   report. It works on a branch, a commit or `WORKTREE`. When there is no base, no usable plan, or the
-  diff is refused, it says so. Changed lines are not compared yet, so an edited comment shows only as
-  a changed file. No command runs it yet.
+  diff is refused, it says so. A definition whose lines were edited without changing it, such as by a
+  comment, is listed as `touched`, after everything else. Comparing lines has one limit for the whole
+  check, and the report names every file it left out and why; no change to the code is lost that way.
+  No command runs it yet.
 - `arch-core` stores each file's imports and call sites, and can join them to the definitions of a
   branch, commit or `WORKTREE` with `Index::call_edges`, each edge labelled `resolved` or
   `guessed` with the lines of each, through a hook each language pack can implement. The

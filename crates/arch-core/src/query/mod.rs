@@ -313,10 +313,27 @@
 //! `tickets.keyPattern` for itself.
 //!
 //! **What changed** is what [`Query::diff`] says changed: definitions added, modified, removed or
-//! renamed, flows, annotations and the entries of `system.json`. Changed lines are not compared
-//! ([`LineCheck::NotCompared`]): an edit to a comment changes no definition, so it shows only as a
-//! changed file ([`Check::files`]). A file that could not be fully compared is there too, whatever it
-//! shows, since it may hold definitions that no pack could read.
+//! renamed, flows, annotations and the entries of `system.json`. A changed file that shows no changed
+//! definition is in [`Check::files`], and so is one that could not be fully compared, whatever it shows,
+//! since it may hold definitions that no pack could read.
+//!
+//! **Changed lines** only add a weaker "touched", for a definition that the diff finds the same: a
+//! comment in it was edited, say, or it moved within its file. Of two that changed places, the line diff
+//! may mark only the one that was moved past. A line belongs to the innermost
+//! definition over it, or to each of those that share it, so the text between two methods is their
+//! type's. Ranges are those of [`Hunk`](crate::git_reader::Hunk), on both sides. A type is touched when
+//! something in it is, and [`Check::unplanned`] names only the innermost ([`Changed::Touched`]).
+//!
+//! Every file that both sides have is compared, in path order, within one limit on the work of all of
+//! them together: 8,000,000,000 units, about 20 to 25 s in a release build. A file takes 75,000, 2 for
+//! each byte, 25 for each line and 20 for each byte of a blank line of both sides (and each carriage
+//! return or form feed elsewhere), and the two amounts that limit a single line diff (see "Limits" in the
+//! [git reader's docs](crate::git_reader)), the second divided by 16. One that does not fit in what is
+//! left is left out and the next is tried. After them at most 1 GiB of stored files is loaded, to find
+//! whose the lines are, where each step out from an edited definition counts as 8 bytes.
+//! [`Check::not_by_line`] names each file left out, with the reason; no change to the code is lost with
+//! it, since those come from the diff. Not counted: opening the folders above a file in the working tree,
+//! which takes minutes for thousands of changed files in very deep folders.
 //!
 //! **Each plan entry** gets one [`PlanOutcome`], from whether each list holds its id and then from the
 //! diff:
@@ -324,10 +341,11 @@
 //! | Planned | At the base | At the source | Outcome |
 //! |---|---|---|---|
 //! | add | no | yes | built |
+//! | add | no | yes: renamed from an id that the plan does not remove | built another way |
 //! | add | yes | yes, changed, or one more or one fewer copy | built another way |
-//! | add | yes | yes, the same | not built |
+//! | add | yes | yes, the same or only touched | not built |
 //! | add | either | no | not built |
-//! | modify | yes | yes, changed, moved or with changes in it | built |
+//! | modify | yes | yes, changed, moved, with changes in it or only touched | built |
 //! | modify | yes | yes, one more or one fewer copy | built another way |
 //! | modify | yes | yes, the same | not built |
 //! | modify | no | yes | built another way |
@@ -342,14 +360,22 @@
 //! has may be in a file that could not be read (as for a missing id, see Validation; and as there, the
 //! files it could not be held against are in [`Check::unread_sources`]), when a file may
 //! be missing from a sparse checkout, when one to remove is gone and the working tree has a new or
-//! changed file that was not indexed, and when the definition to modify is the same in a file that
-//! changed, since a line of it may have changed. An id that is still there is never removed, whatever
-//! else is unsure. A record has no list for renames, so the old id under `remove` with the new one
-//! under `add` is how a rename is planned; a rename from another id also builds one to add, and names
-//! both ([`PlanEntry::renamed`]). An id in two lists is judged once for each. Several files can declare
-//! one id: [`PlanEntry::places`] says where it changed. A new copy beside the one to add, or of an id
-//! that the base has, is listed as not planned, and so is a copy that went and was not to be removed.
+//! changed file that was not indexed. So it is when the definition to modify is the same and the lines
+//! of its file were not compared, or an edit on its lines is also on those of a definition that
+//! changed, or changed how lines end: none of these say that anybody worked on it. An edit over lines that
+//! end in different ways counts as such a change too, though it may be more: the last two of a file with
+//! no final newline, say.
+//!
+//! An id that is still there is never removed, whatever else is unsure. A record has no list for
+//! renames, so the old id under `remove` with the new one under `add` is how a rename is planned. When
+//! the plan does not remove the old id, the new one is built another way, since the old one is gone and
+//! nobody planned that; [`PlanEntry::renamed`] names both. An id in two lists is judged once for each.
+//! Several files can declare one id: [`PlanEntry::places`] says where it changed. A new copy beside the
+//! one to add, or of an id that the base has, is listed as not planned, and so is a copy that went and
+//! was not to be removed.
 //! An edit to nothing but the annotation counts as a modification, and [`Happened::Annotated`] says so.
+//! So does one to nothing but a comment or the layout, with [`Happened::Touched`]:
+//! [`CheckSummary::built_touched`] counts those, for a caller that wants more than that.
 //!
 //! A planned type is built when only something in it changed, but planning it does not cover its
 //! members: each is listed as not planned, with `under_planned` when the type was added, removed or
@@ -363,17 +389,29 @@
 //! there is no base or that the diff was refused, and every entry is then unsure; [`TicketState`] says
 //! why there is no plan, and every change is then not planned. An error is only what gives no answer at
 //! all, such as a list that is not indexed. [`Check::complete`] is `false` whenever something was not
-//! compared, read or listed.
+//! compared, read or listed. It does not cover what a check cannot tell, below.
 //!
 //! **Bounds.** Each list stops at [`MAX_FINDINGS`], and all but the validation's together at
-//! [`MAX_VALIDATION_BYTES`], the plan first; [`Check::summary`] counts everything. The validation has
+//! [`MAX_VALIDATION_BYTES`], the plan first and what was only touched last; [`Check::summary`] counts everything. The validation has
 //! its own room and is what [`Query::validate`] gives. Only past [`MAX_VALIDATION_READ_BYTES`] can the
 //! two differ in which files were looked at first, since the planned ids are looked for too.
 //!
-//! What it cannot tell:
+//! What it cannot tell, also when [`Check::complete`] is `true`:
 //!
 //! - Everything a diff cannot tell (see Diffs), and that an id was at the base only in a file that
 //!   could not be read there and has gone since: it is then not built, as one that never was.
+//! - What is in a source file that could not be fully read and did not change. It may hold a copy of an
+//!   id that seems to be removed, or to be new.
+//! - An edit outside every definition, such as one to an import, in a file that also shows a changed
+//!   definition: only a file that shows none is listed for it. A documentation comment that a language
+//!   pack leaves outside its definition is the type's around it, or outside every definition.
+//! - An edit to a type's own lines right beside something in it that changed or was edited: it counts
+//!   for that.
+//! - Which of two definitions that changed places was moved: the line diff marks one, so the other reads
+//!   as unchanged, and a plan to modify the marked one is built, as `touched`.
+//! - An edited comment in one copy of a planned id when another copy was removed, or, for a type, when
+//!   all that changed is something in another copy.
+//! - What an edit meant. One to a comment meets a plan to modify, as `touched`.
 //! - A container is an entry of `system.json`: planning to modify it is not met by a change in its code.
 //! - An entry of `system.json` whose id does not start with `sys:`, `infra:` or `ext:` meets no plan: a
 //!   planned id with another start is taken for a definition's. A change to such an entry is listed.
@@ -456,9 +494,9 @@ use crate::schema::{Annotation, FlowType, Infra, SystemEdge, SystemEntry};
 
 pub use check::{
     BaseCommit, BranchFrom, Changed, Check, CheckInputs, CheckSummary, CheckedFile, Comparison,
-    DefaultBranch, Happened, KeyFrom, KeyPatternUsed, LineCheck, MisnamedRecord, PlanEntry,
-    PlanOutcome, PlanPart, PlanPlace, PlanRename, TicketKeyInput, TicketState, Unplanned, Unsure,
-    UnsureReason, check_inputs,
+    DefaultBranch, Happened, KeyFrom, KeyPatternUsed, LineCheck, LineGap, MisnamedRecord,
+    NotByLine, PlanEntry, PlanOutcome, PlanPart, PlanPlace, PlanRename, TicketKeyInput,
+    TicketState, Unplanned, Unsure, UnsureReason, check_inputs,
 };
 use claims::Claims;
 pub use diff::{
@@ -1754,6 +1792,9 @@ impl<'a> Query<'a> {
     /// [`Query::validate`] says of the two. `inputs` is what [`check_inputs`] made for the same
     /// source: when it found a base, index that commit as [`Source::Commit`] first, and `source`
     /// again. See the module docs, Checks.
+    ///
+    /// It compares lines on the calling thread, which needs the stack that
+    /// [`ReaderHandle::changed_lines`] asks for: at least 1 MiB in a release build.
     pub fn check(&mut self, source: &Source, inputs: &CheckInputs) -> Result<Check, QueryError> {
         let base = match &inputs.base {
             BaseCommit::Found { commit } => Some(Source::Commit(commit.parse()?)),

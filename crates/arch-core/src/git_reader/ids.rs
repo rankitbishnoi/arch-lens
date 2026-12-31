@@ -61,3 +61,10 @@ object_id!(
     /// The id of a commit.
     CommitId
 );
+
+impl BlobId {
+    /// The id whose raw bytes are `bytes`; `None` when they are not as many as an id has.
+    pub(crate) fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        gix::ObjectId::try_from(bytes).ok().map(Self::from_gix)
+    }
+}

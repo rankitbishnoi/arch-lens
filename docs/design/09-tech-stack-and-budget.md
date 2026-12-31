@@ -1039,8 +1039,42 @@ index. Load average 8.0 before and 6.0 after, so the machine was busy.
 The second row costs what one missing ID costs validation: every stored file is read to find those that
 were not fully read. The two share one search.
 
-**Not measured:** Linux; a quiet machine; real Java repositories. Changed lines are not compared yet, so
-their cost is not in these figures.
+**Not measured:** Linux; a quiet machine. Changed lines were not compared yet when these were taken.
+
+**Comparing lines (measured 2026-12-30)** with the settings of the shipped binary, on macOS arm64 and a
+busy machine (load average 14 to 25). `gix-imara-diff` was built for size like the rest, or for speed, as
+it is now. The binary that runs a check is 5,058,176 bytes with the first and 5,052,736 with the second.
+Times are CPU time of a whole check that stops at its limit of 8,000,000,000 units (decision log 37),
+over crafted files of 4 MiB or less:
+
+| What uses up the limit | Built for size | Built for speed |
+|---|---|---|
+| The search, long columns of numbers | 34 to 39 s | 13 to 17 s |
+| Moving hunks, 4,900 of them in a file of 8 million lines | not measured | 14 to 19 s |
+| Reading and numbering lines, a million a side and no two alike | not measured | 15 to 18 s |
+| Many small files of random lines, 250 classes deep | not measured | 13 s |
+| Small files, each with 100 new blank lines of 199 spaces: 5,700 of 46,000 fit | not measured | 10 s |
+
+- JDK 17 to 21, all 24,920 changed text files as files with no definitions: 5 to 8 s, and every one fits.
+  With definitions the diff itself is over its 64 MiB (decision log 32) and refuses. Five of its
+  modules, 4,076 changed Java files: 2.5 to 3.2 s, of which the diff takes 1.0 s.
+- **What each part costs** was set from what crafted branches took without it: 47 to 50 s for mostly empty
+  or all different lines, 74 s for blank lines of spaces and over 60 s for lines of form feeds, because the
+  library reads those again for every place a hunk can go. So besides 2 units a byte, a line costs 25, and
+  each byte of a blank line 20.
+- A file costs 75,000 units by itself, mostly to find its two objects, so one check compares at most about
+  106,000 files. Packed, that takes up to 0.02 ms of CPU a file, and loose 0.2 ms. Loose objects that
+  nothing has opened before took 0.3 to 0.5 ms of CPU, and 3 to 11 ms by the clock on this machine: the
+  20 to 25 s do not cover those. Indexing opens those it has not stored yet, right before a check; the
+  others can still be cold.
+- Not in the limit: the diff, with limits of its own, and loading up to 1 GiB of stored files, where going
+  out from an edit through the definitions around it counts too. 18 files
+  of 150,000 methods each took 13 to 15 s, of which the diff took 8 to 9 s.
+- Not covered, as for one file: objects stored as deltas on a huge one, or with padded compressed data.
+- Not covered in the working tree: each read opens every folder above the file. A 2-byte file took 0.05 ms
+  of CPU one folder deep, 1.0 ms at 50 and 7.4 ms at 200. In a debug build, 1,500 changed files 200
+  folders deep took 33.5 s to check, and 0.8 s from a commit. Listing the working tree costs as much: 24 s
+  to index the same files.
 
 ### Callers (measured 2026-12-26)
 
@@ -1154,7 +1188,8 @@ speed). The limits are in decision log 36:
   150,000 is. Every third line of 100,000 and every tenth line of a 160,000-line JSON file are well
   within it.
 - A build for speed takes about 2 s for either, and 2.7 s for the slowest pair made to need both. The
-  limits are for one file: a caller that compares many has to add up.
+  limits are for one file. The plan-vs-PR check adds them up over all of its files (see "Plan-vs-PR
+  check"), and has the library built for speed.
 - Not bounded: a 541 KB pack of 4,000 tiny directories, each stored as a delta on one 48 MiB object,
   took 17 to 22 s, because each is rebuilt from the whole object. Nor are directories whose compressed
   data was padded: a 10.4 MB pack took 22 to 30 s. Listing one commit has the same problems.

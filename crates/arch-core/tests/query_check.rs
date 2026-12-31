@@ -14,8 +14,8 @@ use std::path::{Path, PathBuf};
 use arch_core::git_reader::Source;
 use arch_core::index::Index;
 use arch_core::query::{
-    BaseCommit, BranchFrom, Changed, Check, CheckInputs, Comparison, KeyFrom, Query, QueryCache,
-    TicketState, check_inputs,
+    BaseCommit, BranchFrom, Changed, Check, CheckInputs, Comparison, KeyFrom, LineCheck, Query,
+    QueryCache, TicketState, check_inputs,
 };
 use support::index::{branch, folder, index, open};
 use support::{commit_all, fresh, git, init, write};
@@ -119,6 +119,7 @@ fn unplanned(c: &Check) -> Vec<String> {
                 let side = node.compare.as_ref().or(node.base.as_ref()).unwrap();
                 (word(node.change), side.id.clone(), *under_planned)
             }
+            Changed::Touched { node } => ("touched".to_owned(), node.id.clone(), false),
             Changed::Flow { id, change, .. } => (word(change), format!("flow {id}"), false),
             Changed::System {
                 at,
@@ -141,12 +142,21 @@ fn unplanned(c: &Check) -> Vec<String> {
     c.unplanned.items.iter().map(line).collect()
 }
 
+/// `<path> <reason>`, one for each file whose lines were not compared.
+fn left_out(c: &Check) -> Vec<String> {
+    let all = &c.not_by_line;
+    assert_eq!(all.total, c.summary.not_by_line);
+    let line = |f: &arch_core::query::NotByLine| format!("{} {}", f.path, word(f.reason));
+    all.items.iter().map(line).collect()
+}
+
 /// A type of three methods, whose bodies are the given texts.
 fn class(name: &str, a: &str, b: &str) -> String {
     format!(
-        "ns acme\ntype t:acme.{name} {name} pub 9 body={name}\n\
-         fn t:acme.{name}#a a pub 4 a() parent=t:acme.{name} body={a}\n\
-         fn t:acme.{name}#b b pub 5 b() parent=t:acme.{name} body={b}\n"
+        "ns acme\ntype t:acme.{name} {name} pub 5 body={name}\n\
+         fn t:acme.{name}#a a pub 3 a() parent=t:acme.{name} body={a}\n\
+         fn t:acme.{name}#b b pub 4 b() parent=t:acme.{name} body={b}\n\
+         # end\n"
     )
 }
 
@@ -403,7 +413,7 @@ fn plan_type_with_members_not_comparable_is_unsure() {
 }
 
 #[test]
-fn plan_same_code_in_a_changed_file_is_unsure() {
+fn plan_same_code_in_a_changed_file_is_not_built() {
     let record = plan(&[], &["t:acme.Order#a"], &[]);
     let (old, new) = (class("Order", "1", "2"), class("Order", "1", "3"));
     let c = check(
@@ -411,10 +421,30 @@ fn plan_same_code_in_a_changed_file_is_unsure() {
         &[("Order.toy", &old)],
         &[("Order.toy", &new), (RECORD, &record)],
     );
-    assert_eq!(
-        outcomes(&c),
-        ["modify t:acme.Order#a: unsure lines_not_compared"]
+    assert_eq!(outcomes(&c), ["modify t:acme.Order#a: not_built unchanged"]);
+    assert_eq!((c.lines, c.complete), (LineCheck::Compared, true));
+}
+
+/// One side has a NUL byte, so nothing says which lines changed.
+#[test]
+fn lines_of_a_binary_file_are_not_compared() {
+    let ids = ["t:acme.Order#a", "t:acme.Order"];
+    let record = plan(&[], &ids, &[]);
+    let old = class("Order", "1", "2");
+    let c = check(
+        "check-lines-binary",
+        &[("Order.toy", &old), ("b.toy", "ns b\n")],
+        &[
+            ("Order.toy", &format!("{old}# \0\n")),
+            ("b.toy", "ns c\n"),
+            (RECORD, &record),
+        ],
     );
+    let unsure = ids.map(|id| format!("modify {id}: unsure lines_not_compared"));
+    assert_eq!(outcomes(&c), unsure);
+    assert_eq!(left_out(&c), ["Order.toy binary"]);
+    assert_eq!((c.lines, c.complete), (LineCheck::Partly, false));
+    assert!(unplanned(&c).is_empty(), "{:?}", c.unplanned);
 }
 
 #[test]
@@ -462,6 +492,25 @@ fn plan_rename_as_remove_and_add_is_built() {
     );
 }
 
+/// Something that the plan does not remove is gone: it is what was renamed.
+#[test]
+fn plan_add_that_renamed_something_unplanned_is_built_another_way() {
+    let (old, new) = (class("Old", "1", "2"), class("New", "1", "2"));
+    let new = new.replace("body=New", "body=Old");
+    let record = plan(&["t:acme.New", "t:acme.New#a", "t:acme.New#b"], &[], &[]);
+    let c = check(
+        "check-plan-add-renamed",
+        &[("Old.toy", &old)],
+        &[("Old.toy", ""), ("New.toy", &new), (RECORD, &record)],
+    );
+    let ids = ["", "#a", "#b"];
+    let want = ids.map(|m| format!("add t:acme.New{m}: built_another_way renamed"));
+    assert_eq!(outcomes(&c), want);
+    let renamed = &c.plan.items[0].renamed.items[0];
+    assert_eq!(renamed.base_id, "t:acme.Old");
+    assert_eq!((c.summary.built, c.summary.built_another_way), (0, 3));
+}
+
 #[test]
 fn unplanned_member_of_a_planned_class_is_listed() {
     let record = plan(&["t:acme.New"], &[], &[]);
@@ -480,9 +529,7 @@ fn unplanned_member_of_a_planned_class_is_listed() {
 #[test]
 fn unplanned_import_only_file_is_listed() {
     let old = class("Order", "1", "2");
-    let new = format!("import x.Y\n{old}")
-        .replace("pub 9", "pub 10")
-        .replace("pub 4", "pub 5");
+    let new = format!("{old}import x.Y\n");
     let c = check(
         "check-unplanned-import",
         &[("Order.toy", &old)],
@@ -491,7 +538,7 @@ fn unplanned_import_only_file_is_listed() {
     assert!(unplanned(&c).is_empty(), "{:?}", c.unplanned);
     let files: Vec<&str> = c.files.items.iter().map(|f| f.path.as_str()).collect();
     assert_eq!(files, ["Order.toy"]);
-    assert_eq!((c.summary.files, c.complete), (1, false));
+    assert_eq!((c.summary.files, c.complete), (1, true));
 }
 
 const SYSTEM: &str = r#"{ "containers": [
@@ -1006,10 +1053,11 @@ fn check_json_shape_is_pinned() {
         serde_json::json!({
             "comparison": { "state": "compared" },
             "ticket": "planned",
-            "lines": "not_compared",
+            "lines": "compared",
             "summary": {
-                "built": 1, "builtAnotherWay": 0, "notBuilt": 1, "unsure": 0,
-                "unplanned": 1, "unplannedInDoubt": 0, "files": 0, "filesInDoubt": 0,
+                "built": 1, "builtTouched": 0, "builtAnotherWay": 0, "notBuilt": 1, "unsure": 0,
+                "unplanned": 1, "unplannedInDoubt": 0, "unplannedTouched": 0,
+                "files": 0, "filesInDoubt": 0, "notByLine": 0,
                 "unassigned": 1, "unassignedInDoubt": 0, "notIndexed": 0, "misnamed": 1
             },
             "complete": true,
@@ -1029,7 +1077,7 @@ fn check_json_shape_is_pinned() {
             "unplanned": { "total": 1, "items": [{
                 "changed": { "what": "node", "node": null, "underPlanned": true }, "unsure": null
             }] },
-            "files": none,
+            "files": none, "notByLine": none,
             "unassigned": { "total": 1, "items": [
                 { "path": "New.toy", "change": "added", "unsure": null }
             ] },
@@ -1424,8 +1472,8 @@ fn plan_places_stop_at_sixteen_with_the_total() {
     assert_eq!((c.summary.unplanned, c.complete), (17, false));
 }
 
-/// Many planned ids at many long paths: past 16 MiB of paths the rest count as in files that changed,
-/// which is never less than is known.
+/// Many planned ids at many long paths: past 16 MiB of paths the rest count as in files whose lines were
+/// not compared, which is never less than is known.
 #[test]
 fn plan_ids_at_very_long_paths_are_bounded() {
     let ids: Vec<String> = (0..2_300).map(|i| format!("t:f{i:04}")).collect();
@@ -1435,10 +1483,13 @@ fn plan_ids_at_very_long_paths_are_bounded() {
         .collect();
     let under = ["d".repeat(200), "e".repeat(200), "f".repeat(150)].join("/");
     let paths: Vec<String> = (0..15).map(|i| format!("{under}/p{i:02}.toy")).collect();
-    let files: Vec<File<'_>> = paths.iter().map(|p| (p.as_str(), text.as_str())).collect();
+    let mut files: Vec<File<'_>> = paths.iter().map(|p| (p.as_str(), text.as_str())).collect();
+    // Without a file whose lines were not compared no path has to be looked at.
+    files.push(("binary.toy", "# \0\n"));
     let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
     let record = plan(&[], &ids, &[]);
-    let c = check("check-long-paths", &files, &[(RECORD, &record)]);
+    let changes = [("binary.toy", "# \0\0\n"), (RECORD, &record)];
+    let c = check("check-long-paths", &files, &changes);
     let (same, rest) = (c.summary.not_built, c.summary.unsure);
     assert_eq!(same + rest, 2_300);
     // About 560 bytes, and 256 more, for each of 15 paths.
@@ -1631,6 +1682,14 @@ fn plan_moved_with_another_annotation_is_not_only_annotated() {
 #[test]
 fn plan_removal_of_an_entry_whose_id_stays_is_not_built() {
     let infra = r#"{ "infra": [{ "id": "sys:orders", "label": "I" }] }"#;
+    let only = plan(&[], &[], &["sys:orders"]);
+    let c = check(
+        "check-entry-gone",
+        &[(".arch/system.json", SYSTEM)],
+        &[(".arch/system.json", "{}"), (RECORD, &only)],
+    );
+    assert_eq!(outcomes(&c), ["remove sys:orders: built removed"]);
+    assert!(unplanned(&c).is_empty(), "{:?}", c.unplanned);
     let both = SYSTEM.replacen('{', &infra.replace("] }", "],"), 1);
     let record = plan(&[], &[], &["sys:orders"]);
     for (name, base, listed) in [
@@ -1649,5 +1708,564 @@ fn plan_removal_of_an_entry_whose_id_stays_is_not_built() {
         assert_eq!(c.validation.summary.files, 0, "{:?}", c.validation.files);
         assert_eq!(outcomes(&c), ["remove sys:orders: not_built modified"]);
         assert_eq!(unplanned(&c), listed);
+    }
+}
+
+/// A type of two methods, with comments wherever one can be.
+const DOC: &str = "\
+    ns acme\n\
+    # above\n\
+    type t:Doc Doc pub 12 body=doc\n\
+    # first\n\
+    fn t:Doc#a a pub 7 a() parent=t:Doc body=a\n\
+    # in a\n\
+    # end of a\n\
+    # between\n\
+    fn t:Doc#b b pub 11 b() parent=t:Doc body=b\n\
+    # in b\n\
+    # end of b\n\
+    # last\n\
+    import x.Y\n";
+
+/// The check of a branch that made `edits` to [`DOC`], each one text for another, with a plan that
+/// modifies `ids`.
+fn edited(name: &str, edits: &[(&str, &str)], ids: &[&str]) -> Check {
+    let mut new = DOC.to_owned();
+    for (from, to) in edits {
+        assert_eq!(new.matches(from).count(), 1, "{from}");
+        new = new.replace(from, to);
+    }
+    let record = plan(&[], ids, &[]);
+    check(
+        name,
+        &[("Doc.toy", DOC)],
+        &[("Doc.toy", &new), (RECORD, &record)],
+    )
+}
+
+const ALL: [&str; 3] = ["t:Doc", "t:Doc#a", "t:Doc#b"];
+
+#[test]
+fn lines_comment_only_is_touched() {
+    let edit = [("# in a", "# in a, and more")];
+    let c = edited("check-lines-comment", &edit, &[]);
+    assert_eq!(unplanned(&c), ["touched t:Doc#a"]);
+    let Changed::Touched { node } = &c.unplanned.items[0].changed else {
+        panic!("{:?}", c.unplanned)
+    };
+    assert_eq!((node.path.as_str(), node.lines.clone()), ("Doc.toy", 4..7));
+    assert_eq!((c.summary.unplanned, c.summary.unplanned_touched), (1, 1));
+    assert_eq!(c.summary.files, 1, "no definition changed");
+    assert_eq!((c.lines, c.complete), (LineCheck::Compared, true));
+    // A type is worked on when something in it is.
+    let c = edited("check-lines-comment-planned", &edit, &ALL);
+    assert_eq!(
+        outcomes(&c),
+        [
+            "modify t:Doc#b: not_built unchanged",
+            "modify t:Doc: built touched",
+            "modify t:Doc#a: built touched",
+        ]
+    );
+    assert_eq!((c.summary.built, c.summary.built_touched), (2, 2));
+    assert!(unplanned(&c).is_empty(), "{:?}", c.unplanned);
+}
+
+/// A comment does not make something new, nor take it away.
+#[test]
+fn lines_do_not_build_what_was_to_add_or_remove() {
+    let new = DOC.replace("# in a", "# in a, and more");
+    let record = plan(&["t:Doc#a"], &[], &["t:Doc#a"]);
+    let c = check(
+        "check-lines-add",
+        &[("Doc.toy", DOC)],
+        &[("Doc.toy", &new), (RECORD, &record)],
+    );
+    assert_eq!(
+        outcomes(&c),
+        [
+            "add t:Doc#a: not_built touched",
+            "remove t:Doc#a: not_built touched"
+        ]
+    );
+    assert_eq!(c.summary.built_touched, 0);
+}
+
+#[test]
+fn lines_between_methods_are_their_class_s() {
+    let c = edited("check-lines-between", &[("# between", "# amid")], &ALL[1..]);
+    assert_eq!(
+        outcomes(&c),
+        ALL[1..]
+            .iter()
+            .map(|id| format!("modify {id}: not_built unchanged"))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(unplanned(&c), ["touched t:Doc"]);
+}
+
+/// An edit to the class's own comment is not hidden by a change elsewhere in it.
+#[test]
+fn lines_of_a_class_are_listed_beside_a_planned_method() {
+    let edits = [("# first", "# premier"), ("body=b", "body=b2")];
+    let c = edited("check-lines-class", &edits, &["t:Doc#b"]);
+    assert_eq!(outcomes(&c), ["modify t:Doc#b: built modified"]);
+    assert_eq!(unplanned(&c), ["touched t:Doc"]);
+}
+
+/// A class that changed, by a field, explains no edit inside one of its methods.
+#[test]
+fn lines_of_a_method_in_a_changed_class_are_its_own() {
+    let edits = [("body=doc", "body=other"), ("# in b", "# in b, and more")];
+    let c = edited("check-lines-in-changed", &edits, &["t:Doc#b"]);
+    assert_eq!(outcomes(&c), ["modify t:Doc#b: built touched"]);
+    assert_eq!(unplanned(&c), ["modified t:Doc"]);
+}
+
+#[test]
+fn lines_outside_every_definition_touch_none() {
+    let edits = [("import x.Y", "import x.Z"), ("# above", "# over")];
+    let c = edited("check-lines-outside", &edits, &ALL);
+    assert_eq!(
+        outcomes(&c),
+        ALL.map(|id| format!("modify {id}: not_built unchanged"))
+    );
+    assert!(unplanned(&c).is_empty(), "{:?}", c.unplanned);
+    assert_eq!((c.summary.files, c.complete), (1, true));
+}
+
+/// Both first lines differ here, as they give the line their method ends before. When they are the same,
+/// only one of the two may be marked.
+#[test]
+fn lines_moved_method_is_touched() {
+    let lines: Vec<&str> = DOC.lines().collect();
+    let moved = [
+        &lines[..4],
+        &lines[8..11],
+        &lines[7..8],
+        &lines[4..7],
+        &lines[11..],
+    ]
+    .concat();
+    let moved = moved.join("\n") + "\n";
+    let moved = moved
+        .replace("b pub 11", "b pub 7")
+        .replace("a pub 7", "a pub 11");
+    let record = plan(&[], &["t:Doc"], &[]);
+    let c = check(
+        "check-lines-moved",
+        &[("Doc.toy", DOC)],
+        &[("Doc.toy", &moved), (RECORD, &record)],
+    );
+    assert_eq!(outcomes(&c), ["modify t:Doc: built touched"]);
+    assert_eq!(unplanned(&c), ["touched t:Doc#b", "touched t:Doc#a"]);
+}
+
+/// What came or went explains the blank line that came or went with it.
+#[test]
+fn lines_new_method_does_not_touch_its_class() {
+    let without = "type t:P P pub 40 body=p\nfn t:P#a a pub 2 a() parent=t:P body=a\n";
+    let with = format!("{without}# about c\nfn t:P#c c pub 4 c() parent=t:P body=c\n");
+    for (name, old, new, want) in [
+        ("check-lines-new", without, with.as_str(), "added t:P#c"),
+        ("check-lines-gone", &with, without, "removed t:P#c"),
+    ] {
+        let c = check(name, &[("P.toy", old)], &[("P.toy", new)]);
+        assert_eq!(unplanned(&c), [want]);
+    }
+}
+
+#[test]
+fn lines_two_definitions_on_one_line() {
+    let old = "fn t:a a pub 3 a() body=a\nfn t:b b pub 4 b() start=2 body=b\n# shared\n# in b\n";
+    let c = check(
+        "check-lines-one-line",
+        &[("x.toy", old)],
+        &[("x.toy", &old.replace("# shared", "# both"))],
+    );
+    assert_eq!(unplanned(&c), ["touched t:a", "touched t:b"]);
+    // Another annotation is no change to the code that would explain the edit.
+    let note = r#"{ "module": "m", "annotations": { "t:b": { "description": "d" } } }"#;
+    let record = plan(&[], &["t:a"], &[]);
+    let c = check(
+        "check-lines-one-line-note",
+        &[("x.toy", old)],
+        &[
+            ("x.toy", &old.replace("# shared", "# both")),
+            (".arch.json", note),
+            (RECORD, &record),
+        ],
+    );
+    assert_eq!(outcomes(&c), ["modify t:a: built touched"]);
+    assert_eq!(unplanned(&c), ["modified t:b"]);
+}
+
+/// Next to one that changed, a line that differs may be there because of it.
+#[test]
+fn lines_shared_with_a_changed_definition_prove_nothing() {
+    let old = "fn t:a a pub 2 a() body=a\n# end of a\nfn t:b b pub 4 b() body=b\n# end of b\n";
+    let new = old
+        .replace("# end of a", "# done")
+        .replace("body=b", "body=b2");
+    let record = plan(&[], &["t:a"], &[]);
+    let c = check(
+        "check-lines-shared",
+        &[("x.toy", old)],
+        &[("x.toy", &new), (RECORD, &record)],
+    );
+    assert_eq!(outcomes(&c), ["modify t:a: unsure shared_lines"]);
+    assert_eq!(unplanned(&c), ["modified t:b"]);
+    assert!(!c.complete);
+    // Listed when nobody planned it: that never reads as clean.
+    let c = check(
+        "check-lines-shared-listed",
+        &[("x.toy", old)],
+        &[("x.toy", &new)],
+    );
+    assert_eq!(unplanned(&c), ["modified t:b", "touched t:a"]);
+}
+
+/// A line that went is looked for where it was. At the source `t:b` begins where it had been.
+#[test]
+fn lines_base_side_uses_base_ranges() {
+    let old = "fn t:a a pub 3 a() body=a\n# in a\n# end of a\nfn t:b b pub 6 b() body=b\n# in b\n";
+    let c = check(
+        "check-lines-base",
+        &[("x.toy", old)],
+        &[("x.toy", &old.replace("# end of a\n", ""))],
+    );
+    assert_eq!(unplanned(&c), ["touched t:a"]);
+}
+
+/// Every line of the file differs, and nobody worked on any definition in it.
+#[test]
+fn lines_with_other_endings_prove_nothing() {
+    let crlf = DOC.replace('\n', "\r\n");
+    let mixed = crlf.replace("# in a\r\n", "# in a, and more\n");
+    let record = plan(&[], &["t:Doc", "t:Doc#a"], &[]);
+    for (name, old, new) in [
+        ("check-lines-crlf", DOC, crlf.as_str()),
+        ("check-lines-crlf-edit", DOC, &mixed),
+        ("check-lines-lf", &crlf, DOC),
+    ] {
+        let c = check(
+            name,
+            &[("Doc.toy", old)],
+            &[("Doc.toy", new), (RECORD, &record)],
+        );
+        assert_eq!(
+            outcomes(&c),
+            [
+                "modify t:Doc: unsure line_endings",
+                "modify t:Doc#a: unsure line_endings"
+            ]
+        );
+        assert_eq!(unplanned(&c), ["touched t:Doc#b"]);
+        assert!(!c.complete);
+    }
+    // In a file that always had them, an edit is one, also when the last line had no ending.
+    let one = "fn t:x x pub 2 x()\r\n# in x";
+    let only = plan(&[], &["t:x"], &[]);
+    let c = check(
+        "check-lines-crlf-added",
+        &[("x.toy", one)],
+        &[("x.toy", &format!("{one}, and more")), (RECORD, &only)],
+    );
+    assert_eq!(outcomes(&c), ["modify t:x: built touched"]);
+    // What is added after a last line with no ending gives it one. Nobody worked on `t:x`.
+    let bare = "fn t:x x pub 2 x()\n# end of x";
+    for (name, added) in [
+        ("check-lines-appended", "\n# other"),
+        ("check-lines-appended-ended", "\n# other\n"),
+    ] {
+        let new = format!("{bare}{added}");
+        let c = check(
+            name,
+            &[("x.toy", bare)],
+            &[("x.toy", &new), (RECORD, &only)],
+        );
+        assert_eq!(outcomes(&c), ["modify t:x: unsure line_endings"]);
+        assert!(!c.complete);
+    }
+    // An editor that adds the last newline, or takes it away, works on nothing.
+    let bare = DOC
+        .replace("# last\nimport x.Y\n", "# last")
+        .replace("Doc pub 12", "Doc pub 40");
+    let ended = format!("{bare}\n");
+    for (name, old, new) in [
+        ("check-lines-last-added", &bare, &ended),
+        ("check-lines-last-gone", &ended, &bare),
+    ] {
+        let of_type = plan(&[], &["t:Doc"], &[]);
+        let c = check(
+            name,
+            &[("x.toy", old)],
+            &[("x.toy", new), (RECORD, &of_type)],
+        );
+        assert_eq!(outcomes(&c), ["modify t:Doc: unsure line_endings"]);
+    }
+    let new = crlf.replace("# in a", "# in a, and more");
+    let c = check(
+        "check-lines-crlf-both",
+        &[("Doc.toy", &crlf)],
+        &[("Doc.toy", &new), (RECORD, &record)],
+    );
+    assert_eq!(
+        outcomes(&c),
+        [
+            "modify t:Doc: built touched",
+            "modify t:Doc#a: built touched"
+        ]
+    );
+}
+
+/// The entry is about the copy whose code changed, so another one with an edited comment is listed.
+#[test]
+fn lines_of_another_copy_are_listed() {
+    let one = "fn t:x x pub 2 x() body=x\n# in x\n";
+    let (code, edit) = (
+        one.replace("body=x", "body=y"),
+        one.replace("# in x", "# in it"),
+    );
+    let record = plan(&[], &["t:x"], &[]);
+    let c = check(
+        "check-lines-other-copy",
+        &[("a.toy", one), ("b.toy", one)],
+        &[("a.toy", &code), ("b.toy", &edit), (RECORD, &record)],
+    );
+    assert_eq!(outcomes(&c), ["modify t:x: built modified"]);
+    assert_eq!(unplanned(&c), ["touched t:x"]);
+}
+
+/// An annotation marks the first 16 copies of its id. An edited comment in another one is listed.
+#[test]
+fn lines_of_a_copy_the_annotation_does_not_mark_are_listed() {
+    let one = "fn t:x x pub 2 x() body=x\n# in x\n";
+    let edit = one.replace("# in x", "# in it");
+    let note = r#"{ "module": "m", "annotations": { "t:x": { "description": "d" } } }"#;
+    let record = plan(&[], &["t:x"], &[]);
+    // One stored file at all the paths would be looked at once.
+    let copies: Vec<(String, String)> = (0..18)
+        .map(|i| (format!("p{i:02}.toy"), format!("{one}# {i}\n")))
+        .collect();
+    let base: Vec<File<'_>> = copies.iter().map(|(p, t)| (&**p, &**t)).collect();
+    let last = format!("{edit}# 17\n");
+    let changes = [
+        ("p17.toy", last.as_str()),
+        (".arch.json", note),
+        (RECORD, &record),
+    ];
+    let c = check("check-lines-unmarked-copy", &base, &changes);
+    assert_eq!(outcomes(&c), ["modify t:x: built annotated"]);
+    assert_eq!(unplanned(&c), ["touched t:x"]);
+}
+
+/// A copy that came says more than an edited comment in the one that was there.
+#[test]
+fn lines_do_not_hide_a_new_copy() {
+    let one = "fn t:x x pub 2 x() body=x\n# in x\n";
+    let edit = one.replace("# in x", "# in it");
+    let record = plan(&[], &["t:x"], &[]);
+    let c = check(
+        "check-lines-new-copy",
+        &[("a.toy", one)],
+        &[("a.toy", &edit), ("b.toy", one), (RECORD, &record)],
+    );
+    assert_eq!(outcomes(&c), ["modify t:x: built_another_way copy_added"]);
+    assert_eq!(unplanned(&c), ["added t:x", "touched t:x"]);
+}
+
+/// With one copy left out and the other untouched, nothing says that it was not worked on.
+#[test]
+fn lines_of_each_copy_count() {
+    let one = "fn t:x x pub 2 x() body=x\n# in x\n";
+    let (edit, nul) = (one.replace("# in x", "# in it"), format!("{one}# \0\n"));
+    let crlf = one.replace('\n', "\r\n");
+    let record = plan(&[], &["t:x"], &[]);
+    for (name, a, b, want) in [
+        (
+            "check-lines-copy-same",
+            &nul,
+            "",
+            "unsure lines_not_compared",
+        ),
+        (
+            "check-lines-copy-edited",
+            &nul,
+            edit.as_str(),
+            "built touched",
+        ),
+        ("check-lines-copy-endings", &crlf, &edit, "built touched"),
+    ] {
+        let mut changes = vec![("a.toy", a.as_str()), (RECORD, &record)];
+        if !b.is_empty() {
+            changes.push(("b.toy", b));
+        }
+        let c = check(name, &[("a.toy", one), ("b.toy", one)], &changes);
+        assert_eq!(outcomes(&c), [format!("modify t:x: {want}")]);
+    }
+}
+
+#[test]
+fn lines_in_the_working_tree_equal_the_same_edit_committed() {
+    let name = "check-lines-worktree";
+    let dir = two(name, &[("Doc.toy", DOC)], &[]);
+    write(&dir, "Doc.toy", DOC.replace("# in a", "# in a, and more"));
+    let on_disk = check_at("check-lines-worktree-a", &dir, &Source::Worktree);
+    commit_all(&dir, "the same");
+    let committed = check_at("check-lines-worktree-b", &dir, &branch(FEAT));
+    assert_eq!(unplanned(&on_disk), ["touched t:Doc#a"]);
+    assert_eq!(on_disk.unplanned, committed.unplanned);
+    assert_eq!(on_disk.summary, committed.summary);
+    assert!(on_disk.complete && committed.complete);
+}
+
+/// The file is no longer the one that was indexed, or git has lost it.
+#[test]
+fn lines_edited_after_indexing_is_changed_on_disk() {
+    let new = DOC.replace("# in a", "# in a, and more");
+    let longer = format!("{new}{}", "# more\n".repeat(100));
+    for (name, after, reason) in [
+        ("check-lines-stale", Some(DOC), "changed_on_disk"),
+        (
+            "check-lines-longer",
+            Some(longer.as_str()),
+            "changed_on_disk",
+        ),
+        ("check-lines-deleted", None, "changed_on_disk"),
+        ("check-lines-lost", Some(new.as_str()), "unreadable"),
+    ] {
+        let record = plan(&[], &["t:Doc#a"], &[]);
+        let dir = two(name, &[("Doc.toy", DOC)], &[(RECORD, &record)]);
+        let old = git(&dir, &["rev-parse", "HEAD:Doc.toy"]);
+        write(&dir, "Doc.toy", &new);
+        let source = Source::Worktree;
+        let handle = open(&dir);
+        let inputs = check_inputs(&handle, &source, None, None).unwrap();
+        let BaseCommit::Found { commit } = &inputs.base else {
+            panic!("{inputs:?}")
+        };
+        let mut idx = Index::open(folder(name)).unwrap();
+        let base = Source::Commit(commit.parse().unwrap());
+        index(&mut idx, &handle, &base);
+        index(&mut idx, &handle, &source);
+        match after {
+            Some(text) => write(&dir, "Doc.toy", text),
+            None => std::fs::remove_file(dir.join("Doc.toy")).unwrap(),
+        }
+        if reason == "unreadable" {
+            let object = dir.join(".git/objects").join(&old[..2]).join(&old[2..]);
+            std::fs::remove_file(object).unwrap();
+        }
+        let handle = open(&dir);
+        let mut cache = QueryCache::new();
+        let c = Query::new(&mut idx, &handle, &mut cache)
+            .check(&source, &inputs)
+            .unwrap();
+        assert_eq!(left_out(&c), [format!("Doc.toy {reason}")], "{name}");
+        assert_eq!(outcomes(&c), ["modify t:Doc#a: unsure lines_not_compared"]);
+        assert_eq!((c.lines, c.complete), (LineCheck::Partly, false));
+    }
+}
+
+/// An object that is small when its size is looked up, and large in what the handle kept of an earlier
+/// read. A crafted repository can hold two contents under one id; here one takes the other's place.
+#[test]
+fn lines_of_content_longer_than_its_size_are_not_compared() {
+    let name = "check-lines-kept";
+    let long = format!("{DOC}{}", "# more\n".repeat(20_000));
+    let new = long.replace("# in a", "# in a, and more");
+    let record = plan(&[], &["t:Doc#a"], &[]);
+    let dir = two(
+        name,
+        &[("Doc.toy", &long)],
+        &[("Doc.toy", &new), (RECORD, &record)],
+    );
+    let handle = open(&dir);
+    let source = branch(FEAT);
+    let inputs = check_inputs(&handle, &source, None, None).unwrap();
+    let BaseCommit::Found { commit } = &inputs.base else {
+        panic!("{inputs:?}")
+    };
+    let mut idx = Index::open(folder(name)).unwrap();
+    let base = Source::Commit(commit.parse().unwrap());
+    index(&mut idx, &handle, &base);
+    index(&mut idx, &handle, &source);
+    let mut cache = QueryCache::new();
+    let mut check = || {
+        Query::new(&mut idx, &handle, &mut cache)
+            .check(&source, &inputs)
+            .unwrap()
+    };
+    // This reads both sides, and the handle keeps them.
+    assert_eq!(outcomes(&check()), ["modify t:Doc#a: built touched"]);
+    let object = |id: &str| dir.join(".git/objects").join(&id[..2]).join(&id[2..]);
+    write(&dir, "small", "x");
+    let small = object(&git(&dir, &["hash-object", "-w", "small"]));
+    let old = object(&git(&dir, &["rev-parse", "main:Doc.toy"]));
+    std::fs::remove_file(&old).unwrap();
+    std::fs::copy(&small, &old).unwrap();
+    let c = check();
+    assert_eq!(left_out(&c), ["Doc.toy unreadable"]);
+    assert_eq!(outcomes(&c), ["modify t:Doc#a: unsure lines_not_compared"]);
+    assert_eq!((c.lines, c.complete), (LineCheck::Partly, false));
+}
+
+/// A changed file that a list does not hold is in both lists of files.
+#[test]
+fn lines_of_a_file_not_indexed_are_not_compared() {
+    let huge = "ns acme\n".to_owned() + &"# padding\n".repeat(500_000);
+    let name = "check-lines-huge";
+    let dir = two(name, &[("a.toy", "ns a\n"), ("Old.toy", &huge)], &[]);
+    write(&dir, "Old.toy", format!("{huge}# more\n"));
+    let on_disk = check_at("check-lines-huge-a", &dir, &Source::Worktree);
+    commit_all(&dir, "the same");
+    let committed = check_at("check-lines-huge-b", &dir, &branch(FEAT));
+    for c in [on_disk, committed] {
+        assert_eq!(left_out(&c), ["Old.toy not_indexed"]);
+        assert_eq!((c.summary.files_in_doubt, c.complete), (1, false));
+    }
+}
+
+/// A type is worked on when something at any depth in it is.
+#[test]
+fn lines_count_for_every_type_around_them() {
+    let old = "type t:O O pub 5 body=o\ntype t:O.I I pub 4 parent=t:O body=i\nfn t:O.I#m m pub 4 m() parent=t:O.I body=m\n# in m\n# end\n";
+    let record = plan(&[], &["t:O"], &[]);
+    let c = check(
+        "check-lines-deep",
+        &[("O.toy", old)],
+        &[
+            ("O.toy", &old.replace("# in m", "# IN m")),
+            (RECORD, &record),
+        ],
+    );
+    assert_eq!(outcomes(&c), ["modify t:O: built touched"]);
+    assert_eq!(unplanned(&c), ["touched t:O.I#m"]);
+}
+
+/// Beside an edit that only changed how a line ends.
+#[test]
+fn lines_one_certain_edit_is_enough_wherever_it_is() {
+    let old = "fn t:x x pub 5 x() body=x\n# one\n# two\n# three\n# four\n";
+    let record = plan(&[], &["t:x"], &[]);
+    for (name, new) in [
+        (
+            "check-lines-order-a",
+            old.replace("# one\n", "# one\r\n")
+                .replace("# four", "# FOUR"),
+        ),
+        (
+            "check-lines-order-b",
+            old.replace("# four\n", "# four\r\n")
+                .replace("# one", "# ONE"),
+        ),
+    ] {
+        let c = check(
+            name,
+            &[("x.toy", old)],
+            &[("x.toy", &new), (RECORD, &record)],
+        );
+        assert_eq!(outcomes(&c), ["modify t:x: built touched"]);
     }
 }
