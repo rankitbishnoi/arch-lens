@@ -11,7 +11,7 @@ use gix::index::entry::Flags;
 use xxhash_rust::xxh3::Xxh3Default;
 
 use super::limits::ENTRY_BYTES;
-use super::paths::Subtrees;
+use super::paths::{Subtrees, listable};
 use super::worktree::{Gitignores, Opener, hash_with};
 use super::{Error, FileEntry, Origin, Oversized, ReaderHandle};
 
@@ -66,6 +66,10 @@ pub struct TrackedFiles {
 pub(crate) struct LookedUp {
     /// The files a listing would include, sorted.
     pub(crate) files: Vec<String>,
+    /// Files at or under the paths asked for that a listing leaves out, because their path is not
+    /// UTF-8 or too long. Those in a folder whose name is not UTF-8 are not among them: the walk
+    /// does not go in.
+    pub(crate) skipped: usize,
     /// How many files and folders were looked at to keep gix from reading a large `.gitignore`.
     pub(crate) looked: usize,
 }
@@ -87,7 +91,9 @@ impl ReaderHandle {
             gitignores,
             counted: 0,
             limit: self.limits.listing_bytes,
+            longest_path: self.longest_path,
             files: Vec::new(),
+            skipped: 0,
             refused: None,
         };
         self.walk_folders(&index, patterns(&paths), None, &mut look)?;
@@ -97,6 +103,7 @@ impl ReaderHandle {
         look.files.sort_unstable();
         Ok(LookedUp {
             files: look.files,
+            skipped: look.skipped,
             looked: look.gitignores.looked,
         })
     }
@@ -293,7 +300,9 @@ struct Look<'a> {
     gitignores: Gitignores<'a>,
     counted: u64,
     limit: u64,
+    longest_path: usize,
     files: Vec<String>,
+    skipped: usize,
     /// Why the walk was stopped.
     refused: Option<Error>,
 }
@@ -305,9 +314,10 @@ impl Delegate for Look<'_> {
         }
         if entry.disk_kind == Some(Kind::File)
             && matches!(entry.status, Status::Tracked | Status::Untracked)
-            && let Ok(path) = entry.rela_path.to_str()
-            && self.within.hold(path)
+            // One that is not UTF-8 is only counted, so what stands in for its odd bytes is no matter.
+            && self.within.hold(&entry.rela_path.to_str_lossy())
         {
+            let path = entry.rela_path.as_ref();
             self.counted = self.counted.saturating_add(path.len() as u64 + ENTRY_BYTES);
             if self.counted > self.limit {
                 self.refused = Some(Error::TooLarge {
@@ -318,7 +328,10 @@ impl Delegate for Look<'_> {
                 });
                 return Action::Break(());
             }
-            self.files.push(path.to_owned());
+            match listable(path, self.longest_path) {
+                Some(path) => self.files.push(path.to_owned()),
+                None => self.skipped += 1,
+            }
         }
         Action::Continue(())
     }

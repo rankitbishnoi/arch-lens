@@ -21,8 +21,9 @@ fn the_cache_can_move_between_threads() {
     assert_send::<QueryCache>();
 }
 
-fn git(dir: &Path, args: &[&str]) {
-    let out = Command::new("git")
+fn git_command(dir: &Path, args: &[&str]) -> Command {
+    let mut command = Command::new("git");
+    command
         .arg("-C")
         .arg(dir)
         .args(args)
@@ -34,9 +35,12 @@ fn git(dir: &Path, args: &[&str]) {
         .env("GIT_AUTHOR_NAME", "Fixture")
         .env("GIT_AUTHOR_EMAIL", "fixture@example.com")
         .env("GIT_COMMITTER_NAME", "Fixture")
-        .env("GIT_COMMITTER_EMAIL", "fixture@example.com")
-        .output()
-        .unwrap();
+        .env("GIT_COMMITTER_EMAIL", "fixture@example.com");
+    command
+}
+
+fn git(dir: &Path, args: &[&str]) {
+    let out = git_command(dir, args).output().unwrap();
     assert!(out.status.success(), "git {args:?}: {out:?}");
 }
 
@@ -281,6 +285,67 @@ fn meaning_holds_each_path_and_ticket_id_once() {
     assert!(Arc::ptr_eq(&a[1], &m.planned["b"][0]), "one copy of the id");
     assert!(!m.planned.contains_key("c"), "{:?}", m.planned);
     assert_eq!(m.tickets["T-2"].title, "t");
+}
+
+/// Each of these problems names its file twice, and the cache counts none of their text. So what the
+/// cache holds is bounded only because a path is.
+#[test]
+fn a_crafted_path_does_not_grow_the_cache() {
+    let (dir, at) = fixture("crafted-path");
+    let handle = GitReader::open_isolated(&dir).unwrap().handle();
+    let mut index = Index::open(&at).unwrap();
+    let flows = vec![r#"{ "id": "g", "type": "api" }"#; 101].join(", ");
+    for (length, problems) in [(1 << 20, 0), (4096, 100)] {
+        let mut cache = QueryCache::new();
+        let mut q = Query::new(&mut index, &handle, &mut cache);
+        let folder = "d".repeat(length - "/.arch.json".len());
+        for n in 0..4 {
+            let module = format!(r#"{{ "module": "m{n}", "flows": [{flows}] }}"#);
+            let source = commit_beside(&dir, &format!("{folder}/.arch.json"), &module);
+            reindex(&mut q, &source);
+            q.level1(&source, None).unwrap();
+        }
+        assert_eq!(cache.meaning.len(), 4);
+        let mut held = 0;
+        for (_, m) in &cache.meaning {
+            assert_eq!(m.problems.items.len(), problems);
+            assert_eq!(m.skipped_paths, u64::from(problems == 0));
+            let all = m.problems.items.iter().chain(&m.other_problems.items);
+            let text = |p: &Arc<Problem>| serde_json::to_string(&**p).unwrap().len();
+            held += m.bytes + all.map(text).sum::<usize>();
+        }
+        assert!(held < CACHED_MEANING_BYTES, "{held}");
+    }
+}
+
+/// A commit with one file more than `main`, at a path that can be longer than the disk allows.
+fn commit_beside(dir: &Path, path: &str, text: &str) -> Source {
+    use std::io::Write as _;
+    use std::process::Stdio;
+
+    let git = |args: &[&str], input: &str| {
+        let mut child = git_command(dir, args)
+            .env("GIT_INDEX_FILE", dir.join(".git/index-beside"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(input.as_bytes()).unwrap();
+        drop(stdin);
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "git {args:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    let blob = git(&["hash-object", "-w", "--stdin"], text);
+    git(&["read-tree", "main"], "");
+    git(
+        &["update-index", "--index-info"],
+        &format!("100644 {blob}\t{path}\n"),
+    );
+    let tree = git(&["write-tree"], "");
+    let commit = git(&["commit-tree", &tree, "-p", "main", "-m", "beside"], "");
+    Source::Commit(commit.parse().unwrap())
 }
 
 /// A pack for `.mini` files: each line is `type <id> [<parent>]` or `fn <id> [<parent>]`, `ns <name>`

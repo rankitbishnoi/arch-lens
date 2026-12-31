@@ -78,7 +78,7 @@ pub(crate) struct Meaning {
     /// `config.json` and `approvers.json` last. No query uses those two, so what is wrong with
     /// them is here only.
     pub(crate) file_errors: Vec<FileError>,
-    /// Files anywhere in the source whose path is not UTF-8, so that none is read.
+    /// Files anywhere in the source whose path is not UTF-8 or too long, so that none is read.
     pub(crate) skipped_paths: u64,
     /// How many files the budget left out.
     pub(crate) files_left_out: u64,

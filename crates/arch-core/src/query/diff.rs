@@ -433,8 +433,8 @@ pub struct Diff {
     /// file with their extension. `None` when one side is the working tree, whose list does not
     /// say.
     pub other_files: Option<u64>,
-    /// Changed paths left out because they are not UTF-8. `None` when one side is the working
-    /// tree.
+    /// Changed paths left out because they are not UTF-8 or longer than 4,096 bytes. `None` when one
+    /// side is the working tree.
     pub skipped_paths: Option<u64>,
     /// Changed symbolic links and submodules, which are never read: a link to a source file that
     /// now leads elsewhere is only counted here. `None` when one side is the working tree.

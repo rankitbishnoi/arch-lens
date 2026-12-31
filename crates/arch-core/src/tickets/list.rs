@@ -55,7 +55,7 @@ pub struct TicketListing {
     pub records: Vec<ListedTicket>,
     /// Files that are not clean records, in path order.
     pub problems: Vec<ListProblem>,
-    /// Files left out because their name is not valid UTF-8.
+    /// Files left out because their path is not valid UTF-8 or longer than 4,096 bytes.
     pub skipped: usize,
 }
 

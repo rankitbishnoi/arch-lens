@@ -3,6 +3,15 @@
 use std::borrow::Cow;
 use std::cmp::Ordering;
 
+/// `path` as a listing gives it: `None` for one that is not UTF-8 or longer than `longest` bytes,
+/// which every listing leaves out and counts.
+pub(super) fn listable(path: &[u8], longest: usize) -> Option<&str> {
+    if path.len() > longest {
+        return None;
+    }
+    std::str::from_utf8(path).ok()
+}
+
 /// Whether `path` is `dir` or under it; everything is under `""`.
 pub(super) fn is_under(path: &[u8], dir: &[u8]) -> bool {
     path.strip_prefix(dir)

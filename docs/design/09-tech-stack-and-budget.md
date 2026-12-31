@@ -922,6 +922,20 @@ memory per cache entry. The benchmark checks each answer's box counts and prints
 holds; no run of it on a quiet machine yet. These figures predate the per-screen budget (64 MiB)
 and the tree budget (256 MiB).
 
+#### What a long path makes the query cache hold (measured 2026-12-31)
+
+One module file with 101 flows of one id gives 100 problems, each naming the file twice, and the cache
+does not count their text. Level 1 asked for on that commit, or on four such commits, debug build:
+
+| Path | Git objects | Snapshots kept | Held | Counted by the cache |
+|---|---|---|---|---|
+| 1 MiB | 24 KB | 1 | 210.8 MB | 1.05 MB |
+| 1 MiB | 96 KB | 4 | 846.3 MB | 4.2 MB |
+| 4,096 bytes | 20 KB | 1 | 0.84 MB | 0.01 MB |
+| 4,096 bytes | 80 KB | 4 | 3.4 MB | 0.03 MB |
+
+So a file with a path over 4,096 bytes is left out of every listing and counted (decision log 27).
+
 #### The first Level 1 on Java files (measured 2026-12-30)
 
 The toy corpus above stores almost no calls. A Java file stores about 4.7 KB of imports and calls, and
@@ -1115,8 +1129,9 @@ a file short.
   table grows, and four where it splits a full page, so about 64 MiB at most for one file. A first cap of
   16,384 names let a crafted table and file write 258 MiB, so it was lowered in review; the most names
   measured in a real file is 356.
-- **Crafted repositories:** paths of megabytes make a page slow, because SQLite reads each whole as it
-  passes it. Eight paths of 1 MB in a list of 20,000 callers: 2.7 s a page; of 6 MB: 21 s.
+- **Crafted repositories:** paths of megabytes made a page slow, because SQLite reads each whole as it
+  passes it. Eight paths of 1 MB in a list of 20,000 callers: 2.7 s a page; of 6 MB: 21 s. No path over
+  4,096 bytes is listed any more.
 
 **Not measured:** Linux; other real projects of this size; many files that call more than 4,096
 names.

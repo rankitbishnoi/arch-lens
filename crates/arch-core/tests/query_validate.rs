@@ -13,7 +13,9 @@ use std::path::{Path, PathBuf};
 use arch_core::extract::PackRegistry;
 use arch_core::git_reader::Source;
 use arch_core::index::Index;
-use arch_core::query::{Problem, Query, QueryCache, QueryError, Renames, Validation};
+use arch_core::query::{
+    MAX_VALIDATION_BYTES, Problem, Query, QueryCache, QueryError, Renames, Validation,
+};
 use support::index::{branch, folder, index_with, open, registry};
 use support::toy::ToyPack;
 use support::{commit_all, git, init, write};
@@ -704,6 +706,23 @@ fn paths_that_are_not_text_are_counted() {
     let v = ask(&dir, &mut idx, &branch("odd"), None).unwrap();
     assert_eq!((v.skipped_paths, v.complete), (1, false));
     assert!(v.steps.is_empty());
+
+    // Nor is one whose path is a byte too long, while its neighbour is.
+    let folder = "d".repeat(4085);
+    let m = module(&["t:gone"]);
+    let files = |folder: &str| {
+        support::commit_beside(&dir, &[(&format!("{folder}/.arch.json"), &m)]);
+    };
+    files(&folder);
+    index_with(&mut idx, &open(&dir), &branch("main"), &registry());
+    let v = ask(&dir, &mut idx, &branch("main"), None).unwrap();
+    assert_eq!((v.skipped_paths, v.complete), (0, true));
+    assert_eq!(v.summary.annotations, 1);
+    files(&format!("{folder}d"));
+    index_with(&mut idx, &open(&dir), &branch("main"), &registry());
+    let v = ask(&dir, &mut idx, &branch("main"), None).unwrap();
+    assert_eq!((v.skipped_paths, v.complete), (1, false));
+    assert_eq!(v.summary.annotations, 1);
 }
 
 /// A longer namespace, declared by some other file, must not hide a file that may hold the id: it is
@@ -724,28 +743,8 @@ fn a_longer_namespace_does_not_hide_an_unread_file() {
     assert_eq!(unread(&v), ["flagged src/Stuff.toy"]);
 }
 
-/// A tree with one file at `<folder>/<name>`, where the folder's name has `length` letters: longer
-/// than any file system takes, so it is made of objects. Added to `main` beside its files.
-fn with_long_path(dir: &Path, length: usize, files: &[File<'_>]) {
-    let folder = "d".repeat(length);
-    let lines: String = files
-        .iter()
-        .map(|(name, text)| {
-            write(dir, "blob", text);
-            let blob = git(dir, &["hash-object", "-w", "blob"]);
-            format!("100644 blob {blob}\t{name}\n")
-        })
-        .collect();
-    std::fs::remove_file(dir.join("blob")).unwrap();
-    let below = support::mktree(dir, &lines);
-    let here = git(dir, &["ls-tree", "main"]);
-    let root = support::mktree(dir, &format!("{here}\n040000 tree {below}\t{folder}\n"));
-    let commit = git(dir, &["commit-tree", &root, "-p", "main", "-m", "long"]);
-    git(dir, &["update-ref", "refs/heads/main", &commit]);
-}
-
-/// A path is compared once for each file, not for each finding or each word of an id. Compared for
-/// each, this takes minutes.
+/// Many findings at a path as long as a path may be, and an id of many words, are answered quickly.
+/// A path is compared once for each file, but the limit on a path keeps the time low without that too.
 #[test]
 fn a_very_long_path_costs_its_length_once() {
     let ids: Vec<String> = (0..20_000).map(|i| format!("t:gone{i}")).collect();
@@ -762,7 +761,11 @@ fn a_very_long_path_costs_its_length_once() {
         "validate-long-path",
         &[("a.toy", "ns b\ntype t:b.B B pub 1\n")],
     );
-    with_long_path(&dir, 1 << 20, &[(".arch.json", &m), ("A.toy", "boom\n")]);
+    // As long as a path may be.
+    let folder = "d".repeat(4085);
+    let (arch, source) = (format!("{folder}/.arch.json"), format!("{folder}/A.toy"));
+    assert_eq!(arch.len(), 4096);
+    support::commit_beside(&dir, &[(&arch, &m), (&source, "boom\n")]);
     index_with(&mut idx, &open(&dir), &branch("main"), &registry());
     let started = std::time::Instant::now();
     let v = ask(&dir, &mut idx, &branch("main"), None).unwrap();
@@ -772,18 +775,30 @@ fn a_very_long_path_costs_its_length_once() {
     assert!(took.as_secs() < 60, "{took:?}");
 }
 
-/// Problems repeat paths, so they count towards what a report may hold.
+/// Problems repeat ids and paths, so both count towards what a report may hold: the ids alone would
+/// fit.
 #[test]
 fn problems_count_towards_the_reports_size() {
-    let flows = vec![r#"{ "id": "f", "type": "api" }"#; 101].join(", ");
-    let m = format!(r#"{{ "module": "m", "flows": [{flows}] }}"#);
+    const ID: usize = 198_000;
+    let flow = format!(r#"{{ "id": "{}", "type": "api" }}"#, "f".repeat(ID));
+    let m = format!(
+        r#"{{ "module": "m", "flows": [{}] }}"#,
+        vec![flow; 5].join(", ")
+    );
     let (dir, mut idx) = repo("validate-long-problems", &[("a.toy", ORDER)]);
-    with_long_path(&dir, 1 << 20, &[(".arch.json", &m)]);
+    let paths: Vec<String> = (10..27)
+        .map(|i| format!("{}{i}/.arch.json", "d".repeat(4083)))
+        .collect();
+    let files: Vec<File<'_>> = paths.iter().map(|p| (p.as_str(), m.as_str())).collect();
+    support::commit_beside(&dir, &files);
     index_with(&mut idx, &open(&dir), &branch("main"), &registry());
     let v = ask(&dir, &mut idx, &branch("main"), None).unwrap();
-    // Each names the file twice, 2 MiB.
-    assert_eq!((v.problems.items.len(), v.problems.total), (7, 100));
-    assert_eq!(v.unchecked_flows, 100);
+    // All but the first of the 85 flows, each naming its file and the first one's.
+    let each = ID + 2 * 4096;
+    assert!(84 * ID < MAX_VALIDATION_BYTES && 84 * each > MAX_VALIDATION_BYTES);
+    assert_eq!(v.problems.total, 84);
+    assert_eq!(v.problems.items.len(), MAX_VALIDATION_BYTES / each);
+    assert_eq!(v.unchecked_flows, 84);
 }
 
 /// An error can repeat a key of nearly 1 MiB three times: its text is cut.

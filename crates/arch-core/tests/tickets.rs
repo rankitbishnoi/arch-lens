@@ -917,6 +917,29 @@ fn list_skips_links_temporaries_and_counts_bad_names() {
     }
 }
 
+/// The whole path counts, not the name alone.
+#[test]
+fn a_long_path_is_left_out_and_counted() {
+    let dir = support::init("tickets_list_long_path");
+    support::write(&dir, ".arch/tickets/XAP-1.json", record_json("XAP-1"));
+    support::commit_all(&dir, "records");
+    let path = |length: usize| {
+        let digits = length - ".arch/tickets/XAP-.json".len();
+        format!(".arch/tickets/XAP-{}.json", "2".repeat(digits))
+    };
+    let (kept, long) = (path(4096), path(4097));
+    assert!(long.len() - ".arch/tickets/".len() < 4096);
+    support::commit_beside(&dir, &[(&kept, "{"), (&long, "{")]);
+    let listing = list_tickets(&handle(&dir), &Source::Ref("main".to_owned())).unwrap();
+    assert_eq!(listed_paths(&listing), [".arch/tickets/XAP-1.json"]);
+    assert!(
+        matches!(&listing.problems[..], [ListProblem::Schema(e)] if e.file == Path::new(&kept)),
+        "{:?}",
+        listing.problems
+    );
+    assert_eq!(listing.skipped, 1);
+}
+
 #[test]
 fn list_reports_an_unreadable_object_beside_the_others() {
     let dir = support::init("tickets_list_missing_object");

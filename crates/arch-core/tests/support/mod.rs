@@ -102,23 +102,56 @@ pub fn commit_all(dir: &Path, message: &str) -> String {
     git(dir, &["rev-parse", "HEAD"])
 }
 
-/// The id of the tree `git mktree` makes of `lines`.
-pub fn mktree(dir: &Path, lines: &str) -> String {
+/// Runs `command` with `input` on its standard input and returns its trimmed standard output;
+/// panics on failure.
+fn piped(command: &mut Command, input: &str) -> String {
     use std::io::Write as _;
     use std::process::Stdio;
 
-    let mut child = git_command(dir)
-        .arg("mktree")
+    let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
-        .expect("run git mktree");
+        .expect("run git for a fixture");
     let mut stdin = child.stdin.take().expect("a pipe");
-    stdin.write_all(lines.as_bytes()).expect("write the tree");
+    stdin.write_all(input.as_bytes()).expect("write its input");
     drop(stdin);
-    let out = child.wait_with_output().expect("wait for git mktree");
-    assert!(out.status.success(), "git mktree failed");
+    let out = child.wait_with_output().expect("wait for git");
+    assert!(out.status.success(), "{:?} failed", command.get_args());
     String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+/// The id of the tree `git mktree` makes of `lines`.
+pub fn mktree(dir: &Path, lines: &str) -> String {
+    piped(git_command(dir).arg("mktree"), lines)
+}
+
+/// Commits `files` (path, content) to `main` beside what it holds, and returns the commit id. The
+/// working tree is left alone, so a path can be longer than the disk allows.
+pub fn commit_beside(dir: &Path, files: &[(&str, &str)]) -> String {
+    let lines: String = files
+        .iter()
+        .map(|(path, content)| {
+            let blob = piped(
+                git_command(dir).args(["hash-object", "-w", "--stdin"]),
+                content,
+            );
+            format!("100644 {blob}\t{path}\n")
+        })
+        .collect();
+    let index = dir.join(".git/index-beside");
+    let run = |args: &[&str], input: &str| {
+        piped(
+            git_command(dir).env("GIT_INDEX_FILE", &index).args(args),
+            input,
+        )
+    };
+    run(&["read-tree", "main"], "");
+    run(&["update-index", "--index-info"], &lines);
+    let tree = run(&["write-tree"], "");
+    let commit = git(dir, &["commit-tree", &tree, "-p", "main", "-m", "beside"]);
+    git(dir, &["update-ref", "refs/heads/main", &commit]);
+    commit
 }
 
 /// A tree of ten directories that are all the same tree, `levels` deep, with `bottom` as the

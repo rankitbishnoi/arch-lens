@@ -200,12 +200,6 @@
 //! - Files that call more than 4,096 names are searched for the callers of every definition.
 //!   Made on purpose, many of them fill page after page of [`Index::callers`]; each page stays
 //!   within its limits, and the pages reach the other files in the end.
-//! - A list that holds paths of megabytes makes a page of [`Index::callers`] slow: SQLite reads
-//!   such a path whole each time it passes it in the search for a file. Eight paths of 1 MB made a
-//!   page over 20,000 files take 2.7 s, and of 6 MB 21 s.
-//! - A file list is written in commits of at most 4 MiB of path text, but one path longer than
-//!   that is written in a commit of its own, bounded only by the 64 MiB listing ceiling, so a
-//!   crafted repository can push the write-ahead log past 256 MB for a moment that way too.
 //! - The bound on the write-ahead log is soft while a reader holds a checkpoint back: nothing
 //!   stops the run. Each busy checkpoint is counted in [`Progress`] and the report, and tried
 //!   again after the next commit; the log grows by one commit for each.
@@ -433,6 +427,12 @@ pub struct IndexReport {
     /// Files that could not be read. Nothing is stored for them and they are left out of the
     /// list, so the next run tries them again.
     pub unreadable: usize,
+    /// Files, claimed or not, that are in no list because their path is not UTF-8 or longer than
+    /// 4,096 bytes. [`Index::update_worktree`] counts those its own walk passed: for a few paths,
+    /// only what is at or under them. It does not go into a folder whose name is not UTF-8, so only
+    /// a run of [`Index::index_source`] counts the files in there; and a path given to it that is too
+    /// long is not counted. Neither counts files in a folder that cannot be read.
+    pub skipped: usize,
     /// Stored files deleted because no list uses them any more.
     pub deleted: usize,
     /// The largest the write-ahead log was seen after a commit, in bytes.
@@ -459,6 +459,7 @@ impl IndexReport {
             reused: 0,
             failed: 0,
             unreadable: 0,
+            skipped: 0,
             deleted: 0,
             wal_peak_bytes: 0,
             trigger_checkpoints: 0,
@@ -1291,7 +1292,7 @@ impl Index {
     /// reuse what is stored. Then the source's file list is replaced, lists whose ref or
     /// working-tree folder has gone are dropped, and every stored file no list uses any more is
     /// deleted, in small commits, with the write-ahead log kept under decision log O9h's 256 MB
-    /// except for the two cases under Known limits in the [module docs](self).
+    /// except for the case under Known limits in the [module docs](self).
     ///
     /// Waits while another process (or another `Index` in this one) indexes or checks the same
     /// repository, with no time limit. Fails only when the source cannot be listed or the index
@@ -1579,6 +1580,7 @@ fn index_run(
     let batch = options.list_batch();
     lists::clear_leftovers(conn, wal, batch)?;
     let mut report = IndexReport::of(list, plan.claimed.len());
+    report.skipped = plan.skipped;
     reporter.now.listed = report.listed;
     reporter.now.phase = Phase::Indexing;
     let entries = parallel::index_files(

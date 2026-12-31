@@ -249,7 +249,8 @@ pub struct Validation {
     pub unread_sources: Capped<UnreadSource>,
     /// Source files not looked at for that because [`MAX_VALIDATION_READ_BYTES`] was spent.
     pub unchecked_sources: u64,
-    /// Files never read because their path is not UTF-8: any of them may be source or an `.arch` file.
+    /// Files never read because their path is not UTF-8 or longer than 4,096 bytes: any of them may
+    /// be source or an `.arch` file.
     pub skipped_paths: u64,
     /// `.arch` files past what one snapshot reads, so not checked ([`Problem::TooManyFiles`]).
     pub left_out: u64,

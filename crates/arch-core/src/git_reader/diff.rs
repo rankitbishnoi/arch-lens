@@ -99,7 +99,7 @@ impl ReaderHandle {
     }
 
     /// The files that differ between `base` and `head`, sorted by path, with the count of
-    /// changed paths left out because they are not valid UTF-8. Either side may be
+    /// changed paths left out because they are not valid UTF-8 or too long. Either side may be
     /// `WORKTREE`, but not both ([`Error::InvalidSourcePair`]). Only files passing `filter` on
     /// their side count. No rename detection: a move is a deletion and an addition.
     ///

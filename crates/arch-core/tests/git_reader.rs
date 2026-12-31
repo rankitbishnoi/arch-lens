@@ -11,7 +11,7 @@ use std::path::Path;
 
 use arch_core::git_reader::{
     BlobId, CommitId, Error, FileChange, GitReader, Head, Hunk, LineChanges, Origin, PathFilter,
-    ReaderHandle, Source,
+    ReadLimits, ReaderHandle, Source,
 };
 use support::{commit_all, fresh, git, init, write};
 
@@ -1522,6 +1522,57 @@ fn worktree_filters_follow_a_symlinked_info_attributes() {
     .unwrap();
 
     assert!(open(&dir).worktree_filters_active().unwrap());
+}
+
+/// A path of 4,096 bytes is listed. A longer one is left out of every listing and diff, and counted,
+/// but still counts towards the ceiling of the listing.
+#[test]
+fn a_long_path_is_left_out_and_counted() {
+    let dir = init("long_path");
+    write(&dir, "a.txt", "a\n");
+    let before = commit_all(&dir, "first");
+    let folder = "d".repeat(4090);
+    let kept = format!("{folder}/a.txt");
+    let long = format!("{folder}/ab.txt");
+    assert_eq!((kept.len(), long.len()), (4096, 4097));
+    let after = support::commit_beside(&dir, &[(&kept, "k\n"), (&long, "l\n")]);
+    let changed = support::commit_beside(&dir, &[(&long, "new\n")]);
+    let [before, after, changed] = [before, after, changed].map(|c| Source::Commit(commit(&c)));
+    let handle = open(&dir);
+
+    let list = handle.files(&after, &PathFilter::all()).unwrap();
+    assert_eq!(paths(&list.entries), ["a.txt", &kept]);
+    assert_eq!(list.skipped, 1);
+    // Counted whatever is asked for, since it could be anything.
+    let none = PathFilter::new(&["*.md"], &[]).unwrap();
+    let list = handle.files(&after, &none).unwrap();
+    assert_eq!((list.entries.len(), list.skipped), (0, 1));
+
+    let diff = |a: &Source, b: &Source| {
+        let list = handle.changed_files(a, b, &PathFilter::all()).unwrap();
+        let paths: Vec<String> = list.changes.iter().map(|c| c.path().to_owned()).collect();
+        (paths, list.skipped)
+    };
+    let one = || vec![kept.clone()];
+    assert_eq!(diff(&before, &after), (one(), 1));
+    assert_eq!(diff(&after, &before), (one(), 1));
+    assert_eq!(diff(&after, &changed), (vec![], 1));
+    assert_eq!(diff(&after, &Source::Worktree), (one(), 1));
+    assert_eq!(diff(&Source::Worktree, &after), (one(), 1));
+
+    // `a.txt`, the folder and its two files, each with 28 bytes beside its path.
+    let all = (5 + 4090 + 4096 + 4097 + 4 * 28) as u64;
+    let listed = |bytes| {
+        let limits = ReadLimits::default().with_listing_bytes(bytes);
+        let reader = GitReader::open_isolated_with(&dir, limits).unwrap();
+        reader.handle().files(&after, &PathFilter::all())
+    };
+    assert_eq!(listed(all).unwrap().skipped, 1);
+    let refused = listed(all - 1);
+    assert!(
+        matches!(refused, Err(Error::TooLarge { size, .. }) if size == all),
+        "{refused:?}"
+    );
 }
 
 /// Linux only: macOS file systems refuse file names that are not valid UTF-8.

@@ -4,12 +4,13 @@ use std::collections::{HashMap, hash_map};
 use std::ops::ControlFlow;
 
 use gix::ObjectId;
-use gix::bstr::{BStr, ByteSlice};
+use gix::bstr::{BStr, ByteSlice, ByteVec};
 use gix::diff::tree::visit::{Action, Change};
 use gix::diff::tree::{Recorder, Visit};
 use gix::objs::tree::{EntryKind, EntryMode};
 
 use super::limits::ENTRY_BYTES;
+use super::paths::listable;
 use super::{
     BlobId, CommitId, Error, FileEntry, FileList, Origin, Oversized, PathFilter, ReaderHandle,
 };
@@ -24,7 +25,7 @@ pub(crate) enum BlobChange {
 /// What a walk over the changes between two trees did not pass on.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct LeftOut {
-    /// Files whose path is not valid UTF-8.
+    /// Files whose path is not valid UTF-8 or over 4,096 bytes.
     pub(crate) skipped: usize,
     /// Changes with a symbolic link or a submodule on a side.
     pub(crate) links: usize,
@@ -54,7 +55,8 @@ impl ReaderHandle {
 
     /// The files directly in `dir` (repository-relative, no trailing `/`) at `commit`, looked up
     /// in the tree rather than listing the whole commit. Same rules as [`Self::tree_files`]:
-    /// regular and executable files only, names that are not UTF-8 counted as skipped.
+    /// regular and executable files only, and a path that is not UTF-8 or too long counted as
+    /// skipped.
     pub(crate) fn tree_files_in_dir(&self, commit: CommitId, dir: &str) -> Result<FileList, Error> {
         let empty = FileList {
             entries: Vec::new(),
@@ -86,6 +88,7 @@ impl ReaderHandle {
         }
         let mut entries = Vec::new();
         let mut skipped = 0;
+        let mut path = path.into_bytes();
         for item in sub.iter() {
             let item = item.map_err(Error::object)?;
             if !matches!(
@@ -94,13 +97,16 @@ impl ReaderHandle {
             ) {
                 continue;
             }
-            match item.filename().to_str() {
-                Ok(name) => entries.push(FileEntry {
-                    path: format!("{dir}/{name}"),
+            path.truncate(dir.len());
+            path.push_byte(b'/');
+            path.push_str(item.filename());
+            match listable(&path, self.longest_path) {
+                Some(path) => entries.push(FileEntry {
+                    path: path.to_owned(),
                     id: BlobId::from_gix(item.object_id()),
                     origin: Origin::Commit(commit),
                 }),
-                Err(_) => skipped += 1,
+                None => skipped += 1,
             }
         }
         entries.sort_by(|a, b| a.path.cmp(&b.path));
@@ -382,7 +388,7 @@ impl<S: FnMut(BlobChange)> CountingWalk<'_, S> {
         if deleted.is_none() && added.is_none() {
             return;
         }
-        let Ok(path) = self.path.path().to_str() else {
+        let Some(path) = listable(self.path.path(), self.reader.longest_path) else {
             self.left_out.skipped += 1;
             return;
         };
