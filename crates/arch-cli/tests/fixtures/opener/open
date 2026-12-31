@@ -1,0 +1,7 @@
+#!/bin/sh
+# Stands in for the system's `open` and `xdg-open`: writes its argument to $OPENED and ends with
+# $OPENER_STATUS.
+if [ -n "$OPENED" ]; then
+  printf '%s\n' "$*" > "$OPENED.part" && /bin/mv "$OPENED.part" "$OPENED"
+fi
+exit "${OPENER_STATUS:-0}"

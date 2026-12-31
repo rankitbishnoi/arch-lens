@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Checks that a release arch-lens serves the UI from inside the binary. It runs a copy of the
-# binary from an empty directory with ui/dist moved away, and compares what it serves with the
+# binary from a new repository with ui/dist moved away, and compares what it serves with the
 # files in ui/dist, so an empty or stale embed fails.
 #
 # Usage: scripts/ui-smoke.sh <path to a release arch-lens>
@@ -61,12 +61,13 @@ mkdir "$work/expected" "$work/run"
 cp "$dist/index.html" "$work/expected/index.html"
 cp "$dist$script" "$work/expected/script"
 cp "$dist$style" "$work/expected/style"
-cp "$binary" "$work/run/arch-lens"
+cp "$binary" "$work/arch-lens"
+git init -q "$work/run"
 
 mkdir -p "$target_dir"
 mv "$dist" "$aside"
 
-(cd "$work/run" && exec ./arch-lens ui >"$work/stdout" 2>"$work/stderr") &
+(cd "$work/run" && exec ../arch-lens ui --port 0 --no-open >"$work/stdout" 2>"$work/stderr") &
 server=$!
 
 url=""
@@ -109,4 +110,16 @@ expect /mockups.html 404 "" ""
 expect /../Cargo.toml 404 "" "" --path-as-is
 expect /..%2fCargo.toml 404 "" "" --path-as-is
 expect //etc/hosts 404 "" "" --path-as-is
+expect /some/page 200 text/html "$work/expected/index.html" -H 'Accept: text/html'
+expect /api/refs 200 application/json ""
+expect /api/refs 403 application/json "" -H 'Sec-Fetch-Site: cross-site'
+kill -INT "$server"
+for _ in $(seq 1 100); do
+  kill -0 "$server" 2>/dev/null || break
+  sleep 0.1
+done
+kill -0 "$server" 2>/dev/null && fail "Ctrl-C did not end it within 10 s"
+wait "$server" || fail "Ctrl-C ended it with status $?"
+server=""
+echo "ok: Ctrl-C ends it"
 echo "smoke passed: $binary served ui/dist from inside the binary"

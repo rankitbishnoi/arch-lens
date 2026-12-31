@@ -84,8 +84,8 @@ on both. Windows: not supported in v0.1.
 | `tree-sitter` | 0.27.2 | 2026-11-07 | default; runtime accepts grammar ABI 13–15 | crates.io, tree-sitter/tree-sitter |
 | `tree-sitter-java` | 0.23.5 | 2024-12-21 | default; grammar ABI 14 (latest release) | crates.io, tree-sitter/tree-sitter-java |
 | `rmcp` | 3.13.0 | 2026-12-09 | `default-features = false`, `server`, `macros`, `transport-io` | crates.io, modelcontextprotocol/rust-sdk |
-| `axum` | 0.8.9 | 2026-04-14 | `default-features = false`, `http1`, `tokio` (see findings) | crates.io, tokio-rs/axum |
-| `tokio` | 1.54.2 | 2026-12-11 | `default-features = false`, `rt`, `macros`, `net` | crates.io, tokio-rs/tokio |
+| `axum` | 0.8.9 | 2026-04-14 | `default-features = false`, `http1`, `query`, `tokio` (see findings) | crates.io, tokio-rs/axum |
+| `tokio` | 1.54.2 | 2026-12-11 | `default-features = false`, `rt`, `macros`, `net`, `signal`, `sync`, `time` | crates.io, tokio-rs/tokio |
 | `notify` | 9.0.1 | 2026-12-19 | default; licence CC0-1.0, accepted (decision log 40) | crates.io, notify-rs/notify |
 | `rust-embed` | 8.14.0 | 2026-11-11 | `mime-guess` (content types; see findings) | crates.io, pyrossh.dev/repos/rust-embed |
 | `serde` | 1.0.230 | 2026-12-08 | `derive` | crates.io, serde-rs/serde |
@@ -142,16 +142,18 @@ themselves.
   cannot lead outside it (the root itself is resolved once, at open) and a FIFO cannot block it. Hard links are not detected, and gix's own walk opens
   `.gitignore` files with a blocking open.
 - **Added: `tokio` features.** The blueprint names none. With default features off our code needs
-  `rt`, `macros` and `net`.
+  `rt`, `macros` and `net`, and the web server also `signal` (Ctrl-C), `sync` (its queue) and
+  `time` (the limit on stopping). `signal` adds `signal-hook-registry` (MIT or Apache-2.0).
 - **Trimmed: `axum` features.** `http1` and `tokio` are the minimum for `axum::serve`: drop
   either and it doesn't compile. Server-sent events need nothing more: `Sse` has no feature
   gate, and its keep-alive comes with `tokio`. The exception is `Event::json_data`, which needs
-  `json`. Off: `form`, `json`, `query`, `matched-path`, `original-uri`, `tower-log` and
-  `tracing`; nothing calls them, and no tracing subscriber is installed. The web API turns on
-  `json` (and `query`, if a route reads query strings) when it adds JSON routes or JSON event
-  payloads. If a logger is ever installed, `tracing` has to come back for axum's own events
-  (accept errors, for one) to reach it. Five crates leave `Cargo.lock` (`form_urlencoded`, `ryu`,
-  `serde_urlencoded`, `tracing`, `tracing-core`). The `make` release binary, UI embedded, went
+  `json`. The web API reads query strings with `query`, which adds `serde_urlencoded`,
+  `form_urlencoded` (both MIT or Apache-2.0) and `ryu` (Apache-2.0 or BSL-1.0). Off: `form`,
+  `json`, `matched-path`, `original-uri`, `tower-log` and `tracing`; nothing calls them, and no
+  tracing subscriber is installed. Answers are written with `serde_json` on the thread that works
+  them out; `json` is turned on with the first route that reads a JSON body. If a logger is ever installed, `tracing` has to come back for axum's own events
+  (accept errors, for one) to reach it. When the features were first trimmed, five crates left
+  `Cargo.lock` (`form_urlencoded`, `ryu`, `serde_urlencoded`, `tracing`, `tracing-core`). The `make` release binary, UI embedded, went
   from 2,321,424 bytes with default features to 2,276,048 bytes (−45,376, about 2%) on macOS
   arm64 with rustc 1.100.1 (measured 2026-12-21).
 - **Changed: `notify` alone, without a debouncer.** `notify-debouncer-full` was proposed for its
@@ -187,7 +189,10 @@ themselves.
   schema with each such `$ref` moved into a one-item `allOf`
   (`ui/scripts/schema-for-types.mjs`), and every enum and `ChangeSet` is exported once under
   its schema name. The `-i`/`-o` form prints a spurious error, so the build uses the
-  positional form.
+  positional form. The types of the web API come from a second schema, which an example of
+  `arch-cli` prints (`api-schema`). It describes what is written, so a field that is always there is
+  required and can be `null`. A list with a total is named by what is in it (`CappedProblem`);
+  otherwise `schemars` numbers such names by the order it meets them in.
 - **Confirmed as written:**
   - The `rmcp` features `server`, `macros` and `transport-io` are the minimum: drop any one and it
     doesn't compile.
@@ -1135,6 +1140,36 @@ a file short.
 
 **Not measured:** Linux; other real projects of this size; many files that call more than 4,096
 names.
+
+## Web server
+
+`arch-lens ui` listens on 127.0.0.1 only (decision log 42).
+
+- **Threads.** One thread talks to the clients and never reads the repository. A second one works out
+  the answers, one at a time, with room for 16 requests to wait. Past that the answer is 503 with
+  `Retry-After: 1`. A request whose client left before its turn is not worked on.
+- **Branches and tags** are read for each request. Each tag object is read once, one of over 1 MiB is
+  not read, and what is neither a tag nor a commit is only asked for its kind. Before that, 500 tags on
+  one blob of 60 MiB, 204 KB as a clone, took 15.8 s; 10,000 of them now take 0.06 s (release build,
+  macOS arm64). Not bounded is what git's storage can cost (decision log 36): 300 small tags stored as
+  deltas on one tag of 30 MiB, 62 KB as a clone, take 10.5 s.
+- **Other websites.** The check of `Host`, `Origin` and `Sec-Fetch-Site` is in front of everything
+  under `/api`, unknown paths included. The app's own files are served without it, so that a link to
+  the app works. `frame-ancestors 'none'` keeps the app out of frames on other sites.
+- **Connections** are closed after each answer. A browser would keep them open, a page on another
+  site can make it open many, and macOS starts programs with a limit of 256 open files.
+- **Paths.** One that names no file gives the app's page when the browser asks for a page
+  (`Accept: text/html`), so the app can have URLs of its own. Not under `/api` and `/assets/`. A path
+  with `:`, a backslash or an empty segment is refused, so ids belong in the query string.
+- **Caching.** Files under `/assets/` are kept for a year, because the build puts a hash in their
+  names; a file without one has to go elsewhere. The page is asked for anew each time, and nothing of
+  the API is stored.
+- **Stopping.** After the first Ctrl-C or SIGTERM, answers that are being sent have 3 s. Without a
+  limit, one client that does not read would keep the server running.
+
+**Binary:** the `make` release binary went from about 2.28 MB to 2,686,736 bytes on macOS arm64
+(measured 2026-12-31). The index and the queries are not in it yet; the routes that use them come
+next.
 
 ## Resource budget (revised)
 

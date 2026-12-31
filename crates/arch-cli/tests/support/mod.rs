@@ -1,4 +1,5 @@
-//! A real watcher on a repository of its own, for the tests that need the system's events.
+//! A real watcher on a repository of its own, for the tests that need the system's events, and in
+//! [`server`] a real server.
 //!
 //! No test sleeps for a set time: each waits for an event, for at most [`PATIENCE`]. That nothing
 //! happened is shown by a marker: a file saved last, which the next refresh must be about.
@@ -7,6 +8,9 @@
     dead_code,
     reason = "each test binary uses a different part of the support"
 )]
+
+pub mod client;
+pub mod server;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;

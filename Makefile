@@ -13,29 +13,38 @@
 TARGET_DIR ?= $(or $(CARGO_TARGET_DIR),target)
 SCHEMA := $(abspath $(TARGET_DIR))/arch-schema.json
 TYPES := ui/src/types/arch.ts
+API_SCHEMA := $(abspath $(TARGET_DIR))/api-schema.json
+API_TYPES := ui/src/types/api.ts
 DEPS := ui/node_modules/.package-lock.json
 BANNER := /* Generated from the arch-lens schema by `make types`. Do not edit. */
+API_BANNER := /* Generated from the types of the web API by `make types`. Do not edit. */
 # json2ts reads a copy of the schema with each `$ref` that has siblings moved into `allOf`, so
 # named types stay named (see ui/scripts/schema-for-types.mjs).
-SCHEMA_FOR_TYPES := $(SCHEMA:.json=.for-types.json)
-JSON2TS := cd ui && node scripts/schema-for-types.mjs "$(SCHEMA)" "$(SCHEMA_FOR_TYPES)" \
-	&& npx --no-install json2ts "$(SCHEMA_FOR_TYPES)" --bannerComment '$(BANNER)'
+# $(call json2ts,<schema>,<banner>,<more options>)
+json2ts = (cd ui && node scripts/schema-for-types.mjs "$(1)" "$(1:.json=.for-types.json)" \
+	&& npx --no-install json2ts "$(1:.json=.for-types.json)" --bannerComment '$(2)' $(3))
+JSON2TS := $(call json2ts,$(SCHEMA),$(BANNER))
+# An answer has the fields the schema names and no others, so a misspelt one is a type error.
+API_JSON2TS := $(call json2ts,$(API_SCHEMA),$(API_BANNER),--no-additionalProperties)
 
 all: ui
 	ARCH_LENS_REQUIRE_UI=1 cargo build --release -p arch-cli --locked
 
-# Always runs: the schema follows the Rust types, which make cannot see.
+# Always runs: the schemas follow the Rust types, which make cannot see.
 schema:
 	cargo run -q -p arch-cli --locked -- schema --out "$(SCHEMA)"
+	cargo run -q -p arch-cli --locked --example api-schema > "$(API_SCHEMA)"
 
 $(DEPS): ui/package-lock.json
 	cd ui && npm ci --no-audit --no-fund
 
-# Rewrites the types file only when it changes, so its timestamp means something.
+# Rewrites a types file only when it changes, so its timestamp means something.
 types: schema $(DEPS)
 	$(JSON2TS) > "$(SCHEMA).ts"
+	$(API_JSON2TS) > "$(API_SCHEMA).ts"
 	cmp -s "$(SCHEMA).ts" $(TYPES) || cp "$(SCHEMA).ts" $(TYPES)
-	rm -f "$(SCHEMA).ts" "$(SCHEMA_FOR_TYPES)"
+	cmp -s "$(API_SCHEMA).ts" $(API_TYPES) || cp "$(API_SCHEMA).ts" $(API_TYPES)
+	rm -f "$(SCHEMA).ts" "$(API_SCHEMA).ts" "$(TARGET_DIR)"/*-schema.for-types.json
 
 ui: types
 	cd ui && npm run build
@@ -46,15 +55,16 @@ ui-lint: $(DEPS)
 ui-typecheck: $(DEPS)
 	cd ui && npm run typecheck
 
-# Fails when the committed types no longer match the schema.
+# Fails when the committed types no longer match the schemas.
 check-types: schema $(DEPS)
 	$(JSON2TS) > "$(SCHEMA).check.ts"
-	rm -f "$(SCHEMA_FOR_TYPES)"
-	@if cmp -s "$(SCHEMA).check.ts" $(TYPES); then \
-		rm -f "$(SCHEMA).check.ts"; echo "$(TYPES) matches the schema"; \
-	else \
-		rm -f "$(SCHEMA).check.ts"; echo "$(TYPES) is out of date: run make types"; exit 1; \
-	fi
+	$(API_JSON2TS) > "$(API_SCHEMA).check.ts"
+	@stale=0; \
+	cmp "$(SCHEMA).check.ts" $(TYPES) || stale=1; \
+	cmp "$(API_SCHEMA).check.ts" $(API_TYPES) || stale=1; \
+	rm -f "$(SCHEMA).check.ts" "$(API_SCHEMA).check.ts" "$(TARGET_DIR)"/*-schema.for-types.json; \
+	if [ $$stale -eq 0 ]; then echo "$(TYPES) and $(API_TYPES) match the schemas"; \
+	else echo "the types in ui/src/types are out of date: run make types"; exit 1; fi
 
 # Runs the release binary with ui/dist moved away. Builds nothing, so it can check a binary
 # built any way.
