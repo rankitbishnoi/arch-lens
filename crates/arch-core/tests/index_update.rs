@@ -784,7 +784,8 @@ fn edit(random: &mut Random, dir: &Path, changed: &mut Vec<String>) -> bool {
                      call 1 go 0 type=t:T{calls}\n"
                 )
             } else {
-                let import = random.below(6);
+                // From `n`, not drawn: one more draw would change every edit after it.
+                let import = (n + 1) % 6;
                 format!("{}import t:T{import}\nimport p{import} *\n", toy(n))
             };
             write(dir, &path, text);
@@ -864,7 +865,9 @@ fn edit(random: &mut Random, dir: &Path, changed: &mut Vec<String>) -> bool {
 /// Whether two indexes hold the same files, with the same checksums, names called and imports, and give
 /// the same callers of each type's method. Returns how many callers there were.
 fn same_calls(a: &mut Index, b: &mut Index, handle: &ReaderHandle, what: &str) -> usize {
-    let imports = "SELECT count(*) FROM links WHERE length(imports) = 8 AND length(packages) = 8";
+    // Every toy file but the first one written has both kinds of import.
+    let imports = "SELECT count(*) FROM links l JOIN blobs b ON b.blob_id = l.blob_id
+                   WHERE b.pack = 'toy' AND length(l.imports) = 8 AND length(l.packages) = 8";
     let count = |sql| -> i64 { raw(a.folder()).query_row(sql, [], |r| r.get(0)).unwrap() };
     let toys = "SELECT count(*) FROM blobs WHERE pack = 'toy' AND def_count = 1";
     assert!(count(imports) >= count(toys) - 1, "{what}");
