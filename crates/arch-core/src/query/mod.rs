@@ -229,7 +229,9 @@
 //!   that moved into it shows as removed.
 //! - With active git filters or a sparse checkout, unchanged working-tree files can show as
 //!   modified or removed ([`Problem::WorktreeNotAsCommitted`]). Files in a working-tree folder
-//!   that cannot be read show as removed, with no warning.
+//!   that cannot be read show as removed, and new ones there not at all, with no warning. In a folder
+//!   whose path on disk is longer than the system takes, files that were there before show as not
+//!   comparable, and new ones not at all.
 //! - A definition that moved into a file with a problem that was there before, or into a new one
 //!   with another name and namespace, shows as removed. The other way round, one that moved out of
 //!   such a file shows as added.
@@ -461,11 +463,10 @@
 //! claims nothing and has no box, so screens are addressed by container id without doubt.
 //! Errors that echo a container, directory or id a caller sent cut it to 100 characters.
 //!
-//! Core puts no bound of its own on an id's or a path's length: language packs bound ids (the
-//! Java pack at 16 KiB), and a path is bounded only by the listing ceiling until paths get a
-//! limit of their own. One screen or page holds at most its boxes' ids, labels and paths, and
-//! the annotations of its node boxes (within the meaning budget below); breadcrumbs carry each
-//! step's relative label and the screen's id once.
+//! Core puts no bound of its own on an id's length: language packs bound ids (the Java pack at
+//! 16 KiB). The git reader lists no path over 4,096 bytes. One screen or page holds at most its boxes'
+//! ids, labels and paths, and the annotations of its node boxes (within the meaning budget below);
+//! breadcrumbs carry each step's relative label and the screen's id once.
 //!
 //! Text in an answer (ids, labels, annotations, problem messages) comes from the repository as
 //! written; a presenter escapes it.

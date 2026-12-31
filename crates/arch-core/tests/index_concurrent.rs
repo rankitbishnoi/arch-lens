@@ -392,7 +392,7 @@ fn a_generation_number_past_the_pointer_limit_is_refused() {
     last.lock_shared().unwrap();
     damage(&at);
     let mut fresh = Index::open(&at).unwrap();
-    let result = fresh.symbol_by_id(MAIN, "t:Alpha", 10);
+    let result = settled(|| fresh.symbol_by_id(MAIN, "t:Alpha", 10));
     assert!(matches!(result, Err(IndexError::Io { .. })), "{result:?}");
     assert_eq!(generation(&at), 1, "nothing was switched");
     drop(last);
@@ -445,9 +445,10 @@ fn a_waiting_indexer_writes_to_the_new_generation() {
 #[test]
 fn a_rebuild_sweeps_the_generation_it_replaced() {
     // A `git` child another test is starting can hold any lock for a moment, and the sweep
-    // rightly leaves a held generation; so a few tries, each from the start.
+    // rightly leaves a held generation; so a few tries, each from the start. On a busy machine such
+    // moments are long and many: three tries in a row have met one.
     let mut left = Vec::new();
-    for attempt in 0..3 {
+    for attempt in 0..10 {
         let at = folder(&format!("rebuild-sweeps-{attempt}"));
         let (_dir, idx) = indexed("index-rebuild-sweeps", &at, IndexOptions::default());
         damage(&at);
@@ -488,7 +489,7 @@ fn a_second_rebuild_within_the_interval_is_reported() {
     damage(&at);
     drop(idx);
     let mut idx = Index::open(&at).unwrap();
-    let second = idx.symbol_by_id(MAIN, "t:Alpha", 10);
+    let second = settled(|| idx.symbol_by_id(MAIN, "t:Alpha", 10));
     assert!(
         matches!(second, Err(IndexError::Damaged { .. })),
         "{second:?}"
@@ -564,7 +565,7 @@ fn open_on_damage_while_indexing_is_rebuild_waiting() {
         "{opened:?}"
     );
     held.unlock().unwrap();
-    assert_eq!(Index::open(&at).unwrap().generation(), 2);
+    assert_eq!(settled(|| Index::open(&at)).unwrap().generation(), 2);
 }
 
 #[test]

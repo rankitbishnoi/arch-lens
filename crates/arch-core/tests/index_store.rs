@@ -586,6 +586,29 @@ fn a_tree_that_names_a_file_twice_still_switches_a_large_list() {
     assert_eq!(rows, 2, "one row per path");
 }
 
+#[test]
+fn a_commit_with_a_long_path_is_indexed_without_it() {
+    let dir = init("index-long-path");
+    write(&dir, "a.toy", "type t:A A pub 1\n");
+    commit_all(&dir, "base");
+    let deep = "d".repeat(4090);
+    let (kept, long) = (format!("{deep}/b.toy"), format!("{deep}/cc.toy"));
+    assert_eq!((kept.len(), long.len()), (4096, 4097));
+    let files = [
+        (kept.as_str(), "type t:Kept Kept pub 1\n"),
+        (long.as_str(), "type t:Long Long pub 1\n"),
+    ];
+    support::commit_beside(&dir, &files);
+    let mut idx = Index::open(folder("long-path")).unwrap();
+    let report = index(&mut idx, &open(&dir), &branch("main"));
+    assert_eq!((report.listed, report.parsed, report.skipped), (2, 2, 1));
+    let main = "refs/heads/main";
+    assert!(idx.file(main, &kept).unwrap().is_some());
+    assert!(idx.file(main, &long).unwrap().is_none());
+    assert_eq!(idx.symbol_by_id(main, "t:Kept", 9).unwrap().len(), 1);
+    assert!(idx.symbol_by_id(main, "t:Long", 9).unwrap().is_empty());
+}
+
 /// Linux allows a folder name that is not UTF-8 (macOS refuses one), so this runs there only.
 #[cfg(target_os = "linux")]
 #[test]

@@ -9,7 +9,7 @@ use gix::dir::entry::{Kind, Status};
 use gix::dir::walk::EmissionMode;
 
 use super::limits::{ENTRY_BYTES, MAX_GITIGNORE_BYTES};
-use super::paths::{Subtrees, folder_of, is_under};
+use super::paths::{Subtrees, folder_of, is_under, listable};
 use super::{
     BlobId, CommitId, Error, FileEntry, FileList, Origin, Oversized, PathFilter, ReaderHandle,
 };
@@ -134,7 +134,7 @@ impl ReaderHandle {
 
     /// Walks the working tree as git does, with `patterns` as pathspecs (none: everything), or
     /// for the files directly in the directory `only_in`. Returns the paths found, sorted, and
-    /// how many were left out because they are not UTF-8. Opens none of the files.
+    /// how many were left out because they are not UTF-8 or too long. Opens none of the files.
     fn walk_paths(
         &self,
         patterns: Vec<BString>,
@@ -201,10 +201,10 @@ impl ReaderHandle {
                     limit,
                 });
             }
-            match entry.rela_path.to_str() {
-                Ok(path) if filter.matches(path) => paths.push(path.to_owned()),
-                Ok(_) => {}
-                Err(_) => skipped += 1,
+            match listable(&entry.rela_path, self.longest_path) {
+                Some(path) if filter.matches(path) => paths.push(path.to_owned()),
+                Some(_) => {}
+                None => skipped += 1,
             }
         }
         paths.sort_unstable();
@@ -980,7 +980,7 @@ fn name_directly_in<'p>(dir: &[u8], path: &'p [u8]) -> Option<&'p [u8]> {
         .filter(|name| !name.is_empty() && !name.contains(&b'/'))
 }
 
-/// The longest repository-relative path accepted from a caller, in bytes.
+/// The longest repository-relative path, in bytes, that is listed or accepted from a caller.
 pub(crate) const MAX_PATH_BYTES: usize = 4096;
 
 /// Whether `path` is a normalised repository-relative path, judged from its text alone: not
@@ -1250,6 +1250,66 @@ pub(super) mod tests {
         write("c/.gitignore", &large);
         write("c/d/.gitignore", &large);
         assert_eq!(looked("c/d/f"), 3 + 2 + 23);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Every way to list the working tree, and to look paths up in it, leaves out the same files. The
+    /// limit is lowered, since no system opens a path of 4,096 bytes.
+    #[test]
+    fn a_long_path_is_left_out_and_counted() {
+        let (dir, git) = scratch("long-path");
+        git(&["init", "-q", "--object-format=sha1"]);
+        let (kept, long) = ("src/f234567890123456", "src/f2345678901234567");
+        std::fs::create_dir_all(dir.join("src/deep")).unwrap();
+        std::fs::create_dir_all(dir.join("lib")).unwrap();
+        for path in [
+            kept,
+            long,
+            "src/deep/567890.1234",
+            "src/deep/567890.12345",
+            "lib/a",
+        ] {
+            std::fs::write(dir.join(path), "x").unwrap();
+        }
+        // Tracked or not makes no difference.
+        git(&["add", long]);
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::ffi::OsStrExt as _;
+            let odd = std::ffi::OsStr::from_bytes(b"src/\xff");
+            std::fs::write(dir.join(odd), "x").unwrap();
+        }
+        let odd = usize::from(cfg!(target_os = "linux"));
+        let mut handle = handle(&dir);
+        handle.longest_path = 20;
+        assert_eq!((kept.len(), long.len()), (20, 21));
+
+        let all = ["lib/a", "src/deep/567890.1234", kept];
+        let listed = |list: FileList| {
+            let paths: Vec<String> = list.entries.into_iter().map(|e| e.path).collect();
+            (paths, list.skipped)
+        };
+        let expected = |paths: &[&str], skipped: usize| {
+            let paths: Vec<String> = paths.iter().map(|p| (*p).to_owned()).collect();
+            (paths, skipped)
+        };
+        let whole = handle.worktree_files(&PathFilter::all()).unwrap();
+        assert_eq!(listed(whole), expected(&all, 2 + odd));
+        assert_eq!(handle.worktree_paths().unwrap(), expected(&all, 2 + odd));
+        // The whole path counts, not the name.
+        let one = handle.worktree_files_in_dir("src").unwrap();
+        assert_eq!(listed(one), expected(&[kept], 1 + odd));
+
+        let look_up = |paths: &[&str]| {
+            let paths = paths.iter().map(|p| (*p).to_owned()).collect();
+            let found = handle.look_up(paths).unwrap();
+            (found.files, found.skipped)
+        };
+        assert_eq!(look_up(&[""]), expected(&all, 2 + odd));
+        assert_eq!(look_up(&["src"]), expected(&all[1..], 2 + odd));
+        assert_eq!(look_up(&["src/deep", "lib"]), expected(&all[..2], 1));
+        assert_eq!(look_up(&["lib"]), expected(&all[..1], 0));
+        assert_eq!(look_up(&[kept, long]), expected(&[kept], 1));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

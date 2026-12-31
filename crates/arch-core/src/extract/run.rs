@@ -18,8 +18,8 @@ pub struct SourcePlan {
     pub claimed: Vec<(FileEntry, PackStamp)>,
     /// How many listed files no pack claims. They are never extracted.
     pub unclaimed: usize,
-    /// How many paths the reader left out because they are not valid UTF-8, as
-    /// [`FileList::skipped`](crate::git_reader::FileList::skipped) counts them.
+    /// How many paths the reader left out because they are not valid UTF-8 or longer than 4,096
+    /// bytes, as [`FileList::skipped`](crate::git_reader::FileList::skipped) counts them.
     pub skipped: usize,
 }
 
@@ -113,7 +113,8 @@ pub struct InMemoryRun {
     pub files: Vec<FileResult>,
     /// How many listed files no pack claims.
     pub unclaimed: usize,
-    /// How many paths the reader left out because they are not valid UTF-8.
+    /// How many paths the reader left out because they are not valid UTF-8 or longer than 4,096
+    /// bytes.
     pub skipped: usize,
 }
 
@@ -158,7 +159,7 @@ impl InMemoryRun {
 ///
 /// For [`Source::Worktree`] the reader hashes every file while listing, and one file it cannot
 /// read fails the listing (see the [git reader](crate::git_reader)). For any source, a listing
-/// over its ceiling fails rather than leaving files out, which would look like deleted files. A
+/// over its ceiling fails rather than being cut short, which would look like deleted files. A
 /// single file over its ceiling is listed, and flagged when [`extract_entry`] reads it.
 pub fn plan_source(
     handle: &ReaderHandle,

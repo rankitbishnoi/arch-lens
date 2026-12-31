@@ -662,16 +662,61 @@ fn paths_that_name_nothing_in_the_tree() {
     write(&dir, ".git/x.toy", toy("x"));
     write(&dir, "git~1/x.toy", toy("y"));
     let long = "a/".repeat(4096) + "x.toy";
-    update(
+    let report = update(
         &mut index,
         &handle,
         &paths(&[".git", ".git/x.toy", "git~1/x.toy", &long]),
     );
+    assert_eq!((report.index.listed, report.index.skipped), (1, 0));
     assert_eq!(
         rows(&index, &handle),
         full_run("update-paths-full", &handle)
     );
     assert_eq!(listed(&index, &handle), ["a/x.toy", "git~1/x.toy"]);
+}
+
+/// A name that is not UTF-8 is left out as a path that is too long is, which no disk can hold. Each
+/// update tells how many its own walk left out, and lists what a full run does.
+#[cfg(target_os = "linux")]
+#[test]
+fn what_is_left_out_is_counted() {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    use MayRead::{Wait, Yes};
+
+    let (dir, handle, mut index) = fixture("left-out", &["a/x.toy", "b/x.toy"], rebuild_often());
+    std::fs::write(
+        dir.join(std::ffi::OsStr::from_bytes(b"b/\xff.toy")),
+        toy("odd"),
+    )
+    .unwrap();
+    for (change, skipped) in [
+        (paths(&["a"]), 0),
+        (paths(&["a", "b"]), 1),
+        (paths(&["b/gone.toy"]), 0),
+        (names(&["a"]), 1),
+        (WorktreeChange::Everything, 1),
+    ] {
+        // Once as it is, and once with a walk that met git, which is made again.
+        for (answers, walks) in [(vec![], 1), (vec![Yes, Wait, Yes, Yes], 2)] {
+            let mut script = Script { answers, asked: 0 };
+            let report = script.run(&mut index, &handle, &change);
+            let walks = if change == paths(&["b/gone.toy"]) {
+                0
+            } else {
+                walks
+            };
+            assert_eq!(
+                (report.index.skipped, report.walks, report.stopped),
+                (skipped, walks, false),
+                "{change:?}"
+            );
+            assert_eq!(listed(&index, &handle), ["a/x.toy", "b/x.toy"]);
+        }
+    }
+    let mut full = Index::open(folder("update-left-out-full")).unwrap();
+    let report = support::index::index(&mut full, &handle, &Source::Worktree);
+    assert_eq!((report.listed, report.skipped), (2, 1));
 }
 
 /// On macOS an event can name a file in a spelling that the list does not use.

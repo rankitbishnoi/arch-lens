@@ -21,11 +21,13 @@
 //! # Files
 //!
 //! Only regular and executable files count. Symbolic links and submodules are skipped, and so
-//! are paths that are not valid UTF-8 (counted in [`FileList::skipped`]). A working-tree file
-//! that cannot be read (for example, no read permission) fails the listing with [`Error::Io`]
-//! rather than going missing; a directory that cannot be read is skipped by the walk, so its
-//! tracked files read as deleted. On Unix, working-tree files are opened one directory at a time
-//! from the working tree's own descriptor, refusing symbolic links at every step, so a directory
+//! are paths that are not valid UTF-8 or longer than 4,096 bytes (counted in
+//! [`FileList::skipped`]). A working-tree file that cannot be read (for example, no read
+//! permission) fails the listing with [`Error::Io`] rather than going missing; a directory that
+//! cannot be read is skipped by the walk, so its tracked files read as deleted. That includes one
+//! whose path from the root of the disk is longer than the system takes (1,024 bytes on macOS, 4,096
+//! on Linux): the files in it are not counted. On Unix, working-tree files are opened one directory
+//! at a time from the working tree's own descriptor, refusing symbolic links at every step, so a directory
 //! inside the working tree swapped for a link during a read cannot lead outside it; a FIFO
 //! cannot block a read. The guarantee holds beneath the working-tree root: the root itself is
 //! reopened by its path, resolved once at open. Not covered: a hard link inside the working tree to a file elsewhere is read like any
@@ -47,6 +49,9 @@
 //!   ceiling, and only what differs counts. To find it, both versions of every directory that
 //!   differs are loaded, and those have the same ceiling again on each side, by size, each time
 //!   one is loaded. Two commits that can each be listed never pass that one.
+//! - **A path** (4,096 bytes, fixed): a file with a longer one is left out of every listing and of
+//!   the changes between two sources, and counted beside them, rather than refused. It still counts
+//!   towards the ceiling of the listing.
 //! - **A tracked `.gitignore`** (1 MiB, fixed) when `WORKTREE` is walked: gix keeps about 47 times
 //!   its size in memory. Looking up files ([`ReaderHandle::worktree_entry`]) goes only into the
 //!   folders above them, and refuses only for those in these folders and the root, just before gix
@@ -192,7 +197,8 @@ impl FileEntry {
 pub struct FileList {
     /// Files that passed the filter, sorted by path.
     pub entries: Vec<FileEntry>,
-    /// Files left out because their path is not valid UTF-8.
+    /// Files left out because their path is not valid UTF-8 or longer than 4,096 bytes, whether or
+    /// not the filter would have let them through.
     pub skipped: usize,
 }
 
@@ -228,9 +234,9 @@ impl FileChange {
 pub struct ChangeList {
     /// Changed files that passed the filter, sorted by path.
     pub changes: Vec<FileChange>,
-    /// Paths left out because they are not valid UTF-8. Between two commits this counts changed
-    /// paths only; with a `WORKTREE` side it counts every such path on either side, changed or
-    /// not, since an unreadable name cannot be compared.
+    /// Paths left out because they are not valid UTF-8 or longer than 4,096 bytes. Between two
+    /// commits this counts changed paths only; with a `WORKTREE` side it counts every such path on
+    /// either side, changed or not, since what is not listed cannot be compared.
     pub skipped: usize,
     /// Changed symbolic links and submodules, which are never read: added, deleted, pointed
     /// somewhere else, or swapped with a file (which is in `changes` too). `None` with a
@@ -424,6 +430,7 @@ impl GitReader {
             path: self.path.clone(),
             worktree_ok,
             limits: self.limits,
+            longest_path: MAX_PATH_BYTES,
             walk_index: std::cell::RefCell::new(None),
         }
     }
@@ -510,6 +517,9 @@ pub struct ReaderHandle {
     path: PathBuf,
     worktree_ok: bool,
     limits: ReadLimits,
+    /// The longest path listed: always [`MAX_PATH_BYTES`], except in tests of the working tree, since
+    /// no system opens a path that long.
+    longest_path: usize,
     /// The index as the last walk used it.
     walk_index: std::cell::RefCell<Option<spellings::WalkIndex>>,
 }
@@ -556,7 +566,8 @@ impl ReaderHandle {
     }
 
     /// The paths [`ReaderHandle::files`] would list, sorted, and how many are left out because
-    /// they are not UTF-8. In `WORKTREE` no file is opened, so one that cannot be read is listed.
+    /// they are not UTF-8 or too long. In `WORKTREE` no file is opened, so one that cannot be read is
+    /// listed.
     pub(crate) fn paths(&self, source: &Source) -> Result<(Vec<String>, usize), Error> {
         match source {
             Source::Worktree => self.worktree_paths(),

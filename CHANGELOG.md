@@ -27,6 +27,11 @@ All notable changes to ArchLens are recorded here. The format follows
   listing ceilings when a repository is opened. Listing `WORKTREE` still includes a larger file,
   and refuses a tracked `.gitignore` over 1 MiB; looking up one file refuses only for those in the
   folders above it, and reads no others, whatever characters its name has.
+- `arch-core` leaves out a file whose path is longer than 4,096 bytes and counts it, together with
+  those whose path is not UTF-8, so that a few crafted kilobytes cannot fill memory with copies of
+  one path. `IndexReport::skipped` gives the count to whoever indexes, and a plan check or a
+  validation that left out such a file does not say it is complete. Files in a folder on disk that
+  cannot be opened are still left out without a count.
 - `arch-core` also stops comparing past a set amount of work, so comparing two commits, or two
   versions of one file, cannot run for minutes on crafted input. Two commits whose changed
   directories come to more than the listing ceiling are refused with an error, never with part of
@@ -77,8 +82,9 @@ All notable changes to ArchLens are recorded here. The format follows
   sets, and searches their names by word or prefix. It indexes files on several threads with at
   most 4 MiB of source being parsed at once, reports its progress, keeps its write-ahead log
   under 256 MB while other processes read the index, and deletes stored files no list uses any
-  more in small commits. Two things can still take the log past 256 MB for a moment, each in a
-  commit of its own: a crafted file with very many definitions, and a path over 4 MiB. A stored file whose checksum does not match is reported as damaged when
+  more in small commits. One thing can still take the log past 256 MB for a moment: a crafted file
+  with very many definitions, stored in a commit of its own. A stored file whose checksum does not
+  match is reported as damaged when
   a process first reads it. Several ArchLens processes can share one index, and only one of
   them indexes at a time; the others wait, and say that they are waiting. No command uses the
   index yet. Until the Java parser is

@@ -517,8 +517,9 @@ fn a_long_name_shared_by_many_calls_is_read_once() {
 
 #[test]
 fn a_long_path_is_not_read_for_every_caller() {
-    // 20,000 callers in one file, whose path is 200,000 bytes long: read for each two of them
-    // that are compared, it is 50 GB.
+    // 20,000 callers in one file, whose path is as long as a path may be. The limit on a path is what
+    // keeps this cheap: even read for each two callers that are compared, it is 1 GB, too little for
+    // the bound below to notice.
     let mut text = String::from("package p; class A { ");
     for i in 0..20_000 {
         // Names in no order, so that sorting has to compare.
@@ -542,7 +543,8 @@ fn a_long_path_is_not_read_for_every_caller() {
         (0..3).map(search).min().unwrap()
     };
     let short = time("callers-short-path", "p/A.java");
-    let deep = format!("{}A.java", format!("{}/", "d".repeat(3_999)).repeat(50));
+    let deep = format!("{}/A.java", "d".repeat(4_089));
+    assert_eq!(deep.len(), 4_096);
     let long = time("callers-long-path", &deep);
     assert!(long < 4 * short, "{long:?} against {short:?}");
 }

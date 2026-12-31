@@ -489,7 +489,7 @@ pub struct Check {
     /// was; when anything is unsure, in doubt or not indexed; when a list was cut; when an `.arch`
     /// file on either side cannot be used or was not read; when the working tree may differ from a
     /// commit's on its own (`worktree`); when the list was indexed from another commit than
-    /// [`CheckInputs::head`]; when a path is not UTF-8 or a
+    /// [`CheckInputs::head`]; when a path is not UTF-8 or too long; when a
     /// symbolic link changed; when [`Validation::complete`] is `false`; and when the lines of some file
     /// were not compared.
     pub complete: bool,
@@ -528,8 +528,8 @@ pub struct Check {
     pub other_files: Option<u64>,
     /// Changed symbolic links and submodules, which are never read, as [`Diff::changed_links`].
     pub changed_links: Option<u64>,
-    /// Paths left out because they are not UTF-8: changed ones between two commits, any at the source
-    /// otherwise.
+    /// Paths left out because they are not UTF-8 or longer than 4,096 bytes: changed ones between two
+    /// commits; without such a comparison, all those of both sides, so one on both counts twice.
     pub skipped_paths: u64,
     /// With the working tree, why its files may differ from a commit's with nobody having edited
     /// them ([`Problem::WorktreeNotAsCommitted`]).
@@ -894,7 +894,7 @@ pub(super) fn check(
 
     let skipped_paths = diff
         .and_then(|d| d.skipped_paths)
-        .unwrap_or(meaning.skipped_paths);
+        .unwrap_or_else(|| meaning.skipped_paths + base_meaning.map_or(0, |m| m.skipped_paths));
     let meaning_whole = sides
         .iter()
         .all(|m| m.file_errors.is_empty() && m.files_left_out == 0 && m.flows_left_out == 0);

@@ -33,7 +33,7 @@ const WAITS: u32 = 6;
 /// How long to wait before asking again whether reading is allowed.
 const ASK_AGAIN: Duration = Duration::from_millis(20);
 
-/// The longest path looked up, in bytes. No longer one can be listed.
+/// The longest path looked up, in bytes. No longer one is listed.
 const MAX_PATH_BYTES: usize = git_reader::MAX_PATH_BYTES;
 
 /// What bounds one run.
@@ -411,10 +411,13 @@ impl Update<'_> {
         report.looked_at += disk.looked;
 
         let mut files = Vec::new();
+        // Set, not added to: this may be done again.
+        report.index.skipped = 0;
         if !to_walk.is_empty() {
             report.walks += 1;
             let found = self.handle.look_up(to_walk)?;
             report.looked_at += found.looked;
+            report.index.skipped = found.skipped;
             files = found.files;
             files.retain(|path| self.claimed(path).is_some());
         }
@@ -453,7 +456,9 @@ impl Update<'_> {
         report: &mut UpdateReport,
     ) -> Result<Found, IndexError> {
         report.walks += 1;
-        let mut files = self.handle.look_up(vec![String::new()])?.files;
+        let found = self.handle.look_up(vec![String::new()])?;
+        report.index.skipped = found.skipped;
+        let mut files = found.files;
         files.retain(|path| self.claimed(path).is_some());
         let rows = match list {
             Some(list) => lists::rows(conn, list)?,

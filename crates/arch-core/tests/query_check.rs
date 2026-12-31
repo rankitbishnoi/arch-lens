@@ -1441,6 +1441,30 @@ fn states_what_makes_a_check_incomplete() {
     let c = check_at("check-incomplete-path-gone", &dir, &branch(FEAT));
     assert!(c.validation.complete);
     assert_eq!((c.skipped_paths, c.complete), (1, false));
+    // A path that is too long, in a new file; then only at the base, which the working tree does not
+    // have.
+    let name = "check-incomplete-long-path";
+    let dir = two(name, &base, &[]);
+    let long = format!("{}/a.toy", "d".repeat(4091));
+    let commit = support::commit_beside(&dir, &[(&long, "ns a\n")]);
+    git(&dir, &["update-ref", &feat, &commit]);
+    git(&dir, &["update-ref", "refs/heads/main", "main~1"]);
+    let c = check_at(name, &dir, &branch(FEAT));
+    assert!(c.files.items.is_empty() && c.not_indexed.items.is_empty());
+    assert_eq!((c.skipped_paths, c.complete), (1, false));
+    assert_eq!(
+        (c.validation.skipped_paths, c.validation.complete),
+        (1, false)
+    );
+    let gone = git(&dir, &["commit-tree", &clean, "-p", &commit, "-m", "gone"]);
+    git(&dir, &["update-ref", &feat, &gone]);
+    git(&dir, &["update-ref", "refs/heads/main", &commit]);
+    let c = check_at("check-incomplete-long-path-gone", &dir, &branch(FEAT));
+    assert!(c.validation.complete);
+    assert_eq!((c.skipped_paths, c.complete), (1, false));
+    let c = check_at("check-incomplete-long-path-tree", &dir, &Source::Worktree);
+    assert!(c.validation.complete);
+    assert_eq!((c.skipped_paths, c.complete), (1, false));
     // The validation cut one of its own lists.
     let unread: Vec<String> = (0..101).map(|i| format!("u{i}.toy")).collect();
     let files: Vec<File<'_>> = unread.iter().map(|p| (p.as_str(), "oops\n")).collect();
