@@ -76,7 +76,8 @@
 //! - the time to rebuild objects stored as deltas, a directory or a file: thousands of tiny ones
 //!   on one huge object, or a long chain of them, take far longer than their sizes suggest. So do
 //!   objects whose compressed data was padded to be far larger than their content;
-//! - the work of many line diffs together: the limits are for one file;
+//! - the work of many line diffs together: the limits are for one file. A
+//!   [check](crate::query::Query::check) has one for all of its files;
 //! - several large `.gitignore` files on one path, and untracked ones;
 //! - names chosen to collide in the hash table that gix makes of git's index where git ignores case.
 //!   Many are found, and gix then does not ignore case, but names chosen with that check in mind pass
@@ -107,6 +108,7 @@ use std::io::Read as _;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
+pub(crate) use diff::{LineWork, line_changes_within};
 pub use error::{Cause, Error, Oversized};
 pub use filter::PathFilter;
 pub use ids::{BlobId, CommitId};
@@ -154,6 +156,21 @@ pub struct FileEntry {
 }
 
 impl FileEntry {
+    /// The file `source` holds at `path` with content `id`, which a stored list says. `None` for a
+    /// ref, which may lead elsewhere by now.
+    pub(crate) fn listed(path: &str, id: BlobId, source: &Source) -> Option<Self> {
+        let origin = match source {
+            Source::Commit(commit) => Origin::Commit(*commit),
+            Source::Worktree => Origin::Worktree,
+            Source::Ref(_) => return None,
+        };
+        Some(FileEntry {
+            path: path.to_owned(),
+            id,
+            origin,
+        })
+    }
+
     /// The repository-relative path, with `/` separators.
     pub fn path(&self) -> &str {
         &self.path
@@ -633,8 +650,10 @@ impl ReaderHandle {
     }
 
     /// The size of an object's content, from its header: the content is neither read nor built
-    /// from its delta bases. A header cannot understate it, because gix fails a read that comes
-    /// out at another length. `None` when the object is missing, which reading it reports better.
+    /// from its delta bases. gix fails to build an object that comes out at another length than its
+    /// header says, but it can hand out content that this handle still has from an earlier read, and a
+    /// crafted repository can hold a longer one under the same id. `None` when the object is missing,
+    /// which reading it reports better.
     fn object_size(&self, id: gix::ObjectId) -> Result<Option<u64>, Error> {
         let header = self.repo.try_find_header(id).map_err(Error::object)?;
         Ok(header.map(|h| h.size()))

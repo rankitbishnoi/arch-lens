@@ -51,7 +51,7 @@ insertion has an empty base range and a pure deletion an empty head range. Head-
 intersected with nodes at HEAD, base-side ranges with nodes at the base. Decided 2026-12-11. Changed
 lines only add a weaker "touched" for a node the diff engine finds the same, such as one with an edited
 comment. A binary file is listed as not compared, and marks no node (decided 2026-12-24; until then it
-counted as wholly changed). **Changed lines are not part of the check yet**, and its report says so.
+counted as wholly changed).
 
 Report sections:
 
@@ -104,10 +104,20 @@ name, unassigned code, misnamed ticket records and the validation report, in one
   it, because a branch can change it and so have no key.
 - **Each plan entry** is *built*, *built another way*, *not built* or *unsure*. A node to modify that got
   a new ID is built another way, with both IDs. A rename is planned as `remove` of the old ID with `add`
-  of the new one. Removing an ID that never was, or one of two copies, is not built.
+  of the new one. A node to add that is something else renamed is built another way when the plan does not
+  remove the old ID: that one is gone, and nobody planned it. Removing an ID that never was, or one of two copies, is not built.
 - **Planning a class does not cover its members.** Each changed member that is not planned by name is
   listed, marked as under the class when the class is new, removed or renamed. The class itself counts
   as built when only its methods changed.
+- **Touched nodes.** An edited comment, another layout or a move within the file is "touched": less
+  than a change, and listed after all of them. Of two nodes that changed places, only the one moved past
+  may be marked. A line belongs to the innermost node over it, so an edit
+  between two methods is their class's. A touched node meets a plan to modify it, and the report counts
+  those apart, so a comment does not pass for the work unseen. It never meets a plan to add or remove.
+- **Comparing lines has one limit** for the whole check, 8,000,000,000 units, about 20 to 25 s. The report
+  names each file whose lines were not compared, and why: the limit, a file too costly by itself, binary,
+  edited since it was indexed, unreadable or not indexed. No change to the code is lost that way; only
+  what was touched there is not known.
 - **Several files with one ID.** An entry says where the ID changed. A new copy beside the one to add, or
   of an ID the base has, is listed as not planned, and so is a copy that went and was not to be removed.
 - **Entries of `system.json`** are planned by an ID that starts with `sys:`, `infra:` or `ext:`. A planned ID
@@ -119,14 +129,30 @@ name, unassigned code, misnamed ticket records and the validation report, in one
 - **A relation in `system.json`** has no ID, so no plan can name it. A changed one is listed, marked when
   the plan names one of its ends.
 - **Unsure** covers what the diff cannot compare, an ID that may be in a file that could not be read, a
-  file that a sparse checkout left out, and, until changed lines are compared, a node to modify that is
-  the same in a file that changed.
+  file that a sparse checkout left out, and a node to modify that is the same when the lines of its file
+  were not compared, when the edit on its lines is also on those of a node that changed, or when the
+  edit changed how the lines end. An edit over lines that end in different ways counts as such a change
+  too, though it may be more: the last two of a file with no final newline, say.
 - **No base, or a refused diff:** every entry is unsure, and the validation report is still there.
 - **No usable plan:** the report says why (no key, no record, no plan or an empty one, an epic, a broken
   record, a record that was not read), and every change counts as not planned.
 - **Misnamed ticket record:** one whose key is not its file name is listed as a warning and never used.
   A ticket's status is never read.
-- **Complete** is false whenever something was not compared, not read or not listed.
+- **Complete** is false whenever something was not compared, not read or not listed. It stays true for
+  what no check can see:
+  - a source file that could not be fully read and did not change, which may hold a copy of an ID that
+    seems to be removed or new;
+  - an edit outside every node, such as an import, in a file that also shows a changed node;
+  - an edit to a class's own lines right beside a changed or edited member, which counts for the member;
+  - which of two nodes that changed places was moved;
+  - an edited comment in one copy of a planned node when another copy was removed, or, for a class, when
+    all that changed is a member of another copy;
+  - an ID that was at the base only in a file that could not be read there and has gone since;
+  - in the working tree, a file too large to index that was deleted or became a link, and any new link;
+  - whether the base is the right one: the default branch may be guessed, and a shallow clone may lack a
+    newer merge-base;
+  - edits the branch made to its own plan, to `config.json`, to `approvers.json` or to other tickets'
+    records.
 
 The reviewer agent reads the report through MCP and explains it to the developer, who reviews the
 architecture change rather than the raw diff. A "test suite" view of the same data: the plan is

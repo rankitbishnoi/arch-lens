@@ -8,13 +8,15 @@ use crate::index::query::unchecked_paths;
 use crate::schema::TicketRecord;
 
 use super::super::diff::{
-    DeclaredChange, DeclaredGap, Diff, NodeChange, NodeDiff, ParentRef, SystemDiff, SystemRef,
+    DeclaredChange, DeclaredGap, Diff, NodeChange, NodeDiff, NodeSide, ParentRef, SystemDiff,
+    SystemRef,
 };
 use super::super::meaning::{Declares, Meaning, SYSTEM_FILE};
 use super::super::validate::{MAX_RENAMED_TO, RenamedTo};
 use super::super::views::{BATCH_IDS, PATHS_PER_ID, unchanged};
 use super::super::{Capped, Change, Prepared, Query, QueryError};
 use super::changes::{file_of, id_of, node_bytes, not_comparable, only_annotation, path_of};
+use super::lines::{Evidence, Lines};
 use super::{
     Happened, PlanEntry, PlanOutcome, PlanPart, PlanPlace, PlanRename, Unsure, UnsureReason, Why,
 };
@@ -22,7 +24,7 @@ use super::{
 /// The most places given for one entry.
 const MAX_PLACES: usize = 16;
 
-/// The most text of paths gone through to tell which definitions are in changed files.
+/// The most text of paths gone through to tell which definitions are in files left out.
 const MAX_PATH_BYTES: usize = 16 << 20;
 
 /// What each path counts besides its text, so that very many short ones are bounded too.
@@ -85,6 +87,11 @@ impl<'m> Planned<'m> {
         self.nodes.contains(id)
     }
 
+    /// Node `id` as the plan has it, if some list does.
+    pub(super) fn node(&self, id: &str) -> Option<&'m str> {
+        self.nodes.get(id).copied()
+    }
+
     /// Whether the plan is to remove node `id`.
     pub(super) fn removes_node(&self, id: &str) -> bool {
         self.to_remove.contains(id)
@@ -117,7 +124,7 @@ impl<'m> Planned<'m> {
 #[derive(Debug)]
 pub(super) struct Verdict<'d> {
     pub(super) outcome: PlanOutcome,
-    happened: Option<Happened>,
+    pub(super) happened: Option<Happened>,
     /// The definitions with the id that changed or cannot be compared.
     nodes: Vec<&'d NodeDiff>,
     /// Definitions that have the id on one side and another one on the other.
@@ -362,14 +369,17 @@ pub(super) struct Hidden<'d> {
 pub(super) struct Judge<'d> {
     facts: Facts<'d>,
     to_add: HashSet<&'d str>,
+    to_remove: HashSet<&'d str>,
     entries: &'d Entries<'d>,
     /// Which planned nodes the base's list and the source's hold.
     held: [HashSet<&'d str>; 2],
     /// The base's meaning, then the source's.
     meanings: [&'d Meaning; 2],
     hidden: Hidden<'d>,
-    /// Those to modify that are the same, in a file that changed.
-    in_changed_files: HashSet<&'d str>,
+    /// What the changed lines say of them.
+    lines: &'d HashMap<&'d str, Evidence<'d>>,
+    /// Those to modify that are the same, in a file whose changed lines were not compared.
+    in_files_left_out: HashSet<&'d str>,
     /// Why a node that neither side has may be there all the same.
     doubts: HashMap<&'d str, Why<'d>>,
 }
@@ -386,6 +396,7 @@ impl<'d> Judge<'d> {
         held: &[HashSet<&'d str>; 2],
         meanings: [&'d Meaning; 2],
         hidden: Hidden<'d>,
+        lines: &'d Lines<'d>,
         doubts: impl Iterator<Item = (&'d str, Why<'d>)>,
     ) -> Result<Option<Self>, QueryError> {
         let facts = Facts::of(diff, planned, entries);
@@ -395,18 +406,20 @@ impl<'d> Judge<'d> {
             .map(|&(_, _, id)| id)
             .filter(|id| held.iter().all(|h| h.contains(id)) && !facts.nodes.contains_key(id))
             .collect();
-        let changed: HashSet<&str> = diff.files.iter().map(|f| f.path.as_str()).collect();
-        let Some(in_changed_files) = in_files(q, source, &quiet, &changed)? else {
+        let left_out: HashSet<&str> = lines.left_out.keys().copied().collect();
+        let Some(in_files_left_out) = in_files(q, source, &quiet, &left_out)? else {
             return Ok(None);
         };
         Ok(Some(Judge {
             facts,
             to_add: planned.to_add.clone(),
+            to_remove: planned.to_remove.clone(),
             entries,
             held: held.clone(),
             meanings,
             hidden,
-            in_changed_files,
+            lines: &lines.evidence,
+            in_files_left_out,
             doubts: doubts.collect(),
         }))
     }
@@ -485,8 +498,9 @@ impl<'d> Judge<'d> {
                 return Verdict::unsure(reason, path);
             }
             _ if nodes.is_empty() => return Verdict::unsure(UnsureReason::IndexMismatch, None),
-            Change::Add => PlanOutcome::Built,
-            Change::Modify => PlanOutcome::BuiltAnotherWay,
+            // Under another name before: planned only when that one was to go.
+            Change::Add if all_in(&renamed, |n| &n.base, &self.to_remove) => PlanOutcome::Built,
+            _ => PlanOutcome::BuiltAnotherWay,
         };
         Verdict {
             renamed,
@@ -520,10 +534,7 @@ impl<'d> Judge<'d> {
             };
             return Verdict::of(outcome, Happened::Removed);
         }
-        let new_ids = renamed.iter().filter_map(|n| n.compare.as_ref());
-        let all_to_add = new_ids
-            .map(|s| s.id.as_str())
-            .all(|id| self.to_add.contains(id));
+        let all_to_add = all_in(&renamed, |n| &n.compare, &self.to_add);
         let outcome = match planned {
             Change::Add => PlanOutcome::NotBuilt,
             // The code is still there. Under a name the plan has, that is how it plans a rename.
@@ -565,9 +576,14 @@ impl<'d> Judge<'d> {
         } else {
             find(NodeChange::Added).map(|_| Happened::CopyAdded)
         };
+        let lines = self.lines.get(id).copied();
+        let as_lines_say = match lines {
+            Some(Evidence::Touched) => Happened::Touched,
+            _ => Happened::Unchanged,
+        };
         if planned == Change::Remove {
             // Still there: that is all that counts.
-            let happened = changed.or(copy).unwrap_or(Happened::Unchanged);
+            let happened = changed.or(copy).unwrap_or(as_lines_say);
             return Verdict::of(PlanOutcome::NotBuilt, happened);
         }
         if let Some(happened) = changed {
@@ -583,9 +599,15 @@ impl<'d> Judge<'d> {
         if let Some((reason, path)) = unclear {
             return Verdict::unsure(reason, path);
         }
-        match copy {
-            Some(happened) => Verdict::of(PlanOutcome::BuiltAnotherWay, happened),
-            None if planned == Change::Modify && self.in_changed_files.contains(id) => {
+        if let Some(happened) = copy {
+            return Verdict::of(PlanOutcome::BuiltAnotherWay, happened);
+        }
+        match lines {
+            // Lines are enough to say that it was worked on, and never that it is new.
+            _ if planned != Change::Modify => Verdict::of(PlanOutcome::NotBuilt, as_lines_say),
+            Some(Evidence::Touched) => Verdict::of(PlanOutcome::Built, Happened::Touched),
+            Some(Evidence::Unsure(reason, path)) => Verdict::unsure(reason, Some(path)),
+            None if self.in_files_left_out.contains(id) => {
                 Verdict::unsure(UnsureReason::LinesNotCompared, None)
             }
             None => Verdict::of(PlanOutcome::NotBuilt, Happened::Unchanged),
@@ -653,16 +675,29 @@ fn under_two_ids<'d>(nodes: &[&'d NodeDiff]) -> Vec<&'d NodeDiff> {
     nodes.filter(|n| n.linked_by.is_some()).collect()
 }
 
-/// Of `ids`, those that are at a path in `changed` in `p`'s list, or at as many paths as are looked at.
+/// Whether the id that each of `renamed` has on `side` is one of `ids`.
+fn all_in(
+    renamed: &[&NodeDiff],
+    side: impl Fn(&NodeDiff) -> &Option<NodeSide>,
+    ids: &HashSet<&str>,
+) -> bool {
+    let mut sides = renamed.iter().filter_map(|n| side(n).as_ref());
+    sides.all(|s| ids.contains(s.id.as_str()))
+}
+
+/// Of `ids`, those that are at a path in `wanted` in `p`'s list, or at as many paths as are looked at.
 /// The rest count as such too once [`MAX_PATH_BYTES`] of paths were gone through, since many ids can
 /// share many long paths. `None` when the list has moved.
 fn in_files<'i>(
     q: &mut Query<'_>,
     p: &Prepared,
     ids: &[&'i str],
-    changed: &HashSet<&str>,
+    wanted: &HashSet<&str>,
 ) -> Result<Option<HashSet<&'i str>>, QueryError> {
     let mut out = HashSet::new();
+    if wanted.is_empty() {
+        return Ok(Some(out));
+    }
     let mut read = 0usize;
     for batch in ids.chunks(BATCH_IDS) {
         let found = q.index.read(|conn, _| {
@@ -674,7 +709,7 @@ fn in_files<'i>(
             let mut read = read;
             unchecked_paths(conn, &p.list, batch, PATHS_PER_ID, &mut |i, path| {
                 paths[i] += 1;
-                if paths[i] == PATHS_PER_ID || changed.contains(path.as_str()) {
+                if paths[i] == PATHS_PER_ID || wanted.contains(path.as_str()) {
                     found.push(batch[i]);
                 }
                 read = read.saturating_add(path.len() + PATH_COST);

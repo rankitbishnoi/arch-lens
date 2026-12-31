@@ -13,8 +13,8 @@ use super::{
 /// How far git looks for a NUL byte when deciding a file is binary.
 const BINARY_SNIFF_BYTES: usize = 8000;
 
-/// The most [`LineWork::Search`] one line diff may take. Up to about 6 s in a
-/// release build, which is built for size, and 15 times what the largest file changed between two
+/// The most [`LineWork::Search`] one line diff may take. Up to about 2 s in a
+/// release build, which has the diff library built for speed, and 15 times what the largest file changed between two
 /// JDK releases takes.
 const MAX_SEARCH_WORK: u64 = 1_000_000_000;
 

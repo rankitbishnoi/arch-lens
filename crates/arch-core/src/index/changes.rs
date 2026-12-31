@@ -8,6 +8,7 @@ use std::collections::HashSet;
 use rusqlite::{Connection, OptionalExtension as _, params};
 
 use crate::extract::extension;
+use crate::git_reader::BlobId;
 
 use super::query::{Checked, NEXT_HOLDER, StoredTree, blob_at, stored_tree};
 use super::store::{Counts, load, summary_checksum};
@@ -111,6 +112,21 @@ pub(crate) fn changed_paths(
             return Ok(());
         }
     }
+}
+
+/// The git blob id of the content list `list` holds at `path`; `None` when it holds none.
+pub(crate) fn listed_id(
+    conn: &Connection,
+    list: &str,
+    path: &str,
+) -> Result<Option<BlobId>, IndexError> {
+    let Some(stored) = blob_at(conn, list, path)? else {
+        return Ok(None);
+    };
+    let id = BlobId::from_bytes(&blob_hash(conn, stored)?);
+    id.map(Some).ok_or_else(|| IndexError::Damaged {
+        message: format!("stored file {stored} has a hash that is no blob id"),
+    })
 }
 
 /// The stored file list `list` holds at `path`, whole and checked; `None` when it holds none.

@@ -36,3 +36,7 @@ lto = "thin"
 codegen-units = 1
 strip = "symbols"
 panic = "abort"
+
+# Comparing the lines of a crafted branch takes half the time with this, and the binary does not grow.
+[profile.release.package.gix-imara-diff]
+opt-level = 3

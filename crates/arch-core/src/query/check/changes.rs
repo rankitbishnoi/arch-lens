@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::super::diff::{
     AnnotationDiff, ChangedField, DeclaredChange, DeclaredGap, Diff, FileStatus, NodeChange,
-    NodeDiff, SystemRef,
+    NodeDiff, NodeSide, SystemRef,
 };
 use super::super::meaning::{Meaning, SYSTEM_FILE};
 use super::plan::{Entries, Planned};
@@ -14,11 +14,13 @@ use super::{Changed, UnsureReason, Why};
 /// What the text of a changed definition takes, in bytes.
 pub(super) fn node_bytes(node: &NodeDiff) -> usize {
     let sides = [&node.base, &node.compare].into_iter().flatten();
-    let text = sides.map(|s| {
-        let container = s.container.as_ref().map_or(0, String::len);
-        s.id.len() + s.label.len() + s.pack_kind.len() + s.path.len() + container
-    });
-    text.sum::<usize>() + node.fields.len()
+    sides.map(side_bytes).sum::<usize>() + node.fields.len()
+}
+
+/// What the text of a definition on one side takes, in bytes.
+pub(super) fn side_bytes(s: &NodeSide) -> usize {
+    let container = s.container.as_ref().map_or(0, String::len);
+    s.id.len() + s.label.len() + s.pack_kind.len() + s.path.len() + container
 }
 
 /// The file `node` is in, or was.

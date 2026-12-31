@@ -1,10 +1,11 @@
 //! [`Query::check`]: a ticket's plan held against what changed since the base. The answer's types,
 //! which plan a check uses, and the lists within their bounds. What a check is measured against is
-//! in [`inputs`], what became of each planned id in [`plan`], and what changed that no plan names in
-//! [`changes`].
+//! in [`inputs`], what became of each planned id in [`plan`], what changed that no plan names in
+//! [`changes`], and whose lines were edited in [`lines`].
 
 mod changes;
 mod inputs;
+mod lines;
 mod plan;
 
 use std::collections::HashSet;
@@ -18,7 +19,7 @@ use crate::tickets::TICKETS_DIR;
 
 use super::diff::{
     self, ChangedField, DeclaredChange, DeclaredGap, Diff, FileStatus, NodeChange, NodeDiff,
-    NotComparable, SystemRef,
+    NodeSide, NotComparable, SystemRef,
 };
 use super::meaning::{Meaning, SYSTEM_FILE};
 use super::validate::doubt::Doubts;
@@ -33,6 +34,7 @@ pub use inputs::{
     BaseCommit, BranchFrom, CheckInputs, DefaultBranch, KeyFrom, KeyPatternUsed, TicketKeyInput,
     check_inputs,
 };
+use lines::Lines;
 use plan::{Entries, Hidden, Judge, Planned, Verdict};
 
 /// Whether the two sides were compared.
@@ -89,9 +91,33 @@ pub enum TicketState {
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum LineCheck {
-    /// They were not, so an edit that changes no definition, such as one to a comment, shows only as
-    /// a changed file.
+    /// In every file that both sides have.
+    Compared,
+    /// Not in all of them: [`Check::not_by_line`] has the others.
+    Partly,
+    /// In none, because the two sides were not compared.
     NotCompared,
+}
+
+/// Why the lines of a changed file were not compared.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum LineGap {
+    /// The check had too little left of what it may spend on all files together.
+    WorkLimit,
+    /// This file alone would take too much work ([`LineChanges::WholeFile`]).
+    ///
+    /// [`LineChanges::WholeFile`]: crate::git_reader::LineChanges::WholeFile
+    TooCostly,
+    /// One side is binary.
+    Binary,
+    /// The file in the working tree is not the one that was indexed, or cannot be read. Index it again.
+    ChangedOnDisk,
+    /// Git could not read one side.
+    Unreadable,
+    /// A list does not hold it, though there is a file.
+    NotIndexed,
 }
 
 /// Which part of a plan an entry is in.
@@ -133,8 +159,11 @@ pub enum Happened {
     Annotated,
     /// It is in another file, and the same.
     Moved,
-    /// It is the same, and something declared under it changed.
+    /// It is the same, and something declared under it changed, if only its annotation.
     ContainsChanges,
+    /// The diff finds it the same, and lines of it, or of something in it, were edited: a comment, or
+    /// the layout. This is weaker than all of the above.
+    Touched,
     /// It was there, and one more copy of it came.
     CopyAdded,
     /// One of its copies went, and it is still there.
@@ -160,6 +189,12 @@ pub enum UnsureReason {
     NotCompared,
     /// Its file changed and the changed lines were not compared: a comment in it may have changed.
     LinesNotCompared,
+    /// It is the same, and the only edits on its lines are also on those of a definition that changed:
+    /// a brace that moved, say, or a comment next to it.
+    SharedLines,
+    /// It is the same, and the only edits on its lines also changed how lines end, or may have: one over
+    /// lines that end in different ways counts too, such as the last two of a file with no final newline.
+    LineEndings,
     /// The working tree is a sparse checkout, so a file that is not there may not be deleted.
     SparseCheckout,
     /// One list has the id, the other has not, and no changed file says why: the two may have been
@@ -284,7 +319,7 @@ pub struct PlanEntry {
     /// What happened to the id; `None` when that is not known.
     pub happened: Option<Happened>,
     /// Where the definition changed, by path: more than one when several files declare the id. At
-    /// most 16. Empty for a flow and an entry of `system.json`.
+    /// most 16. Empty for a flow, an entry of `system.json`, and one that was only touched.
     pub places: Capped<PlanPlace>,
     /// When it was renamed, or is the new name of something renamed: both ids, once for each place,
     /// at most 16.
@@ -309,6 +344,11 @@ pub enum Changed {
         /// Whether it is inside a definition that the plan names and that was added, removed or
         /// renamed. It is listed all the same, since nobody planned it by name.
         under_planned: bool,
+    },
+    /// A definition that the diff finds the same and whose lines were edited, by a comment, say.
+    Touched {
+        /// The definition, on the side asked about.
+        node: Box<NodeSide>,
     },
     /// A flow.
     Flow {
@@ -352,6 +392,17 @@ pub struct Unplanned {
     pub unsure: Option<Unsure>,
 }
 
+/// A changed file whose lines were not compared.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct NotByLine {
+    /// The file, repository-relative.
+    pub path: String,
+    /// Why.
+    pub reason: LineGap,
+}
+
 /// A changed source file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -383,20 +434,26 @@ pub struct MisnamedRecord {
 pub struct CheckSummary {
     /// Plan entries that were built.
     pub built: u64,
+    /// Those of them that were only touched ([`Happened::Touched`]).
+    pub built_touched: u64,
     /// Those built another way than planned.
     pub built_another_way: u64,
     /// Those not built.
     pub not_built: u64,
     /// Those of which it cannot be said.
     pub unsure: u64,
-    /// Changes the plan does not name, those in doubt included.
+    /// Changes the plan does not name, those in doubt and those only touched included.
     pub unplanned: u64,
+    /// Those of them that were only touched ([`Changed::Touched`]).
+    pub unplanned_touched: u64,
     /// Those of them that may be no change.
     pub unplanned_in_doubt: u64,
     /// Changed source files that show no changed definition or could not be fully compared.
     pub files: u64,
     /// Those of them that could not be fully compared.
     pub files_in_doubt: u64,
+    /// Changed files whose lines were not compared.
+    pub not_by_line: u64,
     /// Files with new code that no container claims. 0 when that is not known
     /// ([`Check::unassigned`] is then `None`).
     pub unassigned: u64,
@@ -410,7 +467,7 @@ pub struct CheckSummary {
 
 /// A ticket's plan held against what changed, with the validation report. It says nothing of what
 /// should block: a caller decides on [`Check::summary`], [`Check::comparison`], [`Check::ticket`],
-/// [`Check::skipped_paths`], [`Check::changed_links`], [`Check::worktree`],
+/// [`Check::lines`], [`Check::skipped_paths`], [`Check::changed_links`], [`Check::worktree`],
 /// [`CheckInputs::config_problem`] and [`Validation::summary`], never on the length of a
 /// list.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
@@ -423,17 +480,18 @@ pub struct Check {
     pub comparison: Comparison,
     /// Whether there is a plan.
     pub ticket: TicketState,
-    /// Whether the changed lines were compared.
+    /// Whether the changed lines were compared, which only tells what was touched.
     pub lines: LineCheck,
     /// The exact counts.
     pub summary: CheckSummary,
-    /// Whether everything was compared, read and listed. `false` when `comparison` says that nothing
+    /// Whether everything was compared, read and listed, as far as a check can tell: it does not cover
+    /// what "Checks" in the [module docs](crate::query) says that it cannot tell. `false` when `comparison` says that nothing
     /// was; when anything is unsure, in doubt or not indexed; when a list was cut; when an `.arch`
     /// file on either side cannot be used or was not read; when the working tree may differ from a
     /// commit's on its own (`worktree`); when the list was indexed from another commit than
     /// [`CheckInputs::head`]; when a path is not UTF-8 or a
-    /// symbolic link changed; when [`Validation::complete`] is `false`; and,
-    /// as long as `lines` says that lines are not compared, when a file changed in place.
+    /// symbolic link changed; when [`Validation::complete`] is `false`; and when the lines of some file
+    /// were not compared.
     pub complete: bool,
     /// The plan's entries, each once: those not built first, then unsure, built another way and
     /// built.
@@ -441,11 +499,16 @@ pub struct Check {
     /// Built, not planned: every change whose id, either one for a rename, is nowhere in the plan, and
     /// every copy of a planned id that came besides the one to add, or went and was not to be removed. A
     /// type that only contains
-    /// changes is not here. Those in doubt come last.
+    /// changes is not here. After those that are certain come those in doubt, and then the definitions
+    /// that were only touched, as many as still fit. Among those is a copy of a planned id when another
+    /// copy of it was added or changed.
     pub unplanned: Capped<Unplanned>,
     /// Changed source files that show no changed definition, such as one with only a new import, and
     /// all that could not be fully compared: such a file may hold more than the definitions shown.
     pub files: Capped<CheckedFile>,
+    /// Changed files whose lines were not compared, and why. What changed in one is in the other lists
+    /// all the same, except which definitions were only touched.
+    pub not_by_line: Capped<NotByLine>,
     /// Unassigned code: files that are new or have a new definition, and that no container claims.
     /// `None` when that is not known, because there is no diff or `system.json` cannot be used.
     pub unassigned: Option<Capped<CheckedFile>>,
@@ -557,8 +620,23 @@ impl Room {
         make: impl Fn(S) -> T,
     ) -> Capped<T> {
         let mut out = Capped::new();
-        out.total = all.len() as u64;
-        for item in all.into_iter().take(max_findings()) {
+        let total = all.len() as u64;
+        self.append(&mut out, all, total, text, make);
+        out
+    }
+
+    /// Lists `more` after what `out` has, of which there are `total`.
+    fn append<S, T>(
+        &mut self,
+        out: &mut Capped<T>,
+        more: Vec<S>,
+        total: u64,
+        text: impl Fn(&S) -> usize,
+        make: impl Fn(S) -> T,
+    ) {
+        let whole = out.items.len() as u64 == out.total;
+        let most = max_findings() - out.items.len();
+        for item in more.into_iter().take(if whole { most } else { 0 }) {
             let bytes = std::mem::size_of::<T>() + text(&item);
             if bytes > self.left {
                 break;
@@ -566,8 +644,8 @@ impl Room {
             self.left -= bytes;
             out.items.push(make(item));
         }
+        out.total += total;
         self.all &= out.items.len() as u64 == out.total;
-        out
     }
 
     fn files(&mut self, all: Vec<FileFound<'_>>) -> Capped<CheckedFile> {
@@ -667,6 +745,16 @@ pub(super) fn check(
         Some(diff) => unseen(q, pair, &doubts, diff)?,
         None => Vec::new(),
     };
+    let lines = match diff {
+        Some(diff) => lines::compare(q, pair, diff, &planned)?,
+        None => Some(Lines::default()),
+    };
+    let Some(mut lines) = lines else {
+        return Ok(None);
+    };
+    for file in unseen.iter().filter(|f| f.change == FileStatus::Modified) {
+        lines.left_out.insert(file.path, LineGap::NotIndexed);
+    }
     let hidden = Hidden {
         sparse,
         unseen: unseen.first().map(|f| f.path),
@@ -687,7 +775,7 @@ pub(super) fn check(
                 Some((id, ((*reason).into(), Some(&**path))))
             });
             let judge = Judge::new(
-                q, source, diff, &planned, &entries, &held, sides, hidden, doubted,
+                q, source, diff, &planned, &entries, &held, sides, hidden, &lines, doubted,
             )?;
             let Some(judge) = judge else {
                 return Ok(None);
@@ -702,6 +790,9 @@ pub(super) fn check(
             PlanOutcome::BuiltAnotherWay => &mut summary.built_another_way,
             PlanOutcome::Built => &mut summary.built,
         } += 1;
+        let is_built = verdict.outcome == PlanOutcome::Built;
+        let only_touched = verdict.happened == Some(Happened::Touched);
+        summary.built_touched += u64::from(is_built && only_touched);
     }
     let mut room = Room {
         left: max_bytes(),
@@ -715,7 +806,7 @@ pub(super) fn check(
     });
     summary.unplanned = found.len() as u64;
     summary.unplanned_in_doubt = in_doubt(&found, |(_, why)| why.is_some());
-    let unplanned = room.list(
+    let mut unplanned = room.list(
         found,
         |(found, why)| found.bytes() + why.and_then(|(_, path)| path).map_or(0, str::len),
         |(found, why)| Unplanned {
@@ -729,6 +820,16 @@ pub(super) fn check(
     summary.files = found.len() as u64;
     summary.files_in_doubt = in_doubt(&found, |f| f.why.is_some());
     let files = room.files(found);
+    let found: Vec<_> = lines.left_out.iter().collect();
+    summary.not_by_line = found.len() as u64;
+    let not_by_line = room.list(
+        found,
+        |(path, _)| path.len(),
+        |(&path, &reason)| NotByLine {
+            path: path.to_owned(),
+            reason,
+        },
+    );
     let claims_known = meaning.unusable(SYSTEM_FILE).is_none();
     let found = diff
         .filter(|_| claims_known)
@@ -770,6 +871,27 @@ pub(super) fn check(
         },
     );
 
+    // Last of all, so that no number of edited comments takes the room of anything else.
+    summary.unplanned += lines.touched_total;
+    summary.unplanned_touched = lines.touched_total;
+    room.append(
+        &mut unplanned,
+        lines.touched,
+        lines.touched_total,
+        |node| changes::side_bytes(node) + std::mem::size_of::<NodeSide>(),
+        |node| Unplanned {
+            changed: Changed::Touched {
+                node: Box::new(node),
+            },
+            unsure: None,
+        },
+    );
+    let line_check = match diff {
+        None => LineCheck::NotCompared,
+        Some(_) if summary.not_by_line == 0 => LineCheck::Compared,
+        Some(_) => LineCheck::Partly,
+    };
+
     let skipped_paths = diff
         .and_then(|d| d.skipped_paths)
         .unwrap_or(meaning.skipped_paths);
@@ -777,7 +899,6 @@ pub(super) fn check(
         .iter()
         .all(|m| m.file_errors.is_empty() && m.files_left_out == 0 && m.flows_left_out == 0);
     let changed_links = diff.and_then(|d| d.changed_links);
-    let in_place = |d: &Diff| d.files.iter().any(|f| f.change == FileStatus::Modified);
     let doubtful = summary.unsure
         + summary.unplanned_in_doubt
         + summary.files_in_doubt
@@ -786,7 +907,7 @@ pub(super) fn check(
         + validation.summary.annotations_in_doubt;
     let complete = room.all
         && whole
-        && diff.is_some_and(|d| !in_place(d))
+        && line_check == LineCheck::Compared
         && unassigned.is_some()
         && doubtful == 0
         && skipped_paths == 0
@@ -801,12 +922,13 @@ pub(super) fn check(
         inputs: inputs.clone(),
         comparison,
         ticket: state,
-        lines: LineCheck::NotCompared,
+        lines: line_check,
         summary,
         complete,
         plan,
         unplanned,
         files,
+        not_by_line,
         unassigned,
         not_indexed,
         unread_sources,
