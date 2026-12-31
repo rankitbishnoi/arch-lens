@@ -307,6 +307,22 @@ impl Import {
     }
 }
 
+/// What an import names, from [`LanguagePack::import_target`](super::LanguagePack::import_target).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ImportTarget {
+    /// One type of the project, if it is there: for a member, the type it is imported from.
+    Node {
+        /// The type's node id.
+        id: String,
+        /// Its label. Where an id scheme lets two types share an id, the label tells them apart.
+        label: String,
+    },
+    /// Everything in a namespace, by the name files declare it with
+    /// ([`FileExtraction::namespace`]).
+    Namespace(String),
+}
+
 /// One call, as far as the pack could tell from the file alone. Resolving it against other
 /// files is left to whoever joins a ref's files.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

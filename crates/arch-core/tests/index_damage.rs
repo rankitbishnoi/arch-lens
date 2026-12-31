@@ -8,8 +8,10 @@
 
 mod support;
 
-use arch_core::index::Index;
-use support::index::{branch, folder, generation, index, is_rebuilt, open, raw, settled};
+use arch_core::index::{CheckOutcome, Index};
+use support::index::{
+    branch, folder, generation, index, is_rebuilt, open, raw, rebuild_often, settled,
+};
 use support::{commit_all, init, write};
 
 const MAIN: &str = "refs/heads/main";
@@ -373,4 +375,110 @@ fn a_file_without_call_names_is_damage() {
         let mut idx = settled(|| Index::open(&at)).unwrap();
         rebuilt_once(&at, &mut idx, before);
     }
+}
+
+#[test]
+fn a_changed_or_missing_row_of_imports_is_damage() {
+    let changes = [
+        (
+            "types",
+            "UPDATE links SET types = zeroblob(length(types)) WHERE blob_id = ?1",
+        ),
+        (
+            "types-odd",
+            "UPDATE links SET types = zeroblob(13) WHERE blob_id = ?1",
+        ),
+        (
+            "imports",
+            "UPDATE links SET imports = zeroblob(8) WHERE blob_id = ?1",
+        ),
+        (
+            "imports-short",
+            "UPDATE links SET imports = x'00' WHERE blob_id = ?1",
+        ),
+        (
+            "imports-lost",
+            "UPDATE links SET imports = x'' WHERE blob_id = ?1",
+        ),
+        (
+            "imports-text",
+            "UPDATE links SET imports = 5 WHERE blob_id = ?1",
+        ),
+        (
+            "packages",
+            "UPDATE links SET packages = imports, imports = x'' WHERE blob_id = ?1",
+        ),
+        (
+            "not-told",
+            "UPDATE links SET not_told = 1 WHERE blob_id = ?1",
+        ),
+        (
+            "checksum",
+            "UPDATE links SET lck = lck + 1 WHERE blob_id = ?1",
+        ),
+        (
+            "other-row",
+            "UPDATE links SET (types, imports, packages, not_told, lck) =
+             (SELECT types, imports, packages, not_told, lck FROM links WHERE blob_id <> ?1)
+             WHERE blob_id = ?1",
+        ),
+        ("missing", "DELETE FROM links WHERE blob_id = ?1"),
+    ];
+    for (name, change) in changes {
+        // Found when the file is read, and by a check of the whole index.
+        for check in [false, true] {
+            let at = indexed(&format!("index-damage-links-{name}"));
+            let of_a = "SELECT blob_id FROM ref_files WHERE path = 'a.toy'";
+            let conn = raw(&at);
+            let id: i64 = conn.query_row(of_a, [], |r| r.get(0)).unwrap();
+            assert_eq!(conn.execute(change, [id]).unwrap(), 1, "{name}");
+            let mut idx = Index::open_with(&at, rebuild_often()).unwrap();
+            if check {
+                let found = idx.check().unwrap();
+                assert!(
+                    matches!(&found, CheckOutcome::Rebuilt { damage } if damage.contains("imports") || damage.contains("types")),
+                    "{name}: {found:?}"
+                );
+            } else {
+                let first = settled(|| idx.file(MAIN, "a.toy"));
+                assert!(is_rebuilt(&first), "{name}: {first:?}");
+            }
+        }
+    }
+    // A row for a file that is not stored: only the check looks for one, and the run that would
+    // give a new file its id finds it there.
+    let at = indexed("index-damage-links-extra");
+    let extra =
+        "INSERT INTO links SELECT 77, types, imports, packages, not_told, lck FROM links LIMIT 1";
+    raw(&at).execute(extra, []).unwrap();
+    let found = Index::open_with(&at, rebuild_often())
+        .unwrap()
+        .check()
+        .unwrap();
+    assert!(matches!(found, CheckOutcome::Rebuilt { .. }), "{found:?}");
+    // A file of this version without the table is not opened.
+    let at = indexed("index-damage-links-table");
+    let before = generation(&at);
+    raw(&at).execute_batch("DROP TABLE links").unwrap();
+    let mut idx = settled(|| Index::open_with(&at, rebuild_often())).unwrap();
+    rebuilt_once(&at, &mut idx, before);
+}
+
+#[test]
+fn a_row_of_imports_for_a_file_not_stored_yet_is_damage() {
+    let name = "index-damage-links-early";
+    let dir = init(name);
+    write(&dir, "a.toy", "type t:A A pub 1\n");
+    commit_all(&dir, "base");
+    let at = folder(name);
+    index(&mut Index::open(&at).unwrap(), &open(&dir), &branch("main"));
+    let next = "INSERT INTO links SELECT s.seq + 1, types, imports, packages, not_told, lck
+                FROM links, sqlite_sequence s WHERE s.name = 'blobs'";
+    raw(&at).execute(next, []).unwrap();
+    write(&dir, "a.toy", "type t:B B pub 1\n");
+    commit_all(&dir, "change");
+    // The run rebuilds the index and goes on, rather than fail each time.
+    let mut idx = Index::open(&at).unwrap();
+    assert!(index(&mut idx, &open(&dir), &branch("main")).rebuilt);
+    assert_eq!(idx.symbol_by_id(MAIN, "t:B", 9).unwrap().len(), 1);
 }

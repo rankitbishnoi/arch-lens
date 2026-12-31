@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 
-use super::{CallLinker, FileExtraction, PackError};
+use super::{CallLinker, FileExtraction, Import, ImportTarget, PackError};
 
 /// A language pack: turns the bytes of one source file into what the file declares.
 ///
@@ -59,5 +59,19 @@ pub trait LanguagePack: Send + Sync {
     fn call_labels<'a>(&self, file: &'a FileExtraction) -> Vec<Option<Cow<'a, str>>> {
         let name = |c: &'a super::CallSite| Some(Cow::Borrowed(c.name.as_str()));
         file.calls.iter().map(name).collect()
+    }
+
+    /// What `import`, one of the imports of `file`, names, or `None` when the pack cannot tell
+    /// (the default). `file` is what [`extract`](LanguagePack::extract) returned, after core's
+    /// checks; nothing else of the project is known, so name what the import would mean if it is
+    /// there. An answer that no file declares counts as outside the project, so answer `None`
+    /// rather than guess.
+    ///
+    /// The index stores the answers when it stores the file, so raise the version when the
+    /// answer for the same file can change. Core asks once per import: do work that grows with
+    /// the import, not with the file.
+    fn import_target(&self, file: &FileExtraction, import: &Import) -> Option<ImportTarget> {
+        let _ = (file, import);
+        None
     }
 }

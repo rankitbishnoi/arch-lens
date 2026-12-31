@@ -67,7 +67,7 @@ fn the_parser_is_pinned_to_the_version() {
             locked_version("tree-sitter").as_str(),
             locked_version("tree-sitter-java").as_str()
         ),
-        (4, "0.27.2", "0.23.5")
+        (5, "0.27.2", "0.23.5")
     );
 }
 
@@ -87,6 +87,6 @@ fn output_is_pinned_to_the_version() {
     // then update both values together.
     assert_eq!(
         (JavaPack::VERSION, digest.as_str()),
-        (4, "ac8681b53f123528")
+        (5, "796ca582fb5503df")
     );
 }

@@ -3,7 +3,7 @@
 
 use arch_core::extract::{
     BodyHash, CallSite, Definition, DefinitionKind, FileExtraction, Import, ImportKind,
-    LanguagePack, PackError, Problem, TypeRef, Visibility,
+    ImportTarget, LanguagePack, PackError, Problem, TypeRef, Visibility,
 };
 
 /// A pack for a line-based toy syntax. Each line is one of:
@@ -13,6 +13,9 @@ use arch_core::extract::{
 ///   [generated]` (`?` marks unresolved)
 /// - `fn <id> <label> <vis> <end> <sig> [parent=<id>] [abstract] [start=<n>] [body=<text>]`
 /// - `import <target> [static] [*] [as=<name>]`
+///   names the namespace `<target>` with `*`, the type before the last `.` with `static`, nothing
+///   it can tell when the target starts with `?`, and else the type with that id, labelled with
+///   what follows its last `.` or `:`
 /// - `call <caller-index|-> <name> <arity> [recv=<r>] [type=<T>|type=<T?>]
 ///   [args=<T>,<T?>,-]` (`-` marks an argument of unknown type)
 /// - `oops <message>`: a problem on that line
@@ -174,6 +177,23 @@ impl LanguagePack for ToyPack {
             }
         }
         Ok(out)
+    }
+
+    fn import_target(&self, _: &FileExtraction, import: &Import) -> Option<ImportTarget> {
+        let mut id = import.target.as_str();
+        if id.starts_with('?') {
+            return None;
+        }
+        if import.wildcard {
+            return Some(ImportTarget::Namespace(id.to_owned()));
+        }
+        if import.kind == ImportKind::StaticMember {
+            id = id.rsplit_once('.')?.0;
+        }
+        Some(ImportTarget::Node {
+            id: id.to_owned(),
+            label: id.rsplit(['.', ':']).next()?.to_owned(),
+        })
     }
 }
 

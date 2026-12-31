@@ -77,7 +77,7 @@ pub use error::{PackError, RegistryError};
 pub use link::{CallLabel, CallLinker, CallTarget, Stop, Symbol, Symbols};
 pub use model::{
     BodyHash, CallSite, Definition, DefinitionKind, FileExtraction, Import, ImportKind,
-    InvalidBodyHash, Problem, TypeRef, Visibility,
+    ImportTarget, InvalidBodyHash, Problem, TypeRef, Visibility,
 };
 pub use pack::LanguagePack;
 pub(crate) use registry::extension;

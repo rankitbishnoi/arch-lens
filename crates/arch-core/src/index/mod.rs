@@ -16,7 +16,8 @@
 //!   the pack's version changes. A file that could not be read is never stored. Beside that it
 //!   holds a summary for list-wide counts: how many of the file's definitions are types and
 //!   how many callables, and its namespace, with a checksum of their own, so a summary reads
-//!   one row per file and none of its definition rows.
+//!   one row per file and none of its definition rows; the summary is stored in front of the
+//!   call sites, so it does not read past them either.
 //! - **One row per definition**, keyed by its file's row and its position in the file. A
 //!   definition's parent is stored as the parent's position, which core guarantees is an
 //!   earlier definition of the same file. Indexes on the id and on the label are the symbol
@@ -35,6 +36,13 @@
 //!   [`Index::files_calling`] find the files that call a name there. They depend on the file
 //!   alone, so every list that holds it shares them. A file that calls more than 4,096 names is
 //!   stored under all of them instead, and one its pack failed on under none.
+//! - **What each file imports**, one row per file version in a table of its own, so a whole list
+//!   can be joined without reading anything else: a 64-bit hash of the id and label of each of the file's
+//!   types, with its top-level type's position; the same hash for each type an import names, and the
+//!   hash of each namespace imported whole, each once
+//!   ([`LanguagePack::import_target`](crate::extract::LanguagePack::import_target)); and how many
+//!   imports the pack could not tell. A file keeps at most 65,536 different imports, and the rest
+//!   count as not told. Nothing joins them yet.
 //! - **Text search** over every definition's id and label, split into words
 //!   (`placeOrder` → `place`, `order`), with an FTS5 prefix index for 2 and 3 characters.
 //!   A search returns the first 50 matches in the index's own order within the list, shown
@@ -44,13 +52,13 @@
 //!
 //! `ui` and `mcp` may both have a repository's index open. The folder holds:
 //!
-//! - `index-v4.current`, the pointer: the number of the live generation;
-//! - `index-v4-g<N>.sqlite` (with SQLite's `-wal` and `-shm`), generation N, created before the
-//!   pointer names it. The `v4` is the version of the tables, so binaries with different
+//! - `index-v5.current`, the pointer: the number of the live generation;
+//! - `index-v5-g<N>.sqlite` (with SQLite's `-wal` and `-shm`), generation N, created before the
+//!   pointer names it. The `v5` is the version of the tables, so binaries with different
 //!   versions never share a file, and another version's files are left alone;
-//! - `index-v4-g<N>.lock`, held shared by every process that has generation N open, so a
+//! - `index-v5-g<N>.lock`, held shared by every process that has generation N open, so a
 //!   generation is never deleted under a process using it;
-//! - `index-v4.indexing.lock`, held for a whole indexing run, a rebuild or a clean, and shared
+//! - `index-v5.indexing.lock`, held for a whole indexing run, a rebuild or a clean, and shared
 //!   by a check. It and the folder are never deleted, so a process opening the index never loses
 //!   its way to them.
 //!
@@ -110,10 +118,14 @@
 //! seeded from the blob id, and a connection checks it the first time it reads that file. The
 //! summary columns have a checksum of their own, checked on every summary read, and a full read
 //! of a file also checks that its summary agrees with its rows.
+//! The row of what a file imports is under the main checksum and has one of its own, seeded from the
+//! stored file's row, for reading it alone.
 //! The checksum covers the list of names a file calls, and a file found under a name that is not
 //! in its list is damage. [`Index::check`] runs SQLite's `integrity_check` and the text-search
 //! table's own check over the whole index, and compares the table of names with the files' lists:
-//! a row missing there would hide a caller, and until the check has run nothing would tell.
+//! a row missing there would hide a caller, and until the check has run nothing would tell. It also
+//! checks every row of imports against its own checksum, and that each stored file has one; that the
+//! types in it are the file's is checked when the file is loaded.
 //!
 //! These mean the index file is damaged, and lead to a rebuild:
 //!
@@ -124,7 +136,7 @@
 //!   index tables (its tables dropped under an open connection; a file emptied under one gives
 //!   `SQLITE_CORRUPT`);
 //! - a checksum that does not match, rows that do not fit together, a stored file's id out of
-//!   range, a list of called names that is not sorted, a list that points at a missing stored file, a value of the wrong type in a column
+//!   range, a list of called names that is not sorted, a file without a sound row of imports, a list that points at a missing stored file, a value of the wrong type in a column
 //!   read from the index, or a definition found under an id or label it does not have;
 //! - a pointer that is not a generation number, names a missing generation, is a link, or is
 //!   over 1 MiB; a generation with no tables, one whose tables have another version, or one
@@ -199,6 +211,9 @@
 //!   again after the next commit; the log grows by one commit for each.
 //! - A repository's folder is named by a 64-bit hash of its path and records nothing else, so
 //!   two repositories whose paths hash alike would share lists.
+//! - The names a file calls, its types and its imports are stored as 64-bit hashes that are not
+//!   cryptographic. Whoever writes two names can make them hash alike, so a match says what a file
+//!   probably means, not what it certainly does.
 //! - Linked worktrees share one index, so refs that git keeps per worktree (`refs/bisect/*`,
 //!   `refs/worktree/*`) share one list name across them.
 //! - A branch named like a 40-character commit id can give a list that branch's name and
@@ -221,6 +236,7 @@ mod check;
 mod clean;
 mod encode;
 mod generations;
+mod links;
 pub(crate) mod lists;
 mod location;
 mod parallel;

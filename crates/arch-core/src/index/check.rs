@@ -6,6 +6,7 @@ use rusqlite::{Connection, TransactionBehavior};
 use super::call_names::CallNames;
 use super::encode::Bad;
 use super::generations::{lock_indexing, lock_indexing_shared};
+use super::links;
 use super::{CheckOutcome, Index, IndexError, MOVED, REMOVED, Refresh};
 
 /// How many times the text-search check tries for SQLite's write lock.
@@ -61,7 +62,8 @@ fn lists_digest(conn: &Connection) -> Result<Digest, IndexError> {
 
 impl Index {
     /// Checks the whole index: SQLite's `integrity_check`, then that the table of
-    /// names holds just what each stored file calls, then the text-search table's own
+    /// names holds just what each stored file calls and the table of imports one sound row for
+    /// each, then the text-search table's own
     /// integrity check. Blocks for as long as both take (seconds for a large index), so run it
     /// on a thread of its own, with its own `Index`, once the start-up indexing is done.
     ///
@@ -136,6 +138,7 @@ impl Index {
                 .map_err(super::typed)?;
             // The rows of `call_names` have no checksum, and a missing one would hide a caller.
             let (rows_sum, lists_sum) = (rows_digest(&tx)?, lists_digest(&tx)?);
+            let links = links::check_all(&tx);
             tx.commit()?;
             if rows != ["ok"] {
                 let found: Vec<String> = rows.into_iter().take(3).collect();
@@ -143,6 +146,7 @@ impl Index {
                     message: format!("SQLite's integrity check: {}", found.join("; ")),
                 });
             }
+            links?;
             if rows_sum != lists_sum {
                 return Err(IndexError::Damaged {
                     message: "the table of names does not hold what the stored files call"

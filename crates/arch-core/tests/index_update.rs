@@ -784,7 +784,9 @@ fn edit(random: &mut Random, dir: &Path, changed: &mut Vec<String>) -> bool {
                      call 1 go 0 type=t:T{calls}\n"
                 )
             } else {
-                toy(n)
+                // From `n`, not drawn: one more draw would change every edit after it.
+                let import = (n + 1) % 6;
+                format!("{}import t:T{import}\nimport p{import} *\n", toy(n))
             };
             write(dir, &path, text);
         }
@@ -860,9 +862,15 @@ fn edit(random: &mut Random, dir: &Path, changed: &mut Vec<String>) -> bool {
     false
 }
 
-/// Whether two indexes hold the same files, with the same checksums and names called, and give
+/// Whether two indexes hold the same files, with the same checksums, names called and imports, and give
 /// the same callers of each type's method. Returns how many callers there were.
 fn same_calls(a: &mut Index, b: &mut Index, handle: &ReaderHandle, what: &str) -> usize {
+    // Every toy file but the first one written has both kinds of import.
+    let imports = "SELECT count(*) FROM links l JOIN blobs b ON b.blob_id = l.blob_id
+                   WHERE b.pack = 'toy' AND length(l.imports) = 8 AND length(l.packages) = 8";
+    let count = |sql| -> i64 { raw(a.folder()).query_row(sql, [], |r| r.get(0)).unwrap() };
+    let toys = "SELECT count(*) FROM blobs WHERE pack = 'toy' AND def_count = 1";
+    assert!(count(imports) >= count(toys) - 1, "{what}");
     let stored = |index: &Index| -> Vec<String> {
         let db = raw(index.folder());
         let mut rows = Vec::new();
@@ -870,6 +878,10 @@ fn same_calls(a: &mut Index, b: &mut Index, handle: &ReaderHandle, what: &str) -
             "SELECT hex(hash) || pack || ' ' || ck || ' ' || hex(call_names) FROM blobs ORDER BY 1",
             "SELECT hex(b.hash) || b.pack || ' calls ' || n.h
              FROM call_names n LEFT JOIN blobs b ON b.blob_id = n.blob_id ORDER BY 1",
+            // Its own checksum covers the stored file's id, which differs between the two.
+            "SELECT hex(b.hash) || b.pack || ' imports ' || hex(l.types) || ' ' || hex(l.imports)
+                    || ' ' || hex(l.packages) || ' ' || l.not_told
+             FROM links l LEFT JOIN blobs b ON b.blob_id = l.blob_id ORDER BY 1",
         ] {
             let mut stmt = db.prepare(sql).unwrap();
             let found = stmt.query_map([], |r| r.get::<_, String>(0)).unwrap();

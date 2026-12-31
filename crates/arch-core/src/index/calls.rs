@@ -712,7 +712,7 @@ mod tests {
     use super::*;
     use crate::extract::{DefinitionKind, FORMAT_VERSION, Visibility};
     use crate::index::query::counters::LOADS;
-    use crate::index::store::{self, BlobKey};
+    use crate::index::store::{self, BlobKey, PackKeys};
 
     /// A database holding `files` in list 1, and the ids of their stored files.
     fn stored(name: &str, files: &[FileExtraction]) -> (std::path::PathBuf, Connection, Vec<i64>) {
@@ -741,7 +741,7 @@ mod tests {
                     pack_version: 1,
                     format_version: FORMAT_VERSION,
                 };
-                let blob_id = store::insert(&conn, key, Ok(x), &CallNames::default()).unwrap();
+                let blob_id = store::insert(&conn, key, Ok(x), &PackKeys::default()).unwrap();
                 conn.execute(
                     "INSERT INTO ref_files(ref_id, path, blob_id) VALUES(1, ?1, ?2)",
                     params![format!("f{i:03}.toy"), blob_id],

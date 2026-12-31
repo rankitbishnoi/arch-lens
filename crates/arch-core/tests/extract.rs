@@ -16,8 +16,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use arch_core::extract::{
     self, BodyHash, CallSite, Definition, DefinitionKind, FileExtraction, FileOutcome, Import,
-    ImportKind, LanguagePack, PackError, PackRegistry, PackStamp, Problem, RegistryError, TypeRef,
-    Visibility, conformance, extract_entry, plan_source, run_in_memory,
+    ImportKind, ImportTarget, LanguagePack, PackError, PackRegistry, PackStamp, Problem,
+    RegistryError, TypeRef, Visibility, conformance, extract_entry, plan_source, run_in_memory,
 };
 use arch_core::git_reader::{GitReader, Origin, PathFilter, ReadLimits, ReaderHandle, Source};
 use support::toy::{FULL, OTHER, TOY, ToyPack};
@@ -375,7 +375,7 @@ fn output_digest_is_pinned_for_a_file_with_every_field() {
             &TOY,
             &[FULL.as_bytes(), b"boom\n", b"fn t:E#e e pub 1 e(a,b?\\c)\n"]
         ),
-        "38f60e698a4e3245"
+        "233dedecb028ff88"
     );
 }
 
@@ -429,8 +429,21 @@ impl LanguagePack for SeparatorPack {
                 .with_receiver_type(TypeRef::unresolved(text("type")))
                 .with_arguments(vec![Some(TypeRef::resolved(text("argument"))), None]),
         );
+        out.imports
+            .push(Import::new(text("whole"), ImportKind::Type, 1).wildcard());
         out.problems.push(Problem::new(text("problem")));
         Ok(out)
+    }
+    fn import_target(&self, _: &FileExtraction, import: &Import) -> Option<ImportTarget> {
+        let text = |field: &str| format!("{field}\\a\tb\nc,d?e");
+        Some(if import.wildcard {
+            ImportTarget::Namespace(text("imported"))
+        } else {
+            ImportTarget::Node {
+                id: text("imported"),
+                label: text("label"),
+            }
+        })
     }
 }
 
@@ -439,7 +452,7 @@ fn output_digest_escapes_every_text_field() {
     // Pinned: a field written without escaping its separators changes this digest.
     assert_eq!(
         conformance::output_digest(&SeparatorPack, &[b"ok", b"fail"]),
-        "ae501d853f6528ad"
+        "e25f0b8caa43b4ff"
     );
 }
 
@@ -471,6 +484,52 @@ fn output_digest_tells_no_value_from_an_empty_one() {
     let dash = conformance::output_digest(&NsPack(Some("-")), &[b""]);
     assert_ne!(none, empty);
     assert_ne!(none, dash);
+}
+
+/// A pack that differs from others only in what it says an import names.
+struct ImportPack(Option<ImportTarget>);
+
+impl LanguagePack for ImportPack {
+    fn name(&self) -> &'static str {
+        "imports"
+    }
+    fn version(&self) -> u32 {
+        1
+    }
+    fn extensions(&self) -> &'static [&'static str] {
+        &["imp"]
+    }
+    fn extract(&self, _: &[u8]) -> Result<FileExtraction, PackError> {
+        let mut out = FileExtraction::new();
+        out.imports.push(Import::new("a", ImportKind::Type, 0));
+        Ok(out)
+    }
+    fn import_target(&self, _: &FileExtraction, _: &Import) -> Option<ImportTarget> {
+        self.0.clone()
+    }
+}
+
+#[test]
+fn output_digest_covers_what_an_import_names() {
+    let node = |id: &str, label: &str| {
+        Some(ImportTarget::Node {
+            id: id.to_owned(),
+            label: label.to_owned(),
+        })
+    };
+    let targets = [
+        None,
+        node("a", "b"),
+        node("a", "c"),
+        node("a,b", ""),
+        Some(ImportTarget::Namespace("a".to_owned())),
+        Some(ImportTarget::Namespace(String::new())),
+    ];
+    let digests: std::collections::BTreeSet<String> = targets
+        .iter()
+        .map(|t| conformance::output_digest(&ImportPack(t.clone()), &[b""]))
+        .collect();
+    assert_eq!(digests.len(), targets.len());
 }
 
 // ---------------------------------------------------------------- registration by extension
