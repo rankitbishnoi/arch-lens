@@ -15,5 +15,14 @@ path = "src/main.rs"
 arch-core = { path = "../arch-core" }
 axum.workspace = true
 clap.workspace = true
+# Changes to files, from FSEvents and inotify.
+notify.workspace = true
 rust-embed.workspace = true
 tokio.workspace = true
+
+[dev-dependencies]
+arch-lang-java = { path = "../arch-lang-java" }
+
+# The processor time of the idle watcher.
+[target.'cfg(unix)'.dev-dependencies]
+rustix = { workspace = true, features = ["time"] }

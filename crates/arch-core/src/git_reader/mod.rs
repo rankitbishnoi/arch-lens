@@ -78,9 +78,12 @@
 //!   objects whose compressed data was padded to be far larger than their content;
 //! - the work of many line diffs together: the limits are for one file;
 //! - several large `.gitignore` files on one path, and untracked ones;
-//! - a walk of the working tree where git ignores case (`core.ignoreCase`), when the index holds
-//!   thousands of paths that differ only in case: gix compares each with all the others, so 50,000
-//!   take about 15 s for each walk, also to look up one file;
+//! - names chosen to collide in the hash table that gix makes of git's index where git ignores case.
+//!   Many are found, and gix then does not ignore case, but names chosen with that check in mind pass
+//!   it: 150,000 folders with 300,000 files took 12.5 s for each walk;
+//! - paths in git's index with thousands of folders in them, where git ignores case: gix hashes every
+//!   folder above a file from the start of the path, so one path 20,000 folders deep takes 1.5 s for
+//!   each walk;
 //! - the names gix's own walk of the working tree has queued before they are counted.
 //!
 //! # Line ranges
@@ -96,6 +99,7 @@ mod limits;
 mod lookup;
 mod paths;
 mod refs;
+mod spellings;
 mod tree;
 mod worktree;
 
@@ -107,7 +111,7 @@ pub use error::{Cause, Error, Oversized};
 pub use filter::PathFilter;
 pub use ids::{BlobId, CommitId};
 pub use limits::ReadLimits;
-pub use lookup::WatchPlan;
+pub use lookup::{TrackedFiles, WatchPlan};
 pub(crate) use paths::{Subtrees, folder_order};
 pub(crate) use refs::check_revision;
 pub(crate) use worktree::{MAX_PATH_BYTES, There, is_normal_relative_path};
@@ -403,6 +407,7 @@ impl GitReader {
             path: self.path.clone(),
             worktree_ok,
             limits: self.limits,
+            walk_index: std::cell::RefCell::new(None),
         }
     }
 }
@@ -488,6 +493,8 @@ pub struct ReaderHandle {
     path: PathBuf,
     worktree_ok: bool,
     limits: ReadLimits,
+    /// The index as the last walk used it.
+    walk_index: std::cell::RefCell<Option<spellings::WalkIndex>>,
 }
 
 impl std::fmt::Debug for ReaderHandle {
@@ -508,6 +515,12 @@ impl ReaderHandle {
     /// of the repository shares.
     pub fn common_dir(&self) -> &Path {
         self.repo.common_dir()
+    }
+
+    /// The git directory of this working tree, which holds its `HEAD`, `index` and `index.lock`.
+    /// In a linked worktree it is not the [common one](Self::common_dir).
+    pub fn git_dir(&self) -> &Path {
+        self.repo.git_dir()
     }
 
     /// Lists the files of `source` that pass `filter`, without their content.

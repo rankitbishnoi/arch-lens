@@ -86,6 +86,13 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+      # Last, because the limit is for the whole machine.
+      - name: Test the watcher where the system allows few watched folders
+        if: runner.os == 'Linux'
+        run: |
+          sudo sysctl -w fs.inotify.max_user_watches=128
+          make test-watch-limit
+
   msrv:
     name: msrv (1.95)
     runs-on: ubuntu-24.04

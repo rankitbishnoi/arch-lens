@@ -8,7 +8,7 @@
 # the UI ones below), so a local run and CI run the same commands.
 
 .NOTPARALLEL:
-.PHONY: all schema types ui ui-lint ui-typecheck check-types smoke fmt-check clippy build test msrv check-docs
+.PHONY: all schema types ui ui-lint ui-typecheck check-types smoke fmt-check clippy build test test-watch-limit msrv check-docs
 
 TARGET_DIR ?= $(or $(CARGO_TARGET_DIR),target)
 SCHEMA := $(abspath $(TARGET_DIR))/arch-schema.json
@@ -72,6 +72,11 @@ build:
 
 test:
 	cargo test --workspace --locked
+
+# What the watcher does when Linux allows too few watched folders. Lower the limit first, which is
+# for the whole machine: `sudo sysctl -w fs.inotify.max_user_watches=128`.
+test-watch-limit:
+	cargo test -p arch-cli --test watch_limit --locked -- --ignored --nocapture
 
 # The oldest Rust the workspace supports (`rust-version` in Cargo.toml). Needs that toolchain:
 # `rustup toolchain install 1.95 --profile minimal`.
