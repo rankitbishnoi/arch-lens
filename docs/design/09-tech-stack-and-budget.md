@@ -605,18 +605,19 @@ The store in `arch_core::index`, as the owner decided it on 2026-12-18 (decision
   of the canonical common git directory, so linked worktrees share one index. Folders are created
   with mode 0700, and a repository's folder that anyone else can read, write or enter is refused,
   since what is stored there is served as the repository's contents.
-- **Files:** `index-v4.current` holds the number of the live generation; `index-v4-g<N>.sqlite`
+- **Files:** `index-v5.current` holds the number of the live generation; `index-v5-g<N>.sqlite`
   (with its `-wal` and `-shm`) is generation N. Every call re-reads the pointer and moves to the
-  generation it names. A process holds a shared lock on `index-v4-g<N>.lock` while it has
-  generation N open, so a generation can be deleted only when no process has it. `v4` is the
+  generation it names. A process holds a shared lock on `index-v5-g<N>.lock` while it has
+  generation N open, so a generation can be deleted only when no process has it. `v5` is the
   version of the tables, so binaries with different versions never share a file. Version 2
   (2026-12-20) added the summary columns and list versions below; version 3 (2026-12-23) adds
   room for each call site's argument types, and whether other code, such as Lombok, may add members
-  to a type (extraction format 2); version 4 (2026-12-25) adds the names each file calls. The first run after an upgrade indexes
-  every file again, and `cache clean` leaves the older versions' files (`index-v3-*`, including
-  `index-v3.indexing.lock`, `index-v2-*` and `index-v1-*`), which can be deleted by hand once no older binary
+  to a type (extraction format 2); version 4 (2026-12-25) adds the names each file calls; version 5 (2026-12-30)
+  adds what each file imports. The first run after an upgrade indexes
+  every file again, and `cache clean` leaves the older versions' files (`index-v4-*`, including
+  `index-v4.indexing.lock`, `index-v3-*`, `index-v2-*` and `index-v1-*`), which can be deleted by hand once no older binary
   runs.
-- **One indexer:** an indexing run holds an exclusive lock on `index-v4.indexing.lock` from before its
+- **One indexer:** an indexing run holds an exclusive lock on `index-v5.indexing.lock` from before its
   first lookup to its last write; a second run waits, with no time limit, then finds the first
   one's results. The pointer is written only under that lock, so it never moves during a run, and
   a generation's file is created, with its tables checkpointed into it, before the pointer names
@@ -624,7 +625,8 @@ The store in `arch_core::index`, as the owner decided it on 2026-12-18 (decision
 - **Tables:** one row per (blob, pack, pack version, format version) holding the namespace,
   imports, call sites, problems or the pack's error in one encoded column, and the checksum,
   plus summary columns (type count, callable count, namespace) with a checksum of their own, so
-  a summary of a list reads one row per file and no definition rows;
+  a summary of a list reads one row per file and no definition rows, and stored in front of the
+  encoded column, which SQLite would otherwise read past;
   one row per definition, keyed by `blob_id << 24 | position`, with its parent stored as the
   parent's position in the file; indexes on id and label; one row per list, with a version that
   changes whenever its files or its commit change, and on every run of a working-tree list,
@@ -633,15 +635,21 @@ The store in `arch_core::index`, as the owner decided it on 2026-12-18 (decision
   FTS5 table (`prefix='2 3'`, contentless with delete) over each definition's id and label split
   into words; and one row per (name, file) for the names a file calls, each an xxh3-64 of the label
   its target has, sorted by name. The file's own row holds the same hashes, under its checksum. A
-  file that calls more than 4,096 names has one row that stands for every name.
-- **Checksum:** xxh3-64 over the blob row's fields (the blob id included) and every definition
-  row in order, each field with its length, seeded from the first 8 bytes of the blob id.
+  file that calls more than 4,096 names has one row that stands for every name. One row per file
+  version for joining imports, in a table of its own: an xxh3-64 of each type's id and label with the
+  position of its top-level type, the same hash for each type the file imports and one of the name of
+  each namespace it imports whole, each once, and how many imports the pack could not tell. A file
+  keeps at most 65,536 different imports; the rest count as not told.
+- **Checksum:** xxh3-64 over the blob row's fields (the blob id included), its row of imports and every
+  definition row in order, each field with its length, seeded from the first 8 bytes of the blob id.
   Checked the first time a connection reads the blob; a mismatch is reported as damage. It
   catches accidental damage, not a deliberate edit (it has no key), and it does not cover the
   file lists or the text-search table: a search hit is kept only if its checked definition has
   the words, but a damaged list row can point a path at the wrong stored file unnoticed. The
   summary columns' checksum covers the blob id, both counts and the namespace, and is checked on
-  every summary read; loading a whole file also checks that the summary agrees with its rows.
+  every summary read; loading a whole file also checks that the summary agrees with its rows. The
+  row of imports has a checksum of its own too, seeded from the stored file's row id, so a whole list
+  of them can be read alone.
 - **Transactions:** writes use `BEGIN IMMEDIATE` with a 5 s busy timeout, in WAL mode with
   `synchronous=NORMAL`; the indexing connection's page cache is 32 MiB, a query connection's
   8 MiB. Each query runs in one read transaction that ends before it returns. A search reads
@@ -718,8 +726,8 @@ The store in `arch_core::index`, as the owner decided it on 2026-12-18 (decision
   - **Who sees what:** the indexing run that found the damage carries on into the new
     generation; every other call returns `Rebuilt` once, and a query or `open` that finds
     damage while a run or check holds the lock returns `RebuildWaiting` instead of waiting.
-- **Background check (O9p):** `Index::check` runs `integrity_check` (in a read transaction)
-  then the FTS5 `integrity-check` command (its own `BEGIN IMMEDIATE`, tried twice, then skipped
+- **Background check (O9p):** `Index::check` runs `integrity_check` and compares the table of names
+  and the rows of imports with the stored files (in a read transaction), then the FTS5 `integrity-check` command (its own `BEGIN IMMEDIATE`, tried twice, then skipped
   and reported if another connection writes) while holding the indexing lock shared. Checks run
   side by side; an indexing run, and so its checkpoints, waits for a running check (2–3 s at 1M
   definitions, about 10 s at 5M, from the damaged-rows spike), and a check waits for a running
@@ -913,6 +921,27 @@ directory 146 / 357, the 5,000-file directory 188 / 270, members 78 / 92; warm p
 memory per cache entry. The benchmark checks each answer's box counts and prints what the cache
 holds; no run of it on a quiet machine yet. These figures predate the per-screen budget (64 MiB)
 and the tree budget (256 MiB).
+
+#### The first Level 1 on Java files (measured 2026-12-30)
+
+The toy corpus above stores almost no calls. A Java file stores about 4.7 KB of imports and calls, and
+until index version 5 the counts Level 1 needs came after them in the file's row, so SQLite read past
+them for every file. They now come first. Before and after, on spring-framework copied five times under
+other package names (46,530 files), with the settings of the shipped binary (`opt-level = "z"`), 30 samples
+each on a new connection and an empty cache, two runs of each in turn, load average 44 to 71:
+
+| | Before | After |
+|---|---|---|
+| First Level 1, p50 | 231 and 273 ms | 166 and 161 ms |
+| First Level 1, p90 | 317 and 457 ms | 219 and 220 ms |
+| Reading the counts alone, in SQLite, p50 | 137 ms | 41 ms |
+| Index on disk | 616.1 MB | 621.8 MB |
+| Indexing | 50 and 53 s | 49 and 57 s |
+
+The 5.7 MB more are the rows of what each file imports: 2.0 types and 9.4 different imports a file, at
+most 144. `crates/arch-lang-java/tests/level1_timed.rs` repeats it on any repository,
+except for the row that reads the counts alone. Not measured on a quiet
+machine or on Linux.
 
 ### Diffs
 

@@ -360,6 +360,31 @@ content on checkout (`text`, `eol`, `filter` such as LFS, `ident`, `working-tree
 affected files differ from the ref (the reader reports this so it can be shown), and under
 sparse checkout the files left out of the checkout read as deleted.
 
+### What a Java import names
+
+The pack tells it from the import's text alone, by the naming convention: the package ends where the
+first part with a capital letter starts, and without one only the last part is the class. The first
+part is always a package, since no class without a package can be imported.
+
+| Import | Names |
+|---|---|
+| `import a.B;` | The class `a.B` |
+| `import a.B.C;` | The member class `a.B$C` |
+| `import a.B.*;` | The class `a.B` |
+| `import static a.B.m;`, `import static a.B.*;` | The class `a.B`: `m` may be a field, several methods or a class, or be inherited |
+| `import a.*;` | The package `a`, which is not a class |
+
+An import whose class is not in the project, such as one of the JDK or a library, counts as outside it.
+A class and a nested class with the same ID (`Foo$Bar` and `Bar` in `Foo`) are told apart by their
+names. Imports of code that breaks the convention can name a class that is not there, and then count as
+outside too: a nested class of `a.small`, or any class in a package such as `a.Pkg.b`.
+
+Compared with the class javac finds (2026-12-30), in spring-framework, Spring Boot, Guava and Apache
+Commons Lang: all 128,690 imports that javac could resolve name the same class, 72,154 of them a class
+of the project. Javac could not resolve 83,553 more, because their library or source folder was missing, and
+1,375 in `package-info.java` files were not compared. The comparison is made by hand; a test
+checks that every import of the sample project names a class that is there.
+
 ### Java call edges, measured
 
 Every call of three projects was compared with the target javac picks (2026-12-24, on the pack's

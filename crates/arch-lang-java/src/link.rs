@@ -7,7 +7,7 @@ use std::rc::Rc;
 
 use arch_core::extract::{
     CallLabel, CallLinker, CallSite, CallTarget, Definition, DefinitionKind, FileExtraction,
-    ImportKind, Stop, Symbol, Symbols,
+    Import, ImportKind, ImportTarget, Stop, Symbol, Symbols,
 };
 
 use crate::limits::LIMITS;
@@ -208,17 +208,7 @@ impl<'a> Linker<'a> {
         if name.ends_with(']') {
             return Ok(None);
         }
-        // By convention the package ends where the first part with a capital letter starts.
-        // Without one, only the last part is the type.
-        let mut at = 0usize;
-        for part in name.split('.') {
-            let after = at.saturating_add(part.len()).saturating_add(1);
-            if part.starts_with(char::is_uppercase) || after > name.len() {
-                break;
-            }
-            at = after;
-        }
-        let (Some(written), Some(ty)) = (name.get(..at), name.get(at..)) else {
+        let Some((written, ty)) = name.split_at_checked(type_start(name)) else {
             return Ok(None);
         };
         let (package, dot) = match written {
@@ -235,7 +225,7 @@ impl<'a> Linker<'a> {
             return Ok(None);
         }
         symbols.spend(len)?;
-        Ok(Some(format!("java:{package}{dot}{}", ty.replace('.', "$"))))
+        Ok(Some(type_id(package, dot, ty)))
     }
 
     /// The type with id `id` and label `label` that other files declare, if any does.
@@ -565,6 +555,55 @@ pub(crate) fn call_labels(file: &FileExtraction) -> Vec<Option<Cow<'_, str>>> {
             Some(Cow::Borrowed(name))
         })
         .collect()
+}
+
+/// Where the type starts in a dotted name: by convention the package ends where the first part
+/// with a capital letter starts. Without one, only the last part is the type.
+fn type_start(name: &str) -> usize {
+    let mut at = 0usize;
+    for part in name.split('.') {
+        let after = at.saturating_add(part.len()).saturating_add(1);
+        if part.starts_with(char::is_uppercase) || after > name.len() {
+            break;
+        }
+        at = after;
+    }
+    at
+}
+
+/// The id of type `ty`, written with the types around it, in `package`.
+fn type_id(package: &str, dot: &str, ty: &str) -> String {
+    format!("java:{package}{dot}{}", ty.replace('.', "$"))
+}
+
+/// What an import names: the rules under "Imports" in the crate docs.
+pub(crate) fn import_target(import: &Import) -> Option<ImportTarget> {
+    let target = import.target.as_str();
+    let name = match (import.kind, import.wildcard) {
+        // The member can be a field, several methods or a type, or be inherited, so the class it is
+        // imported from is what the import names.
+        (ImportKind::StaticMember, false) => target.rsplit_once('.')?.0,
+        (ImportKind::Type, true)
+            if !target
+                .split('.')
+                .skip(1)
+                .any(|part| part.starts_with(char::is_uppercase)) =>
+        {
+            return Some(ImportTarget::Namespace(target.to_owned()));
+        }
+        _ => target,
+    };
+    // No class of the unnamed package can be imported, so the first part is a package, capital
+    // letter or not.
+    let first = name.find('.')?.saturating_add(1);
+    let start = first.saturating_add(type_start(name.get(first..)?));
+    let (package, ty) = name.split_at_checked(start)?;
+    let id = type_id(package, "", ty);
+    // No type has a longer id.
+    (id.len() <= LIMITS.id_bytes).then(|| ImportTarget::Node {
+        id,
+        label: last(name).to_owned(),
+    })
 }
 
 fn is_constructor(call: &CallSite) -> bool {

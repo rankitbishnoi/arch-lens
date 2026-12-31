@@ -62,6 +62,24 @@
 //! Every import that parsed, as written (`java.util.List`, `java.util` for `java.util.*`),
 //! `import static` as a member import, with its 0-based line.
 //!
+//! What an import names is told by its text alone, by the naming convention: the package ends
+//! where the first part with a capital letter starts, and without one only the last part is the
+//! type. The first part is always a package, since no class without a package can be imported.
+//!
+//! | Import | Names |
+//! |---|---|
+//! | `import a.B;` | The type `a.B` |
+//! | `import a.B.C;` | The member type `a.B$C` |
+//! | `import a.B.*;` | The type `a.B` |
+//! | `import static a.B.m;`, `import static a.B.*;` | The type `a.B`, also when it inherits `m` or `m` is a type |
+//! | `import a.*;` | The package `a` |
+//!
+//! `Foo.Bar` never names a top-level class called `Foo$Bar`, nor the other way round. Code that breaks the
+//! convention can be read wrongly: a member type of a class whose name starts with a small letter,
+//! and anything in a package with a capital letter in front of a part of its name after the first. Such an import
+//! names a type that is not there, so it counts as outside the project. A name over the limit for one
+//! ID names nothing, and neither does one without a package.
+//!
 //! # Calls
 //!
 //! A call site is a method invocation, `new T(..)` (with or without a class body), `this(..)` or
@@ -281,7 +299,9 @@ mod walk;
 
 use std::borrow::Cow;
 
-use arch_core::extract::{CallLinker, FileExtraction, LanguagePack, PackError};
+use arch_core::extract::{
+    CallLinker, FileExtraction, Import, ImportTarget, LanguagePack, PackError,
+};
 
 /// The Java language pack: `.java` files, by tree-sitter-java.
 #[derive(Debug, Clone, Copy, Default)]
@@ -291,7 +311,7 @@ impl JavaPack {
     /// The pack's version. It changes whenever its output for the same bytes can change: with a
     /// limit, and with any upgrade of `tree-sitter` or `tree-sitter-java`, since the parse limit
     /// counts their steps.
-    pub const VERSION: u32 = 4;
+    pub const VERSION: u32 = 5;
 
     /// The Java pack.
     pub fn new() -> Self {
@@ -322,5 +342,9 @@ impl LanguagePack for JavaPack {
 
     fn call_labels<'a>(&self, file: &'a FileExtraction) -> Vec<Option<Cow<'a, str>>> {
         link::call_labels(file)
+    }
+
+    fn import_target(&self, _: &FileExtraction, import: &Import) -> Option<ImportTarget> {
+        link::import_target(import)
     }
 }

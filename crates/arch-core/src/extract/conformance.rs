@@ -6,7 +6,8 @@ use std::fmt::Write as _;
 
 use super::registry::extract_with;
 use super::{
-    BodyHash, Definition, DefinitionKind, FileExtraction, LanguagePack, TypeRef, Visibility,
+    BodyHash, Definition, DefinitionKind, FileExtraction, ImportTarget, LanguagePack, TypeRef,
+    Visibility,
 };
 
 /// Extracts `bytes` twice and panics if the two results differ, after core's checks.
@@ -20,7 +21,8 @@ pub fn assert_deterministic(pack: &dyn LanguagePack, bytes: &[u8]) {
     );
 }
 
-/// A short, stable digest of what `pack` returns for each input, after core's checks.
+/// A short, stable digest of what `pack` returns for each input, after core's checks, with what
+/// it says each import names.
 ///
 /// Pin it in the pack's tests next to the pack's version, over a fixture that exercises the
 /// pack. When the output changes, the digest changes: raise the version, then update the pinned
@@ -30,7 +32,7 @@ pub fn output_digest(pack: &dyn LanguagePack, inputs: &[&[u8]]) -> String {
     for (i, bytes) in inputs.iter().enumerate() {
         let _ = writeln!(text, "input {i}");
         match extract_with(pack, bytes) {
-            Ok(x) => write_extraction(&mut text, &x),
+            Ok(x) => write_extraction(&mut text, pack, &x),
             Err(e) => {
                 let _ = writeln!(text, "error\t{}\t{}", opt(e.line), esc(&e.message));
             }
@@ -39,15 +41,20 @@ pub fn output_digest(pack: &dyn LanguagePack, inputs: &[&[u8]]) -> String {
     BodyHash::of(text.as_bytes()).to_string()
 }
 
-fn write_extraction(text: &mut String, x: &FileExtraction) {
+fn write_extraction(text: &mut String, pack: &dyn LanguagePack, x: &FileExtraction) {
     let _ = writeln!(text, "namespace\t{}", some(x.namespace.as_deref()));
     for d in &x.definitions {
         write_definition(text, d);
     }
     for i in &x.imports {
+        let target = match pack.import_target(x, i) {
+            None => "-".to_owned(),
+            Some(ImportTarget::Node { id, label }) => format!("node={},{}", esc(&id), esc(&label)),
+            Some(ImportTarget::Namespace(name)) => format!("namespace={}", esc(&name)),
+        };
         let _ = writeln!(
             text,
-            "import\t{}\t{}\t{:?}\t{}\t{}",
+            "import\t{}\t{}\t{:?}\t{}\t{}\t{target}",
             esc(&i.target),
             some(i.binds.as_deref()),
             i.kind,

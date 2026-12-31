@@ -227,8 +227,7 @@ pub(crate) fn held_extensions(
 mod tests {
     use super::*;
     use crate::extract::{Definition, DefinitionKind, FileExtraction, Visibility};
-    use crate::index::call_names::CallNames;
-    use crate::index::store::{self, BlobKey};
+    use crate::index::store::{self, BlobKey, PackKeys};
 
     /// Two lists, `base` and `compare`, that hold `a.toy` with the same content stored by two
     /// pack versions, and `b.toy` with other content.
@@ -256,7 +255,7 @@ mod tests {
                 pack_version,
                 format_version: 1,
             };
-            store::insert(&conn, key, Ok(&x), &CallNames::default()).unwrap()
+            store::insert(&conn, key, Ok(&x), &PackKeys::default()).unwrap()
         };
         let rows = [
             (1, "a.toy", store(1, 1, "t:A")),

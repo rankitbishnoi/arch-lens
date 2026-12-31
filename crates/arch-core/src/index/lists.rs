@@ -11,7 +11,9 @@ use super::call_names::CallNames;
 use super::encode::Bad;
 use super::parallel::FILES_PER_COMMIT;
 use super::schema::POSITION_BITS;
-use super::store::{BLOB_BYTES, NAME_BYTES, OVERFLOW_AT, OVERFLOW_BYTES, ROW_BYTES, TEXT_FACTOR};
+use super::store::{
+    BLOB_BYTES, LINK_BYTES, NAME_BYTES, OVERFLOW_AT, OVERFLOW_BYTES, ROW_BYTES, TEXT_FACTOR,
+};
 use super::wal::Wal;
 use super::{IndexError, Reporter};
 
@@ -554,7 +556,9 @@ fn fill_unused(conn: &Connection, among: Option<&[i64]>) -> Result<(), IndexErro
     };
     conn.execute(
         &format!("INSERT INTO temp.unused
-         SELECT b.blob_id, ?1 + length(b.extras) + length(b.call_names) / ?7 * (?8 + ?7) + coalesce(length(CAST(b.namespace AS BLOB)), 0) + coalesce((
+         SELECT b.blob_id, ?1 + length(b.extras) + length(b.call_names) / ?7 * (?8 + ?7) + coalesce(length(CAST(b.namespace AS BLOB)), 0)
+              + ?9 + coalesce((SELECT length(l.types) + length(l.imports) + length(l.packages)
+                               FROM links l WHERE l.blob_id = b.blob_id), 0) + coalesce((
              SELECT sum((length(CAST(d.id AS BLOB)) + length(CAST(d.label AS BLOB)) + length(CAST(d.signature AS BLOB))
                          + length(CAST(d.pack_kind AS BLOB)) + length(CAST(d.visibility_text AS BLOB))
                          + length(d.supertypes)) * ?2 / ?3 + ?4
@@ -571,14 +575,15 @@ fn fill_unused(conn: &Connection, among: Option<&[i64]>) -> Result<(), IndexErro
             OVERFLOW_AT as i64,
             OVERFLOW_BYTES as i64,
             CallNames::ENTRY as i64,
-            NAME_BYTES as i64
+            NAME_BYTES as i64,
+            LINK_BYTES as i64
         ],
     )?;
     Ok(())
 }
 
 /// Deletes every stored file that no list uses, or only those `among` some, with its definitions,
-/// their text-search rows and the names it calls, in commits of at most `commit_bytes` of
+/// their text-search rows, the names it calls and what it imports, in commits of at most `commit_bytes` of
 /// estimated WAL or 256 files, in blob-id order;
 /// a file heavier than the cap goes alone. Returns how many were deleted.
 pub(crate) fn delete_unused(
@@ -623,6 +628,7 @@ pub(crate) fn delete_unused(
             let mut list = tx.prepare_cached("SELECT call_names FROM blobs WHERE blob_id = ?1")?;
             let mut name =
                 tx.prepare_cached("DELETE FROM call_names WHERE h = ?1 AND blob_id = ?2")?;
+            let mut links = tx.prepare_cached("DELETE FROM links WHERE blob_id = ?1")?;
             let mut blob = tx.prepare_cached("DELETE FROM blobs WHERE blob_id = ?1")?;
             for &id in &ids {
                 let (low, high) = (id << POSITION_BITS, (id + 1) << POSITION_BITS);
@@ -636,6 +642,7 @@ pub(crate) fn delete_unused(
                 for h in names.rows() {
                     name.execute(params![h, id])?;
                 }
+                links.execute([id])?;
                 blob.execute([id])?;
             }
             Ok(())
@@ -653,8 +660,11 @@ pub(crate) fn delete_unused(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::extract::{Definition, DefinitionKind, FORMAT_VERSION, FileExtraction, Visibility};
-    use crate::index::store::{self, BlobKey};
+    use crate::extract::{
+        Definition, DefinitionKind, FORMAT_VERSION, FileExtraction, PackError, Visibility,
+    };
+    use crate::index::links::{ImportKeys, tests::imports};
+    use crate::index::store::{self, BlobKey, PackKeys};
 
     #[test]
     fn delete_weight_counts_bytes_as_the_insert_estimate_does() {
@@ -686,20 +696,58 @@ mod tests {
             format_version: FORMAT_VERSION,
         };
         let names: Vec<u8> = (1..=300i64).flat_map(i64::to_le_bytes).collect();
-        let names = CallNames::decode(&names).unwrap();
-        store::insert(&conn, key, Ok(&x), &names).unwrap();
+        let keys = PackKeys {
+            names: CallNames::decode(&names).unwrap(),
+            imports: imports(500),
+        };
+        store::insert(&conn, key, Ok(&x), &keys).unwrap();
         fill_unused(&conn, None).unwrap();
         let weight: i64 = conn
             .query_row("SELECT weight FROM temp.unused", [], |r| r.get(0))
             .unwrap();
-        let estimate = store::wal_estimate(Ok(&x), &names) as i64;
-        // Each name counts as a page and its hash.
-        let without = store::wal_estimate(Ok(&x), &CallNames::default()) as i64;
-        assert_eq!(estimate - without, 300 * (4096 + 8));
+        let estimate = store::wal_estimate(Ok(&x), &keys) as i64;
+        // Each name counts as a page and its hash, each import as its hash.
+        let mut without = keys.clone();
+        without.names = CallNames::default();
+        let no_names = store::wal_estimate(Ok(&x), &without) as i64;
+        assert_eq!(estimate - no_names, 300 * (4096 + 8));
+        without.imports = ImportKeys::default();
+        let neither = store::wal_estimate(Ok(&x), &without) as i64;
+        assert_eq!(no_names - neither, 500 * 8);
         // The stored extras are a few bytes the estimate does not count.
         assert!(
             (weight - estimate).abs() <= 64,
             "delete weight {weight}, insert estimate {estimate}"
+        );
+        let weigh = |hash: u8, outcome: Result<&FileExtraction, &PackError>| {
+            let hash = [hash; 20];
+            let key = BlobKey { hash: &hash, ..key };
+            let keys = PackKeys::default();
+            let id = store::insert(&conn, key, outcome, &keys).unwrap();
+            fill_unused(&conn, Some(&[id])).unwrap();
+            let weight: i64 = conn
+                .query_row("SELECT weight FROM temp.unused", [], |r| r.get(0))
+                .unwrap();
+            (weight, store::wal_estimate(outcome, &keys) as i64)
+        };
+        // A file its pack failed on has the same two rows.
+        let (weight, estimate) = weigh(4, Err(&PackError::new("boom")));
+        assert!((weight - estimate).abs() <= 64, "{weight}, {estimate}");
+        // A type adds its key to what a callable takes.
+        let many = |kind| {
+            let mut x = FileExtraction::new();
+            for n in 0..100 {
+                let id = format!("t:{n}");
+                let d = Definition::new(id, kind, "k", "L", 0..1, "s", Visibility::Public);
+                x.definitions.push(d);
+            }
+            x
+        };
+        let types = weigh(5, Ok(&many(DefinitionKind::Type)));
+        let callables = weigh(6, Ok(&many(DefinitionKind::Callable)));
+        assert_eq!(
+            (types.0 - callables.0, types.1 - callables.1),
+            (1_200, 1_200)
         );
         drop(conn);
         std::fs::remove_dir_all(&dir).unwrap();

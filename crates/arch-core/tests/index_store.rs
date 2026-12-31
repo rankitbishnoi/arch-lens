@@ -778,3 +778,116 @@ fn list_version_counter_never_goes_back() {
     assert!(report.rebuilt, "{report:?}");
     assert_eq!(list_version(&at, MAIN), 1);
 }
+
+/// The hash an import and the type it names are stored under.
+fn node_hash(id: &str, label: &str) -> u64 {
+    let mut bytes = Vec::new();
+    for text in [id, label] {
+        bytes.extend_from_slice(&(text.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(text.as_bytes());
+    }
+    xxhash_rust::xxh3::xxh3_64(&bytes)
+}
+
+/// What is stored of the file at `path` for joining imports: its types with the position of their
+/// top-level types, the types and the namespaces it imports, and the imports not told.
+type Stored = (Vec<(u64, u32)>, Vec<u64>, Vec<u64>, i64);
+
+fn links(at: &std::path::Path, path: &str) -> Stored {
+    let hashes = |bytes: Vec<u8>| -> Vec<u64> {
+        let (keys, rest) = bytes.as_chunks::<8>();
+        assert!(rest.is_empty());
+        keys.iter().map(|k| u64::from_le_bytes(*k)).collect()
+    };
+    raw(at)
+        .query_row(
+            "SELECT DISTINCT l.types, l.imports, l.packages, l.not_told
+             FROM links l JOIN ref_files f ON f.blob_id = l.blob_id WHERE f.path = ?1",
+            [path],
+            |r| {
+                let types: Vec<u8> = r.get(0)?;
+                let (types, rest) = types.as_chunks::<12>();
+                assert!(rest.is_empty());
+                let types = types.iter().map(|t| {
+                    let (hash, top) = t.split_at(8);
+                    let hash = u64::from_le_bytes(hash.try_into().unwrap());
+                    (hash, u32::from_le_bytes(top.try_into().unwrap()))
+                });
+                let types = types.collect();
+                Ok((types, hashes(r.get(1)?), hashes(r.get(2)?), r.get(3)?))
+            },
+        )
+        .unwrap()
+}
+
+#[test]
+fn what_a_file_imports_is_stored_with_it() {
+    let dir = init("index-links");
+    write(
+        &dir,
+        "a.toy",
+        "type t:p.A A pub 9\nfn t:p.A#m m pub 8 m() parent=t:p.A\n\
+         type t:p.A$1L L pub 7 parent=t:p.A#m\ntype t:p.B B pub 6\n",
+    );
+    write(
+        &dir,
+        "b.toy",
+        "import t:p.A\nimport t:p.A.m static\nimport p *\nimport ?x\nimport ?x\nimport t:p.B\n",
+    );
+    // A pack that says nothing about imports.
+    write(&dir, "c.lnk", "import t:p.A\nimport p *\n");
+    // Its pack fails, so nothing it imports is known.
+    write(&dir, "bad.toy", "import t:p.A\nboom\n");
+    commit_all(&dir, "base");
+    let at = folder("index-links");
+    let mut packs = registry();
+    packs
+        .register(Box::new(support::link::LinkPack(1)))
+        .unwrap();
+    let mut idx = Index::open(&at).unwrap();
+    index_with(&mut idx, &open(&dir), &branch("main"), &packs);
+
+    let (a, b) = (node_hash("t:p.A", "A"), node_hash("t:p.B", "B"));
+    let local = node_hash("t:p.A$1L", "L");
+    let types = vec![(a, 0), (local, 0), (b, 3)];
+    assert_eq!(links(&at, "a.toy"), (types, vec![], vec![], 0));
+    let mut imports = vec![a, b];
+    imports.sort_unstable();
+    let package = xxhash_rust::xxh3::xxh3_64(b"p");
+    let expected = (vec![], imports, vec![package], 2);
+    assert_eq!(links(&at, "b.toy"), expected);
+    assert_eq!(links(&at, "c.lnk"), (vec![], vec![], vec![], 2));
+    assert_eq!(links(&at, "bad.toy"), (vec![], vec![], vec![], 0));
+    assert_eq!(count(&at, "links"), 4);
+
+    // A second list shares the rows, and a row goes when the last list lets go of its file.
+    git(&dir, &["branch", "other"]);
+    index_with(&mut idx, &open(&dir), &branch("other"), &packs);
+    assert_eq!(count(&at, "links"), 4);
+    git(&dir, &["rm", "-q", "b.toy", "c.lnk"]);
+    commit_all(&dir, "fewer");
+    index_with(&mut idx, &open(&dir), &branch("main"), &packs);
+    assert_eq!(count(&at, "links"), 4);
+    assert!(idx.drop_list("refs/heads/other").unwrap());
+    assert_eq!((count(&at, "links"), count(&at, "blobs")), (2, 2));
+}
+
+#[test]
+fn a_summary_is_stored_before_the_long_columns() {
+    // SQLite reads past a long column to reach those after it.
+    let dir = init("index-column-order");
+    commit_all(&dir, "base");
+    let at = folder("column-order");
+    index(&mut Index::open(&at).unwrap(), &open(&dir), &branch("main"));
+    let columns: Vec<String> = raw(&at)
+        .prepare("SELECT name FROM pragma_table_info('blobs') ORDER BY cid")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let place = |name: &str| columns.iter().position(|c| c == name).unwrap();
+    for read in ["hash", "types", "callables", "namespace", "sck"] {
+        assert!(place(read) < place("extras") && place(read) < place("call_names"));
+    }
+}

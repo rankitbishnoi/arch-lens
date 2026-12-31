@@ -753,7 +753,6 @@ pub(crate) mod counters {
 mod tests {
     use super::counters::LOADS;
     use super::*;
-    use crate::index::call_names::CallNames;
 
     /// The plan's steps for `sql`, one `detail` line each.
     fn plan(conn: &Connection, sql: &str) -> Vec<String> {
@@ -802,7 +801,7 @@ mod tests {
     /// A stored file of a type with a nested type and two callables, listed as `a.toy`.
     fn narrow_fixture(name: &str) -> (std::path::PathBuf, Connection, i64) {
         use crate::extract::{FORMAT_VERSION, Visibility};
-        use crate::index::store::BlobKey;
+        use crate::index::store::{BlobKey, PackKeys};
         let dir =
             std::env::temp_dir().join(format!("arch-core-narrow-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -830,7 +829,7 @@ mod tests {
             pack_version: 1,
             format_version: FORMAT_VERSION,
         };
-        let blob_id = store::insert(&conn, key, Ok(&x), &CallNames::default()).unwrap();
+        let blob_id = store::insert(&conn, key, Ok(&x), &PackKeys::default()).unwrap();
         (dir, conn, blob_id)
     }
 
@@ -905,7 +904,7 @@ mod tests {
     #[test]
     fn a_query_keeps_at_most_64_stored_files_decoded() {
         use crate::extract::{FORMAT_VERSION, FileExtraction};
-        use crate::index::store::BlobKey;
+        use crate::index::store::{BlobKey, PackKeys};
 
         let dir =
             std::env::temp_dir().join(format!("arch-core-index-loaded-{}", std::process::id()));
@@ -923,7 +922,7 @@ mod tests {
                     pack_version: 1,
                     format_version: FORMAT_VERSION,
                 };
-                store::insert(&conn, key, Ok(&x), &CallNames::default()).unwrap()
+                store::insert(&conn, key, Ok(&x), &PackKeys::default()).unwrap()
             })
             .collect();
         let mut checked = Checked::default();
@@ -947,7 +946,7 @@ mod tests {
         use crate::extract::{
             Definition, DefinitionKind, FORMAT_VERSION, FileExtraction, Visibility,
         };
-        use crate::index::store::BlobKey;
+        use crate::index::store::{BlobKey, PackKeys};
 
         const FILES: usize = 80;
         const IDS: usize = 50;
@@ -986,7 +985,7 @@ mod tests {
                 pack_version: 1,
                 format_version: FORMAT_VERSION,
             };
-            let blob_id = store::insert(&conn, key, Ok(&x), &CallNames::default()).unwrap();
+            let blob_id = store::insert(&conn, key, Ok(&x), &PackKeys::default()).unwrap();
             conn.execute(
                 "INSERT INTO ref_files(ref_id, path, blob_id) VALUES(1, ?1, ?2)",
                 params![format!("f{file:02}.toy"), blob_id],

@@ -23,6 +23,8 @@ pub(crate) const POSITION_BITS: u32 = 24;
 /// The most definitions one file may store. A file with more is stored as a pack failure.
 pub(crate) const MAX_DEFINITIONS: usize = 1 << POSITION_BITS;
 
+/// In `blobs`, what a summary of a list reads comes before `extras`: SQLite reads past a long column
+/// to reach what follows it.
 const TABLES: &str = "
 CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE blobs(
@@ -32,12 +34,12 @@ CREATE TABLE blobs(
     pack_version INTEGER NOT NULL,
     format_version INTEGER NOT NULL,
     def_count INTEGER NOT NULL,
-    extras BLOB NOT NULL,
-    ck INTEGER NOT NULL,
     types INTEGER NOT NULL,
     callables INTEGER NOT NULL,
     namespace TEXT,
     sck INTEGER NOT NULL,
+    ck INTEGER NOT NULL,
+    extras BLOB NOT NULL,
     call_names BLOB NOT NULL,
     UNIQUE(hash, pack, pack_version, format_version)
 );
@@ -62,6 +64,14 @@ CREATE TABLE call_names(
     blob_id INTEGER NOT NULL,
     PRIMARY KEY(h, blob_id)
 ) WITHOUT ROWID;
+CREATE TABLE links(
+    blob_id INTEGER PRIMARY KEY,
+    types BLOB NOT NULL,
+    imports BLOB NOT NULL,
+    packages BLOB NOT NULL,
+    not_told INTEGER NOT NULL,
+    lck INTEGER NOT NULL
+);
 CREATE INDEX defs_id ON defs(id);
 CREATE INDEX defs_label ON defs(label);
 CREATE TABLE refs(
@@ -194,6 +204,7 @@ fn check_columns(conn: &Connection, path: &Path) -> Result<(), IndexError> {
         "SELECT generated_members FROM defs LIMIT 0",
         "SELECT call_names FROM blobs LIMIT 0",
         "SELECT h, blob_id FROM call_names LIMIT 0",
+        "SELECT blob_id, types, imports, packages, not_told, lck FROM links LIMIT 0",
     ] {
         match conn.prepare(probe) {
             Ok(_) => {}

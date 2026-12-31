@@ -6,12 +6,15 @@ use std::collections::{HashMap, HashSet};
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OptionalExtension as _, params};
 
-use crate::extract::{BodyHash, Definition, DefinitionKind, FileExtraction, PackError, Visibility};
+use crate::extract::{
+    BodyHash, Definition, DefinitionKind, FileExtraction, LanguagePack, PackError, Visibility,
+};
 
 use super::call_names::CallNames;
 use super::encode::{
     Bad, Extras, MAX_ARGUMENTS, Writer, checksum, decode_supertypes, encode_supertypes,
 };
+use super::links::{self, Declared, ImportKeys, Links, type_keys};
 use super::schema::{MAX_DEFINITIONS, POSITION_BITS};
 use super::{IndexError, StoredOutcome, tokens};
 
@@ -26,6 +29,24 @@ pub(crate) struct BlobKey<'a> {
     pub(crate) pack: &'a str,
     pub(crate) pack_version: u32,
     pub(crate) format_version: u32,
+}
+
+/// What a file's pack says about it besides the extraction, stored with it.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct PackKeys {
+    /// The names it calls.
+    pub(crate) names: CallNames,
+    /// What it imports.
+    pub(crate) imports: ImportKeys,
+}
+
+impl PackKeys {
+    pub(crate) fn of(pack: &dyn LanguagePack, file: &FileExtraction) -> Self {
+        PackKeys {
+            names: CallNames::of(pack, file),
+            imports: ImportKeys::of(pack, file),
+        }
+    }
 }
 
 /// The id of the blob row stored under `key`, if there is one.
@@ -61,6 +82,10 @@ pub(crate) const BLOB_BYTES: u64 = 4096;
 /// full page writes four; pages are seldom full, so commits are not sized by that.
 pub(crate) const NAME_BYTES: u64 = 4096;
 
+/// WAL bytes for a file's row of types and imports on top of its keys: one page. New rows go at the
+/// end of the table and share pages; deleted ones can each be on a page of its own.
+pub(crate) const LINK_BYTES: u64 = 4096;
+
 /// An id or label at least this long no longer fits in its index's page with its key, and
 /// SQLite moves the rest to an overflow page of its own: about 4 KiB of WAL more per entry.
 pub(crate) const OVERFLOW_AT: u64 = 900;
@@ -90,10 +115,10 @@ fn overflow(len: u64) -> u64 {
 /// a moment (the names it calls add about 64 MiB at most, see [`MAX_NAMES`](super::call_names::MAX_NAMES)): 60,000 definitions with spread names wrote 50 MiB when stored and 174 MiB when
 /// deleted, in an index of a million definitions, and both grow with the index. A cap on
 /// definitions per file, not built yet, closes this.
-pub(crate) fn wal_estimate(outcome: Result<&FileExtraction, &PackError>, names: &CallNames) -> u64 {
+pub(crate) fn wal_estimate(outcome: Result<&FileExtraction, &PackError>, keys: &PackKeys) -> u64 {
     let x = match outcome {
         Ok(x) => x,
-        Err(e) => return BLOB_BYTES + e.message.len() as u64,
+        Err(e) => return BLOB_BYTES + LINK_BYTES + e.message.len() as u64,
     };
     let mut text = 0u64;
     let mut overflows = 0u64;
@@ -127,12 +152,17 @@ pub(crate) fn wal_estimate(outcome: Result<&FileExtraction, &PackError>, names: 
     for p in &x.problems {
         extras += p.message.len() as u64 + 24;
     }
+    let types = x.definitions.iter();
+    let types = types.filter(|d| d.kind == DefinitionKind::Type).count();
+    let links = types * links::TYPE_BYTES + keys.imports.len() * links::IMPORT_BYTES;
     BLOB_BYTES
+        + LINK_BYTES
+        + links as u64
         + extras
         + text * TEXT_FACTOR.0 / TEXT_FACTOR.1
         + overflows
         + x.definitions.len() as u64 * ROW_BYTES
-        + names.rows().len() as u64 * (NAME_BYTES + CallNames::ENTRY as u64)
+        + keys.names.rows().len() as u64 * (NAME_BYTES + CallNames::ENTRY as u64)
 }
 
 /// One definition row, as stored.
@@ -152,13 +182,14 @@ struct Row<'a> {
     generated_members: i64,
 }
 
-/// The bytes the checksum covers: the blob row's fields, then every definition row in order,
+/// The bytes the checksum covers: the blob row's fields, its row of types and imports, then every definition row in order,
 /// each field with its length.
 fn checksum_bytes<'a>(
     key: BlobKey<'_>,
     def_count: i64,
     extras: &[u8],
     names: &[u8],
+    links: &Links<'_>,
     rows: impl Iterator<Item = Row<'a>>,
 ) -> Vec<u8> {
     let mut w = Writer::default();
@@ -169,6 +200,7 @@ fn checksum_bytes<'a>(
     w.0.extend_from_slice(&def_count.to_le_bytes());
     w.bytes(extras);
     w.bytes(names);
+    links.write(&mut w);
     for row in rows {
         w.bytes(row.id);
         w.0.extend_from_slice(&row.kind.to_le_bytes());
@@ -286,24 +318,24 @@ fn few_arguments(x: &FileExtraction) -> Result<(), PackError> {
     Ok(())
 }
 
-/// Stores one file's result under `key`, with the names it calls, and returns the blob row's id. When another run stored
+/// Stores one file's result under `key`, with what its pack says of it, and returns the blob row's id. When another run stored
 /// the same key first, its row is kept and its id returned.
 pub(crate) fn insert(
     conn: &Connection,
     key: BlobKey<'_>,
     outcome: Result<&FileExtraction, &PackError>,
-    names: &CallNames,
+    keys: &PackKeys,
 ) -> Result<i64, IndexError> {
     let empty: &[Definition] = &[];
-    let none = CallNames::default();
-    let (definitions, parents, extras, namespace, names) = match outcome {
+    let none = PackKeys::default();
+    let (definitions, parents, extras, namespace, keys) = match outcome {
         Ok(x) => match few_arguments(x).and_then(|()| positions(&x.definitions)) {
             Ok(parents) => (
                 &x.definitions[..],
                 parents,
                 Extras::of(x),
                 x.namespace.as_deref(),
-                names,
+                keys,
             ),
             Err(e) => (empty, Vec::new(), Extras::Failed(e), None, &none),
         },
@@ -312,7 +344,26 @@ pub(crate) fn insert(
     let counts = Counts::of(definitions, namespace);
     let sck = summary_checksum(key.hash, counts);
     let extras = extras.encode();
+    let names = &keys.names;
     let name_list = names.encode();
+    let types = type_keys(
+        definitions
+            .iter()
+            .zip(&parents)
+            .map(|(d, parent)| Declared {
+                id: d.id.as_bytes(),
+                label: d.label.as_bytes(),
+                is_type: d.kind == DefinitionKind::Type,
+                parent: *parent,
+            }),
+    );
+    let (imports, packages, not_told) = links::encode(&keys.imports);
+    let links = Links {
+        types: &types,
+        imports: &imports,
+        packages: &packages,
+        not_told,
+    };
     let supertypes: Vec<Vec<u8>> = definitions
         .iter()
         .map(|d| encode_supertypes(&d.supertypes))
@@ -339,7 +390,7 @@ pub(crate) fn insert(
     });
     let ck = checksum(
         key.hash,
-        &checksum_bytes(key, def_count, &extras, &name_list, rows),
+        &checksum_bytes(key, def_count, &extras, &name_list, &links, rows),
     ) as i64;
 
     let inserted = conn
@@ -383,6 +434,7 @@ pub(crate) fn insert(
                 _ => e.into(),
             })?;
     }
+    links::insert(conn, blob_id, &links)?;
     let mut insert_def = conn.prepare_cached(
         "INSERT INTO defs(k, id, kind, pack_kind, label, parent_ord, start, end, signature,
                           visibility, visibility_text, body_hash, supertypes, generated_members)
@@ -628,26 +680,42 @@ pub(crate) fn load(
     let pack_version = u32_of(pack_version, blob_id)?;
     let format_version = u32_of(format_version, blob_id)?;
     let pack = text(&pack_bytes, blob_id)?;
-    if !checked.contains(blob_id) {
+    // Only looked at when the file is checked.
+    let mut has_imports = false;
+    let first = !checked.contains(blob_id);
+    if first {
         let key = BlobKey {
             hash: &hash,
             pack: &pack,
             pack_version,
             format_version,
         };
-        let computed = checksum(
-            &hash,
-            &checksum_bytes(
-                key,
-                def_count,
-                &extras,
-                &name_list,
-                rows.iter().map(OwnedRow::row),
-            ),
-        );
+        // Read only here: nothing in what is returned comes from the row.
+        let (computed, same_types, no_imports) = links::read(conn, blob_id, |links| {
+            let rows = || rows.iter().map(OwnedRow::row);
+            let bytes = checksum_bytes(key, def_count, &extras, &name_list, links, rows());
+            let types = type_keys(rows().map(|r| Declared {
+                id: r.id,
+                label: r.label,
+                is_type: r.kind == kind_code(DefinitionKind::Type),
+                parent: r.parent_ord,
+            }));
+            (
+                checksum(&hash, &bytes),
+                types == links.types,
+                links.no_imports(),
+            )
+        })?;
         if computed as i64 != ck {
             return Err(damaged(blob_id, "the checksum does not match"));
         }
+        if !same_types {
+            return Err(damaged(
+                blob_id,
+                "the list of its types does not match the definitions",
+            ));
+        }
+        has_imports = !no_imports;
         let stored = Counts {
             types,
             callables,
@@ -656,7 +724,6 @@ pub(crate) fn load(
         if summary_checksum(&hash, stored) != sck {
             return Err(damaged(blob_id, "the summary checksum does not match"));
         }
-        checked.insert(blob_id);
     }
 
     let names = CallNames::decode(&name_list).map_err(bad(blob_id))?;
@@ -667,6 +734,9 @@ pub(crate) fn load(
             }
             if !names.rows().is_empty() {
                 return Err(damaged(blob_id, "a failed file calls names"));
+            }
+            if has_imports {
+                return Err(damaged(blob_id, "a failed file has imports"));
             }
             StoredOutcome::Failed(error)
         }
@@ -747,6 +817,10 @@ pub(crate) fn load(
             "the summary columns do not match the definitions",
         ));
     }
+    // Only now: a file refused by any check above is checked again the next time.
+    if first {
+        checked.insert(blob_id);
+    }
     Ok(Some(Loaded {
         hash,
         pack,
@@ -814,7 +888,11 @@ mod tests {
             .with_body_hash(BodyHash::of(b"{}")),
         );
         let names = CallNames::decode(&[5i64.to_le_bytes(), 9i64.to_le_bytes()].concat()).unwrap();
-        let id = insert(&conn, key, Ok(&x), &names).unwrap();
+        let keys = PackKeys {
+            names: names.clone(),
+            imports: links::tests::imports(3),
+        };
+        let id = insert(&conn, key, Ok(&x), &keys).unwrap();
         let ck: i64 = conn
             .query_row("SELECT ck FROM blobs WHERE blob_id = ?1", [id], |r| {
                 r.get(0)
@@ -822,7 +900,7 @@ mod tests {
             .unwrap();
         // A regression pin over the whole layout `checksum_bytes` builds: any change to it
         // makes every stored index read as damaged, so it needs a new schema version.
-        assert_eq!(format!("{:016x}", ck as u64), "fcef8300f1eb1c52");
+        assert_eq!(format!("{:016x}", ck as u64), "f4dbbbc4ed809cb9");
         let loaded = load(&conn, id, &mut Checked::default()).unwrap().unwrap();
         assert_eq!(loaded.outcome, StoredOutcome::Extracted(x));
         assert_eq!(loaded.names, names);
@@ -849,7 +927,7 @@ mod tests {
             };
             // The same rows, written past the check, cannot be read back either.
             let decoded = Extras::decode(&Extras::of(&x).encode());
-            let id = insert(&conn, key, Ok(&x), &CallNames::default()).unwrap();
+            let id = insert(&conn, key, Ok(&x), &PackKeys::default()).unwrap();
             let loaded = load(&conn, id, &mut Checked::default()).unwrap().unwrap();
             (loaded.outcome, decoded.is_ok())
         };
@@ -866,7 +944,7 @@ mod tests {
     }
 
     #[test]
-    fn a_file_stored_as_failed_calls_nothing() {
+    fn a_file_stored_as_failed_calls_and_imports_nothing() {
         let (dir, conn) = scratch("failed-names");
         let key = BlobKey {
             hash: &[8u8; 20],
@@ -879,8 +957,11 @@ mod tests {
         let arguments = vec![None; MAX_ARGUMENTS + 1];
         x.calls
             .push(crate::extract::CallSite::new("f", 0, 0).with_arguments(arguments));
-        let names = CallNames::decode(&5i64.to_le_bytes()).unwrap();
-        let id = insert(&conn, key, Ok(&x), &names).unwrap();
+        let keys = PackKeys {
+            names: CallNames::decode(&5i64.to_le_bytes()).unwrap(),
+            imports: links::tests::imports(3),
+        };
+        let id = insert(&conn, key, Ok(&x), &keys).unwrap();
         let loaded = load(&conn, id, &mut Checked::default()).unwrap().unwrap();
         assert!(matches!(loaded.outcome, StoredOutcome::Failed(_)));
         assert_eq!(loaded.names, CallNames::default());
@@ -888,6 +969,8 @@ mod tests {
             .query_row("SELECT count(*) FROM call_names", [], |r| r.get(0))
             .unwrap();
         assert_eq!(rows, 0);
+        let imports = links::read(&conn, id, |l| (l.imports.len(), l.not_told)).unwrap();
+        assert_eq!(imports, (0, 0));
         drop(conn);
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -912,7 +995,7 @@ mod tests {
             "class A",
             Visibility::Public,
         ));
-        let id = insert(&conn, key, Ok(&x), &CallNames::default()).unwrap();
+        let id = insert(&conn, key, Ok(&x), &PackKeys::default()).unwrap();
         // Counts changed with a matching summary checksum: only the comparison with the rows
         // can tell.
         for counts in [
@@ -950,6 +1033,136 @@ mod tests {
     }
 
     #[test]
+    fn type_keys_that_disagree_with_the_definitions_are_damage() {
+        let (dir, conn) = scratch("type-keys");
+        let hash = [6u8; 20];
+        let key = BlobKey {
+            hash: &hash,
+            pack: "toy",
+            pack_version: 1,
+            format_version: 1,
+        };
+        let mut x = FileExtraction::new();
+        x.definitions.push(Definition::new(
+            "t:A",
+            DefinitionKind::Type,
+            "class",
+            "A",
+            0..2,
+            "class A",
+            Visibility::Public,
+        ));
+        let id = insert(&conn, key, Ok(&x), &PackKeys::default()).unwrap();
+        // A row under checksums that match: only the comparison with the definitions can tell.
+        let store = |types: &[u8]| {
+            let links = Links {
+                types,
+                imports: &[],
+                packages: &[],
+                not_told: 0,
+            };
+            conn.execute("DELETE FROM links", []).unwrap();
+            links::insert(&conn, id, &links).unwrap();
+            let row = Row {
+                id: b"t:A",
+                kind: 0,
+                pack_kind: b"class",
+                label: b"A",
+                parent_ord: None,
+                start: 0,
+                end: 2,
+                signature: b"class A",
+                visibility: 0,
+                visibility_text: b"",
+                body_hash: None,
+                supertypes: &encode_supertypes(&[]),
+                generated_members: 0,
+            };
+            let extras = Extras::of(&x).encode();
+            let bytes = checksum_bytes(key, 1, &extras, &[], &links, std::iter::once(row));
+            let ck = checksum(&hash, &bytes) as i64;
+            conn.execute("UPDATE blobs SET ck = ?1", [ck]).unwrap();
+            load(&conn, id, &mut Checked::default())
+        };
+        let right = type_keys(std::iter::once(Declared {
+            id: b"t:A",
+            label: b"A",
+            is_type: true,
+            parent: None,
+        }));
+        assert!(store(&right).unwrap().is_some());
+        for wrong in [&[][..], &[0; 12], &right.repeat(2)] {
+            let loaded = store(wrong);
+            assert!(
+                matches!(&loaded, Err(IndexError::Damaged { message }) if message.contains("list of its types")),
+                "{loaded:?}"
+            );
+        }
+        drop(conn);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_failed_file_with_imports_is_damage() {
+        let (dir, conn) = scratch("failed-imports");
+        let hash = [4u8; 20];
+        let key = BlobKey {
+            hash: &hash,
+            pack: "toy",
+            pack_version: 1,
+            format_version: 1,
+        };
+        let error = PackError::new("boom");
+        let id = insert(&conn, key, Err(&error), &PackKeys::default()).unwrap();
+        // Under checksums that match, so only the check in question can tell.
+        let store = |imports: &[u8], packages: &[u8], not_told: i64| {
+            let links = Links {
+                types: &[],
+                imports,
+                packages,
+                not_told,
+            };
+            conn.execute("DELETE FROM links", []).unwrap();
+            links::insert(&conn, id, &links).unwrap();
+            let extras = Extras::Failed(error.clone()).encode();
+            let bytes = checksum_bytes(key, 0, &extras, &[], &links, std::iter::empty());
+            let ck = checksum(&hash, &bytes) as i64;
+            conn.execute("UPDATE blobs SET ck = ?1", [ck]).unwrap();
+            // Refused each time, not only the first time the connection reads it.
+            let mut checked = Checked::default();
+            let _ = load(&conn, id, &mut checked);
+            load(&conn, id, &mut checked)
+        };
+        assert!(store(&[], &[], 0).unwrap().is_some());
+        links::check_all(&conn).unwrap();
+        // A sound row for a file that is not stored.
+        let extra = Links {
+            types: &[],
+            imports: &[],
+            packages: &[],
+            not_told: 0,
+        };
+        links::insert(&conn, id + 1, &extra).unwrap();
+        let found = links::check_all(&conn);
+        assert!(
+            matches!(&found, Err(IndexError::Damaged { message }) if message.contains("one row for each")),
+            "{found:?}"
+        );
+        for loaded in [
+            store(&[1; 8], &[], 0),
+            store(&[], &[1; 8], 0),
+            store(&[], &[], 1),
+        ] {
+            assert!(
+                matches!(&loaded, Err(IndexError::Damaged { message }) if message.contains("has imports")),
+                "{loaded:?}"
+            );
+        }
+        drop(conn);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn blob_id_out_of_range_is_damage() {
         let (dir, conn) = scratch("range");
         let hash = [9u8; 20];
@@ -959,13 +1172,7 @@ mod tests {
             pack_version: 1,
             format_version: 1,
         };
-        let id = insert(
-            &conn,
-            key,
-            Ok(&FileExtraction::new()),
-            &CallNames::default(),
-        )
-        .unwrap();
+        let id = insert(&conn, key, Ok(&FileExtraction::new()), &PackKeys::default()).unwrap();
         // Literal bounds, not the constant, so a wrong constant fails here: the largest key
         // range, `(id << 24) + 2^24`, must fit in an i64.
         for far in [(1_i64 << 39) - 1, 1 << 39, i64::MAX, -1] {
@@ -1004,13 +1211,7 @@ mod tests {
             pack_version: 1,
             format_version: FORMAT_VERSION,
         };
-        let id = insert(
-            &conn,
-            key,
-            Ok(&FileExtraction::new()),
-            &CallNames::default(),
-        )
-        .unwrap();
+        let id = insert(&conn, key, Ok(&FileExtraction::new()), &PackKeys::default()).unwrap();
         assert_eq!(lookup(&conn, key).unwrap(), Some(id));
         let next = BlobKey {
             format_version: FORMAT_VERSION + 1,
@@ -1021,19 +1222,13 @@ mod tests {
             &conn,
             next,
             Ok(&FileExtraction::new()),
-            &CallNames::default(),
+            &PackKeys::default(),
         )
         .unwrap();
         assert_ne!(other, id);
         // The same key again keeps the first row.
         assert_eq!(
-            insert(
-                &conn,
-                key,
-                Ok(&FileExtraction::new()),
-                &CallNames::default()
-            )
-            .unwrap(),
+            insert(&conn, key, Ok(&FileExtraction::new()), &PackKeys::default()).unwrap(),
             id
         );
         drop(conn);

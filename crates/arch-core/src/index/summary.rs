@@ -97,8 +97,7 @@ pub(crate) fn list_files(
 mod tests {
     use super::*;
     use crate::extract::{Definition, DefinitionKind, FileExtraction, PackError, Visibility};
-    use crate::index::call_names::CallNames;
-    use crate::index::store::{self, BlobKey};
+    use crate::index::store::{self, BlobKey, PackKeys};
 
     fn scratch(name: &str) -> (std::path::PathBuf, Connection) {
         let dir = std::env::temp_dir().join(format!(
@@ -133,13 +132,13 @@ mod tests {
         a.definitions.push(def("t:A#n", DefinitionKind::Callable));
         let mut b = FileExtraction::new();
         b.definitions.push(def("t:B", DefinitionKind::Type));
-        let a = store::insert(conn, blob(&ka), Ok(&a), &CallNames::default()).unwrap();
-        let b = store::insert(conn, blob(&kb), Ok(&b), &CallNames::default()).unwrap();
+        let a = store::insert(conn, blob(&ka), Ok(&a), &PackKeys::default()).unwrap();
+        let b = store::insert(conn, blob(&kb), Ok(&b), &PackKeys::default()).unwrap();
         let c = store::insert(
             conn,
             blob(&kc),
             Err(&PackError::new("boom")),
-            &CallNames::default(),
+            &PackKeys::default(),
         )
         .unwrap();
         conn.execute(

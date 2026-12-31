@@ -185,8 +185,8 @@ All notable changes to ArchLens are recorded here. The format follows
 - `arch-core` stores each file's imports and call sites, and can join them to the definitions of a
   branch, commit or `WORKTREE` with `Index::call_edges`, each edge labelled `resolved` or
   `guessed` with the lines of each, through a hook each language pack can implement. The
-  index's files are now named `index-v4-*`: the first run after upgrading indexes every file again,
-  and `cache clean` leaves the files of older versions (`index-v3-*`, `index-v2-*` and their
+  index's files are now named `index-v5-*`: the first run after upgrading indexes every file again,
+  and `cache clean` leaves the files of older versions (`index-v4-*`, `index-v3-*`, `index-v2-*` and their
   `.indexing.lock`), which can be deleted by hand.
 - `arch-core` lists the callers of a method or constructor in a branch, commit or `WORKTREE` with
   `Index::callers`, without going through every file: the index now stores which names each file
@@ -195,11 +195,16 @@ All notable changes to ArchLens are recorded here. The format follows
   `arch-lang-java` say which names to ask for to find the files whose call edges a change can alter,
   and the two rare cases this misses. Language packs can say what a call's target is named with
   `LanguagePack::call_labels`.
+- `arch-core` stores what each file imports, by the type or the namespace each import names, as the
+  first step to lines between boxes; no screen shows it yet. Language packs say what an import names
+  with `LanguagePack::import_target`, and `arch-lang-java` does: the class for `import a.B`, the
+  member class for `import a.B.C`, the class a static import takes its member from, and the package
+  for `import a.*`. The first Level 1 on a branch no longer reads past each file's stored calls.
 - `arch-lang-java` links Java calls to the methods and constructors they probably reach, from the
   types a file shows for variables, fields and arguments, and through supertypes. Every edge is
   `guessed`, and a call has at most one: where several methods could be meant, or the type is not
   in the project, there is none. A call through an interface links to the interface's method. The
-  pack also marks the types Lombok may add members to. Its version is 4, so Java files are parsed
+  pack also marks the types Lombok may add members to. Its version is 5, so Java files are parsed
   again once. `Foo.Bar` never means a top-level class named `Foo$Bar`, nor the other way round.
 - `arch-lens ui` serves the web UI built into the binary on 127.0.0.1, on a free port, and prints
   its URL. The UI is a placeholder page for now.

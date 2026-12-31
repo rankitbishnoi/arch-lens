@@ -22,8 +22,7 @@ use crate::extract::{
 };
 use crate::git_reader::{BlobId, FileEntry, GitReader, ReaderHandle};
 
-use super::call_names::CallNames;
-use super::store::{self, BlobKey};
+use super::store::{self, BlobKey, PackKeys};
 use super::wal::Wal;
 use super::{IndexError, IndexOptions, IndexReport, Reporter};
 
@@ -131,7 +130,7 @@ enum Msg<'b> {
     Done {
         task: usize,
         result: Option<Box<FileResult>>,
-        names: CallNames,
+        keys: PackKeys,
         estimate: u64,
         /// Held until the writer has stored the file.
         _permit: Permit<'b>,
@@ -352,22 +351,22 @@ fn work<'b>(
             return;
         };
         let result = extract_entry(&handle, registry, entry).map(Box::new);
-        let names = match (registry.pack_for(entry.path()), &result) {
+        let keys = match (registry.pack_for(entry.path()), &result) {
             (Some(pack), Some(r)) => match &r.outcome {
-                FileOutcome::Extracted(x) => CallNames::of(pack, x),
-                _ => CallNames::default(),
+                FileOutcome::Extracted(x) => PackKeys::of(pack, x),
+                _ => PackKeys::default(),
             },
-            _ => CallNames::default(),
+            _ => PackKeys::default(),
         };
         let estimate = match result.as_ref().map(|r| &r.outcome) {
-            Some(FileOutcome::Extracted(x)) => store::wal_estimate(Ok(x), &names),
-            Some(FileOutcome::Failed(e)) => store::wal_estimate(Err(e), &names),
+            Some(FileOutcome::Extracted(x)) => store::wal_estimate(Ok(x), &keys),
+            Some(FileOutcome::Failed(e)) => store::wal_estimate(Err(e), &keys),
             _ => 0,
         };
         let msg = Msg::Done {
             task,
             result,
-            names,
+            keys,
             estimate,
             _permit: permit,
         };
@@ -414,7 +413,7 @@ fn write_in_order<'b>(
         };
         let Msg::Done {
             result,
-            names,
+            keys,
             estimate,
             ..
         } = msg
@@ -445,7 +444,7 @@ fn write_in_order<'b>(
                     pack_version: result.pack.version,
                     format_version: FORMAT_VERSION,
                 };
-                stored[next] = Some(store::insert(&tx, key, outcome, names)?);
+                stored[next] = Some(store::insert(&tx, key, outcome, keys)?);
                 pending += 1;
                 batch += estimate;
                 report.parsed += 1;
