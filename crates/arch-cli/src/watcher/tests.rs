@@ -847,8 +847,9 @@ fn lost_events_lead_to_a_full_run() {
 #[test]
 fn runs_rest_four_times_as_long_as_they_take() {
     let mut rig = Rig::started("rest", &["A.java", "B.java"], linux());
-    // Every look at the clock takes a second, so a run takes some.
-    *rig.tick.lock().unwrap() = ms(1_000);
+    // Every look at the clock takes a while, so a run takes some: more than the quiet that ends a
+    // burst, and too little for the longest rest.
+    *rig.tick.lock().unwrap() = ms(160);
     rig.save("A.java", "One");
     let mut busy = Duration::ZERO;
     let start = rig.now();
@@ -863,6 +864,84 @@ fn runs_rest_four_times_as_long_as_they_take() {
     assert!(rig.refreshed().len() > 5);
     // A step that only finds that it is too early takes time here too.
     assert!(share < 0.4, "busy for {share} of the time");
+}
+
+/// What a run was about. Each kind has a rest of its own.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Kind {
+    SomeFiles,
+    AllFiles,
+    Refs,
+}
+
+impl Kind {
+    /// Makes a change that leads to a run of this kind.
+    fn change(self, rig: &Rig, n: usize) {
+        match self {
+            Kind::SomeFiles => rig.save("A.java", &format!("N{n}")),
+            Kind::AllFiles => {
+                let lost = notify::Event::new(EventKind::Other).set_flag(Flag::Rescan);
+                rig.shared.note(Ok(lost), rig.now());
+            }
+            Kind::Refs => {
+                git(&rig.dir, &["tag", &format!("v{n}")]);
+                rig.report(RENAMED, &format!(".git/refs/tags/v{n}"));
+            }
+        }
+    }
+
+    /// Lets time pass until a run of this kind is over, the only one that tells anything.
+    fn run(self, rig: &mut Rig) {
+        for _ in 0..20 {
+            let next = rig.worker.step();
+            let ran = rig.told().into_iter().map(|event| match event {
+                Event::Refreshed { changed, .. } => match changed {
+                    Changed::Paths(_) => Kind::SomeFiles,
+                    Changed::Everything => Kind::AllFiles,
+                },
+                Event::RefsChanged(_) => Kind::Refs,
+                other => panic!("unexpected: {other:?}"),
+            });
+            let ran: Vec<_> = ran.collect();
+            if !ran.is_empty() {
+                assert_eq!(ran, [self]);
+                return;
+            }
+            let next = next.expect("a change is pending");
+            rig.pass(next.saturating_duration_since(rig.now()));
+        }
+        panic!("no run: {self:?}");
+    }
+}
+
+#[test]
+fn a_rest_is_at_most_five_seconds() {
+    let mut rig = Rig::started("longest-rest", &["A.java", "B.java"], linux());
+    let mut n = 0;
+    // The time between a run that looks at the clock every `tick` and the next one of its kind, for
+    // which a change is waiting all the while.
+    let mut rest = |kind: Kind, tick| {
+        n += 2;
+        *rig.tick.lock().unwrap() = tick;
+        kind.change(&rig, n);
+        kind.run(&mut rig);
+        *rig.tick.lock().unwrap() = Duration::ZERO;
+        let end = rig.now();
+        kind.change(&rig, n + 1);
+        kind.run(&mut rig);
+        rig.now() - end
+    };
+    for kind in [Kind::SomeFiles, Kind::AllFiles, Kind::Refs] {
+        // Reading the refs is one tick long, the other runs are longer.
+        let short = rest(kind, ms(100));
+        if kind == Kind::Refs {
+            assert_eq!(short, ms(400));
+        }
+        assert!(short >= ms(400), "{kind:?}: {short:?} after a short run");
+        assert!(short < ms(5_000), "{kind:?}: {short:?} after a short run");
+        assert_eq!(rest(kind, ms(10_000)), ms(5_000), "{kind:?}");
+        assert_eq!(rest(kind, ms(600_000)), ms(5_000), "{kind:?}");
+    }
 }
 
 #[test]

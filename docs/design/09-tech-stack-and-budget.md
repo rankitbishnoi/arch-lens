@@ -795,11 +795,15 @@ on macOS arm64 with 11 cores, on generated Java files of about 1.7 kB, ten to a 
 - **A new folder on Linux** is watched first and then looked into, again and again until nothing new
   is in it. The other way round, a file made between the two would never be seen.
 - **When.** After 150 ms of quiet, or 2 s. Never while git's `index.lock` exists.
-- **After a run it rests** for four times as long as the run took. Runs over some changes, runs that
-  read every file, and reading the refs each have a rest of their own, so none holds up the others.
+- **After a run it rests** for four times as long as the run took, and at most 5 s. Runs over some
+  changes, runs that read every file, and reading the refs each have a rest of their own, so none
+  holds up the others. While changes never stop, each kind is busy for at most about a fifth of the
+  time as long as a run takes up to 1.25 s, and for more of it when runs take longer: two thirds with
+  runs of 10 s. Without the limit, a save after a run of 10 s took 40 s to show.
 - **Past the limit** on inotify watches, or 100,000 folders, it gives all its watches back and watches
   only the root, git's files and up to 1,000 folders of `.arch/`, following no link. A change is then seen when it is staged, committed or
   checked out, and each of these reads every file. A CI step on Linux tests it with a limit of 128.
+  In a large repository, staging again and again then keeps the watcher at work almost all the time.
 
 **Idle:** under 1 ms of processor time in 600 s, less than 0.0002%, for the whole process, with
 nothing reported meanwhile. Measured on macOS arm64 with the settings of the shipped binary, on a
