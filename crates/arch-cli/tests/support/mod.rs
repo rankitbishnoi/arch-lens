@@ -23,8 +23,8 @@ use arch_core::extract::PackRegistry;
 use arch_core::git_reader::{BlobId, GitReader, PathFilter, Refs, Source};
 use arch_core::index::{Index, StoredOutcome, list_name};
 
-/// The longest wait for one event. CI machines are slow and shared, and after a slow run the watcher
-/// rests four times as long.
+/// The longest wait for one event. CI machines are slow and shared, and after a run the watcher
+/// rests for up to 5 s.
 pub const PATIENCE: Duration = Duration::from_secs(300);
 
 /// An empty folder for one test, wiped first.

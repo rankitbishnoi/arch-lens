@@ -248,5 +248,8 @@ All notable changes to ArchLens are recorded here. The format follows
   `exists`, `planned` or `missing` (`PlanStatus`, which replaces a planned flow's `exists` flag).
   The Unassigned box never folds into "N more" on Level 1. A container whose id is `unassigned`,
   or repeats an earlier container's id, is reported and claims nothing.
+- The file watcher of `arch-cli` rests at most 5 seconds after an update, so a save shows soon also
+  after a slow one. It rested four times as long as the update took, without a limit. When many slow
+  updates follow each other, it now uses more processor time.
 
 [Unreleased]: https://github.com/rankitbishnoi/arch-lens/commits/main

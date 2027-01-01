@@ -26,9 +26,10 @@
 //! that crashed leaves its lock behind, and git itself refuses to go on until someone removes it.
 //! Refs are read all the same.
 //!
-//! After a run the next one of its kind waits four times as long as the last one took, so changes that
-//! never stop keep the watcher busy with each kind for at most about a fifth of the time. The kinds are
-//! runs over some changes, runs that read every file, and reading the refs.
+//! After a run the next one of its kind waits four times as long as the last one took, and at most 5 s.
+//! The kinds are runs over some changes, runs that read every file, and reading the refs. Changes that
+//! never stop keep the watcher busy with each kind for at most about a fifth of the time as long as a
+//! run takes up to 1.25 s, and for more of it when runs take longer: two thirds with runs of 10 s.
 //!
 //! # Too many folders
 //!

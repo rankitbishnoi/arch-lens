@@ -13,8 +13,12 @@ use super::backend::{Backend, Refused};
 use super::pending::{LONGEST_BURST, MAX_PATH_BYTES, MAX_PATHS, Places, QUIET, Shared, What};
 use super::{Changed, Event, Failure};
 
-/// After a run, how many times as long as it took the next one waits.
+/// After a run, how many times as long as it took the next one waits, up to [`LONGEST_REST`].
 const REST: u32 = 4;
+
+/// The longest that the next run waits, however long the last one took. Without a limit, a change
+/// made after a run of 10 s would not show for 40 s.
+const LONGEST_REST: Duration = Duration::from_secs(5);
 
 /// When to try again what failed for a reason that may pass.
 const TRY_AGAIN: [Duration; 3] = [
@@ -591,7 +595,7 @@ impl<B: Backend> Worker<B> {
         drop(state);
         let read = self.handle.refs();
         let after = (self.clock)();
-        self.next_refs = after + (after - now) * REST;
+        self.next_refs = after + rest_after(after - now);
         match read {
             Ok(refs) => {
                 self.last_refs_failure = None;
@@ -683,7 +687,7 @@ impl<B: Backend> Worker<B> {
             }
         }
         let after = (self.clock)();
-        let rest = (after - now).saturating_sub(waited) * REST;
+        let rest = rest_after((after - now).saturating_sub(waited));
         if whole {
             self.next_whole = after + rest;
         } else {
@@ -1230,6 +1234,11 @@ fn folder_at_fault(error: &ReadError, root: &Path) -> Option<PathBuf> {
     };
     let folder = path.parent()?;
     folder.starts_with(root).then(|| folder.to_path_buf())
+}
+
+/// How long the next run of the same kind waits after one that worked for `run`.
+fn rest_after(run: Duration) -> Duration {
+    (run * REST).min(LONGEST_REST)
 }
 
 /// When a burst that began and last grew at these times is over.
